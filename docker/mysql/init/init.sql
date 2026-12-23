@@ -121,7 +121,7 @@ WHERE u.username = 'Cruise' AND r.name = 'ROLE_USER'
 ON DUPLICATE KEY UPDATE `user_id` = `user_id`;
 
 -- ------------------------------------------------------------
--- 11. 记忆表（替代文件式 FileMemoryStore，按用户隔离）
+-- 11. 记忆表（替代文件式 FileMemoryStore，按用户隔离；v1 扩展字段）
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `harness_memory` (
     `id`          VARCHAR(64)  NOT NULL COMMENT '记忆ID(UUID)',
@@ -130,10 +130,51 @@ CREATE TABLE IF NOT EXISTS `harness_memory` (
     `content`     LONGTEXT     NULL COMMENT '记忆内容',
     `created_at`  DATETIME(3)  NULL COMMENT '创建时间',
     `updated_at`  DATETIME(3)  NULL COMMENT '更新时间',
+    `scope_type`  VARCHAR(16)  NOT NULL DEFAULT 'user' COMMENT '作用域类型(user, 预留session等)',
+    `scope_id`    VARCHAR(128) NOT NULL DEFAULT '' COMMENT '作用域ID(v1写userId字符串)',
+    `kind`        VARCHAR(16)  NOT NULL DEFAULT 'fact' COMMENT '记忆类型: fact/preference/rule/summary',
+    `status`      VARCHAR(16)  NOT NULL DEFAULT 'active' COMMENT '状态: active/superseded/forgotten',
+    `source_type` VARCHAR(24)  NOT NULL DEFAULT 'user_stated' COMMENT '来源: user_stated/agent_inferred/consolidator/tool_verified/imported',
+    `source_ref`  VARCHAR(255) NULL COMMENT '来源引用(sessionId/messageId/turn)',
+    `importance`  TINYINT      NOT NULL DEFAULT 3 COMMENT '重要性(1-5)',
+    `verified`    TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否已确认',
+    `confidence`  DECIMAL(4,3) NULL COMMENT '置信度(0-1)',
+    `supersedes_id` VARCHAR(64) NULL COMMENT '被替代的旧记忆ID',
+    `content_hash` CHAR(64)    NULL COMMENT '规范化文本SHA-256(去重)',
+    `access_count` INT         NOT NULL DEFAULT 0 COMMENT '被检索命中次数',
+    `last_accessed_at` DATETIME(3) NULL COMMENT '最后被检索命中时间',
+    `valid_from`  DATETIME(3)  NULL COMMENT '有效期开始',
+    `valid_to`    DATETIME(3)  NULL COMMENT '有效期结束',
+    `deleted_at`  DATETIME(3)  NULL COMMENT '软删除时间(forget)',
     PRIMARY KEY (`id`),
     KEY `idx_user_id` (`user_id`),
-    KEY `idx_user_category` (`user_id`, `category`)
+    KEY `idx_user_category` (`user_id`, `category`),
+    KEY `idx_user_status` (`user_id`, `status`),
+    KEY `idx_hash` (`user_id`, `content_hash`),
+    KEY `idx_user_kind` (`user_id`, `kind`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'AI记忆表';
+
+-- ------------------------------------------------------------
+-- 11.1 记忆变更历史表（append-only；add/update/supersede/forget/restore/merge）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `harness_memory_history` (
+    `id`          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+    `memory_id`   VARCHAR(64)  NULL COMMENT '关联记忆ID(可为NULL)',
+    `user_id`     BIGINT       NOT NULL COMMENT '所属用户ID',
+    `action`      VARCHAR(16)  NOT NULL COMMENT 'add/update/supersede/forget/restore/merge/promote/demote',
+    `before_json` LONGTEXT     NULL COMMENT '变动前快照(JSON)',
+    `after_json`  LONGTEXT     NULL COMMENT '变动后快照(JSON)',
+    `actor`       VARCHAR(32)  NOT NULL COMMENT '操作者: user/agent/consolidator/maintenance/admin',
+    `session_id`  VARCHAR(64)  NULL COMMENT '来源会话ID',
+    `reason`      VARCHAR(255) NULL COMMENT '变更原因',
+    `undoable`    TINYINT(1)   NOT NULL DEFAULT 1 COMMENT '是否可撤销',
+    `created_at`  DATETIME(3)  NULL COMMENT '创建时间',
+    PRIMARY KEY (`id`),
+    KEY `idx_user_memory` (`user_id`, `memory_id`),
+    KEY `idx_user_created_at` (`user_id`, `created_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'AI记忆变更历史表';
+
+-- 已有库升级：执行 migration_add_memory_v2.sql（为旧库补 v1 记忆列与 harness_memory_history 表）
 
 -- ------------------------------------------------------------
 -- 12. 成本使用明细表（替代内存 CostTracker 累计，按用户隔离）

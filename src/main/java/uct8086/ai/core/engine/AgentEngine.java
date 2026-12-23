@@ -52,6 +52,8 @@ import uct8086.ai.mcp.McpConnectionManager;
 import uct8086.ai.metrics.ChatMetrics;
 import uct8086.ai.skills.Skill;
 import uct8086.ai.skills.SkillRegistry;
+import uct8086.ai.memory.MemoryContext;
+import uct8086.ai.memory.MemoryContextBuilder;
 import uct8086.ai.memory.MemoryEntry;
 import uct8086.ai.memory.MemoryVectorService;
 
@@ -77,6 +79,9 @@ public class AgentEngine {
     @Autowired(required = false)
     @Qualifier("pgVectorStore")
     private VectorStore vectorStore;
+
+    @Autowired(required = false)
+    private MemoryContextBuilder memoryContextBuilder;
 
     public AgentEngine(@Qualifier("openAiChatModel") ChatModel chatModel,
                        ToolRegistry toolRegistry,
@@ -159,21 +164,23 @@ public class AgentEngine {
             log.info("[MEMORY-INJECT] userPrompt 为空，跳过记忆检索");
             return;
         }
-        if (!memoryVectorService.isAvailable()) {
-            log.info("[MEMORY-INJECT] pgvector 不可用，跳过记忆检索 (userId={})", userId);
+        if (memoryContextBuilder == null) {
+            log.info("[MEMORY-INJECT] MemoryContextBuilder 不可用，跳过记忆注入 (userId={})", userId);
             return;
         }
-        List<MemoryEntry> relevant = memoryVectorService.search(userId, userPrompt, MAX_MEMORY_RESULTS);
-        if (relevant.isEmpty()) {
-            log.info("[MEMORY-INJECT] userId={} 无相关记忆命中，未注入", userId);
-            return;
+        try {
+            MemoryContext context = memoryContextBuilder.build(userId, userPrompt);
+            if (context == null || context.text() == null || context.text().isBlank()) {
+                log.info("[MEMORY-INJECT] userId={} 无相关记忆命中，未注入", userId);
+                return;
+            }
+            sb.append("\n\n").append(context.text());
+            log.info("[MEMORY-INJECT] userId={} 注入 {} 条相关记忆 (候选 {} 条, {} chars, 估算 {} tokens): {}",
+                    userId, context.injectedIds().size(), context.totalCandidates(),
+                    context.text().length(), context.estimatedTokens(), context.injectedIds());
+        } catch (Exception e) {
+            log.warn("[MEMORY-INJECT] userId={} 记忆上下文构建失败，跳过注入: {}", userId, e.getMessage());
         }
-        sb.append("\n\n## Relevant Memories\n");
-        for (MemoryEntry m : relevant) {
-            sb.append("- [").append(m.category()).append("] ").append(m.content()).append("\n");
-        }
-        log.info("[MEMORY-INJECT] userId={} 注入 {} 条相关记忆: {}", userId, relevant.size(),
-                relevant.stream().map(MemoryEntry::category).toList());
     }
 
     /** Max characters of a single skill's content injected into the system prompt. */

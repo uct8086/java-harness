@@ -40,11 +40,19 @@ public class HarnessCoreAutoConfiguration {
     public void registerTools() {
         OrchestrationMode mode = properties.getOrchestration().getMode();
         boolean localMode = mode.excludesOrchestrationTools(false);
-        log.info("Registering {} harness tools (orchestration mode: {})...", tools.size(), mode);
+        boolean memoryToolsEnabled = properties.getMemory().isEnabled()
+                && properties.getMemory().isToolsEnabled();
+        log.info("Registering {} harness tools (orchestration mode: {}, memoryTools: {})...",
+                tools.size(), mode, memoryToolsEnabled);
         for (HarnessTool tool : tools) {
             // LOCAL mode: the orchestration primitives stay out of the registry
             // entirely, so they never show up in prompts or tool callbacks.
             if (localMode && OrchestrationMode.ORCHESTRATION_TOOLS.contains(tool.getName())) {
+                continue;
+            }
+            // Memory tools can be disabled independently (uct8086.ai.memory.tools-enabled).
+            if (!memoryToolsEnabled && tool.getName() != null && tool.getName().startsWith("memory_")) {
+                log.info("Skipping memory tool (memory tools disabled): {}", tool.getName());
                 continue;
             }
             toolRegistry.register(tool);

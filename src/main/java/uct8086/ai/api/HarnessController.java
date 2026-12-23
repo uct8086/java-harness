@@ -19,8 +19,11 @@ import uct8086.ai.mcp.McpConfigManager;
 import uct8086.ai.mcp.McpConnectionManager;
 import uct8086.ai.common.model.McpServerConfig;
 import uct8086.ai.memory.MemoryEntry;
+import uct8086.ai.memory.MemoryHistoryEntry;
+import uct8086.ai.memory.MemoryService;
 import uct8086.ai.memory.MemoryStore;
 import uct8086.ai.memory.MemoryConsolidationService;
+import uct8086.ai.memory.MemoryValidationException;
 import uct8086.ai.tasks.BackgroundTask;
 import uct8086.ai.tasks.TaskManager;
 import java.util.List;
@@ -51,6 +54,7 @@ public class HarnessController {
     private final PermissionChecker permissionChecker;
     private final SkillRegistry skillRegistry;
     private final MemoryStore memoryStore;
+    private final MemoryService memoryService;
     private final MemoryConsolidationService memoryConsolidationService;
     private final TaskManager taskManager;
     private final McpClientService mcpClientService;
@@ -69,6 +73,7 @@ public class HarnessController {
                              PermissionChecker permissionChecker,
                              SkillRegistry skillRegistry,
                              MemoryStore memoryStore,
+                             MemoryService memoryService,
                              MemoryConsolidationService memoryConsolidationService,
                              TaskManager taskManager,
                              McpClientService mcpClientService,
@@ -81,6 +86,7 @@ public class HarnessController {
         this.permissionChecker = permissionChecker;
         this.skillRegistry = skillRegistry;
         this.memoryStore = memoryStore;
+        this.memoryService = memoryService;
         this.memoryConsolidationService = memoryConsolidationService;
         this.taskManager = taskManager;
         this.mcpClientService = mcpClientService;
@@ -229,26 +235,46 @@ public class HarnessController {
 
     @PostMapping("/memory")
     public MemoryEntry addMemory(@RequestBody AddMemoryRequest request) {
-        return memoryStore.save(CurrentUser.requireId(), new MemoryEntry(request.category(), request.content()));
+        return memoryService.save(CurrentUser.requireId(),
+                new MemoryEntry(request.category(), request.content()),
+                MemoryService.ACTOR_USER, null, "api save");
     }
 
     @GetMapping("/memory/search")
     public List<MemoryEntry> searchMemory(@RequestParam String keyword) {
-        return memoryStore.search(CurrentUser.requireId(), keyword);
+        return memoryService.searchKeyword(CurrentUser.requireId(), keyword);
     }
 
     @PutMapping("/memory/{id}")
     public MemoryEntry updateMemory(@PathVariable String id, @RequestBody AddMemoryRequest request) {
-        MemoryEntry existing = memoryStore.get(CurrentUser.requireId(), id)
+        Long userId = CurrentUser.requireId();
+        MemoryEntry existing = memoryStore.get(userId, id)
                 .orElseThrow(() -> new IllegalArgumentException("Memory not found: " + id));
-        MemoryEntry updated = new MemoryEntry(id, request.category(), request.content(),
-                existing.createdAt(), java.time.Instant.now());
-        return memoryStore.update(CurrentUser.requireId(), updated);
+        MemoryEntry updated = existing.withContent(request.category(), request.content());
+        return memoryService.update(userId, updated, MemoryService.ACTOR_USER, null, "api update");
     }
 
     @DeleteMapping("/memory/{id}")
     public Map<String, Boolean> deleteMemory(@PathVariable String id) {
-        return Map.of("deleted", memoryStore.delete(CurrentUser.requireId(), id));
+        return Map.of("deleted", memoryService.forget(
+                CurrentUser.requireId(), id, MemoryService.ACTOR_USER, "api delete"));
+    }
+
+    /** Append-only change history for a memory (newest first). */
+    @GetMapping("/memory/{id}/history")
+    public List<MemoryHistoryEntry> getMemoryHistory(@PathVariable String id) {
+        return memoryService.getHistory(CurrentUser.requireId(), id);
+    }
+
+    /** Restore a forgotten/superseded memory back to active. */
+    @PostMapping("/memory/{id}/restore")
+    public MemoryEntry restoreMemory(@PathVariable String id) {
+        MemoryEntry restored = memoryService.restore(
+                CurrentUser.requireId(), id, MemoryService.ACTOR_USER, null, "api restore");
+        if (restored == null) {
+            throw new MemoryValidationException("Memory not found: " + id);
+        }
+        return restored;
     }
 
     /** Manually trigger memory consolidation for the current user. */

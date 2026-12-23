@@ -61,6 +61,10 @@ public class HarnessProperties {
     @Getter
     private final Orchestration orchestration = new Orchestration();
 
+    /** Long-term memory settings (v1). */
+    @Getter
+    private final Memory memory = new Memory();
+
     // ========== Command sandbox (allow-list) ==========
 
     /** Whether to enforce a command allow-list for shell tools (e.g. bash). When enabled,
@@ -144,6 +148,63 @@ public class HarnessProperties {
          * SWARM — recursive topology, sub-agents can spawn further agents too.
          */
         private OrchestrationMode mode = OrchestrationMode.COORDINATOR;
+    }
+
+    /**
+     * Long-term memory configuration. Maps to {@code uct8086.ai.memory.*}; defaults match
+     * the values documented in {@code application.yml} and {@code docs/memory.md}.
+     */
+    @Getter
+    @Setter
+    public static class Memory {
+
+        /** Master switch for memory injection/consolidation/maintenance. */
+        private boolean enabled = true;
+
+        /** Whether the memory_save/memory_search/memory_forget tools are registered. */
+        private boolean toolsEnabled = true;
+
+        /** Hard character budget for the injected memory block. */
+        private int injectMaxChars = 3500;
+
+        /** Maximum relevant memories requested by the context builder. */
+        private int injectTopK = 8;
+
+        /** Default topK for memory_search / MemoryService.search. */
+        private int searchTopK = 5;
+
+        /** Upper bound for model-requested memory_search topK. */
+        private int toolSearchMaxTopK = 20;
+
+        /** Default importance (1-5) when a write omits it. */
+        private int defaultImportance = 3;
+
+        /** Whether same-user active entries with the same content hash are merged. */
+        private boolean dedupeEnabled = true;
+
+        /** Whether vector retrieval is attempted before the MySQL keyword fallback. */
+        private boolean vectorSearchEnabled = true;
+
+        /** Minimum new messages before scheduled consolidation runs for a user. */
+        private int consolidationMinMessages = 4;
+
+        /** Maximum messages fetched per consolidation run. */
+        private int consolidationBatchSize = 200;
+
+        /** Maximum transcript characters sent to the extraction LLM per run. */
+        private int consolidationBatchChars = 10000;
+
+        /** Redis consolidation lock TTL in seconds. */
+        private int consolidationLockSeconds = 120;
+
+        /** Cron for scheduled consolidation (also read by the @Scheduled placeholder). */
+        private String consolidationCron = "0 0 * * * *";
+
+        /** Whether periodic duplicate-maintenance runs. */
+        private boolean maintenanceEnabled = true;
+
+        /** Cron for scheduled memory maintenance. */
+        private String maintenanceCron = "0 30 3 * * *";
     }
 
 }

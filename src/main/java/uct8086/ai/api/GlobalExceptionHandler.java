@@ -8,6 +8,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import uct8086.ai.common.exception.CostLimitExceededException;
 import uct8086.ai.common.exception.Uct8086Exception;
+import uct8086.ai.memory.MemoryValidationException;
 
 import java.util.Map;
 
@@ -34,6 +35,19 @@ public class GlobalExceptionHandler {
                 .body(Map.of(
                         "error", "cost_limit_exceeded",
                         "message", e.getMessage()
+                ));
+    }
+
+    /**
+     * Memory writes rejected by validation (secrets/blank/ownership) → 400.
+     */
+    @ExceptionHandler(MemoryValidationException.class)
+    public ResponseEntity<Map<String, Object>> handleMemoryValidation(MemoryValidationException e) {
+        log.warn("Memory validation rejected: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error", "memory_rejected",
+                        "message", e.getMessage() != null ? e.getMessage() : "Memory rejected"
                 ));
     }
 
