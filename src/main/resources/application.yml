@@ -214,11 +214,14 @@ uct8086:
       mode: COORDINATOR
 
 # Logging
+# 文件日志由 logback-spring.xml 控制：同时输出控制台与文件，
+# 目录取 logging.file.path（默认 logs/，本地为 ./logs，容器内 LOG_DIR=/app/logs，可用 LOG_DIR 环境变量覆盖）。
 logging:
   file:
-    name: logs/uct8086-ai.log
+    path: ${LOG_DIR:logs}
   level:
     uct8086.ai: INFO
     org.springframework.ai: INFO
   pattern:
     console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"

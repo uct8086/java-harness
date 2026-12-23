@@ -22,9 +22,11 @@ FROM eclipse-temurin:21-jre
 WORKDIR /app
 
 # 时区与 UTF-8 字符集；JVM 内存/GC 参数可通过 JAVA_OPTS 覆盖
+# LOG_DIR：应用日志目录（logback-spring.xml 读取，默认 /app/logs，compose 挂载到宿主机 ./logs）
 ENV TZ=Asia/Shanghai \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
+    LOG_DIR=/app/logs \
     JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=25.0 -XX:+UseG1GC -Dfile.encoding=UTF-8"
 
 # curl: 容器健康检查；ca-certificates: 访问 LLM HTTPS API；tzdata: 让 TZ 在容器内生效

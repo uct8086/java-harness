@@ -118,6 +118,42 @@ $backendPort = Get-EnvValue $envText 'BACKEND_PORT'
 if ([string]::IsNullOrWhiteSpace($backendPort)) { $backendPort = '9081' }
 if (-not [string]::IsNullOrWhiteSpace($env:BACKEND_PORT)) { $backendPort = $env:BACKEND_PORT }
 
+$logHostDir = Get-EnvValue $envText 'LOG_HOST_DIR'
+if ([string]::IsNullOrWhiteSpace($logHostDir)) { $logHostDir = './logs' }
+if (-not [string]::IsNullOrWhiteSpace($env:LOG_HOST_DIR)) { $logHostDir = $env:LOG_HOST_DIR }
+$logHostDir = $logHostDir.Trim()
+if ([System.IO.Path]::IsPathRooted($logHostDir)) {
+    $logPath = $logHostDir
+} else {
+    $logPath = Join-Path $Root $logHostDir
+}
+if (-not (Test-Path -LiteralPath $logPath)) {
+    New-Item -ItemType Directory -Force -Path $logPath | Out-Null
+}
+# The backend container runs as uid/gid 10001. On Linux (PowerShell 7+), try to
+# fix host log directory ownership; otherwise print a manual chown hint.
+if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+    $currentUid = (& id -u 2>$null | Select-Object -First 1)
+    if ($currentUid -eq '0') {
+        & chown -R 10001:10001 $logPath 2>$null
+    } elseif ($currentUid -ne '10001') {
+        $owner = (& stat -c '%u' $logPath 2>$null | Select-Object -First 1)
+        if ($owner -ne '10001') {
+            $chowned = $false
+            if (Get-Command sudo -ErrorAction SilentlyContinue) {
+                & sudo -n chown -R 10001:10001 $logPath 2>$null
+                if ($LASTEXITCODE -eq 0) { $chowned = $true }
+            }
+            if (-not $chowned) {
+                # Cannot chown without root: let container uid 10001 write into the directory.
+                & chmod o+wx $logPath 2>$null
+                Write-Info "Granted other-write on host log directory for container uid 10001 (chmod o+wx)."
+            }
+        }
+    }
+}
+Write-Info "Host log directory: $logPath"
+
 # ---------- 3. Validate compose config ----------
 Write-Info "Validating docker compose configuration..."
 & docker compose config -q
@@ -209,7 +245,8 @@ Write-Host "Deployment completed successfully." -ForegroundColor Green
 Write-Host "  Frontend (UI):   http://localhost:$frontendPort"
 Write-Host "  Backend health:  http://127.0.0.1:$backendPort/actuator/health"
 Write-Host "  Default login:   admin / admin123 (change it after first login)"
-Write-Host "  Logs:            docker compose logs -f backend"
+Write-Host ("  Logs (host):     " + (Join-Path $logPath 'uct8086-ai.log'))
+Write-Host "  Logs (docker):   docker compose logs -f backend"
 Write-Host "  Stop:            docker compose down"
 Write-Host "  Reset data:      docker compose down -v   (deletes MySQL/PostgreSQL/Redis volumes)"
 Write-Host "  Docs:            docs/deployment.md"

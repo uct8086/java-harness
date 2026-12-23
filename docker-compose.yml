@@ -4,6 +4,7 @@
 # 一键启动: docker compose up -d --build  （或 ./deploy.sh / .\deploy.ps1）
 # 前端入口: http://localhost:8081        （FRONTEND_PORT 可配置）
 # 后端健康: http://127.0.0.1:9081/actuator/health （默认仅本机回环映射）
+# 应用日志: 宿主机 ./logs/uct8086-ai.log（LOG_HOST_DIR 可改；容器内 /app/logs）
 # 详细说明: docs/deployment.md（端口/日志/配置/重置/已有库迁移）
 #
 # 服务拓扑:
@@ -136,6 +137,8 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       JAVA_OPTS: "${JAVA_OPTS:--XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=25.0 -XX:+UseG1GC -Dfile.encoding=UTF-8}"
+      # 应用日志目录（容器内固定 /app/logs；宿主机映射见下方 volumes）
+      LOG_DIR: /app/logs
       # 容器网络内的服务名（不再使用 127.0.0.1）
       MYSQL_HOST: mysql
       MYSQL_PORT: "3306"
@@ -160,6 +163,10 @@ services:
     ports:
       # 默认仅本机回环映射；前端经 Nginx 同源反代访问 /api，无需暴露后端
       - "${BACKEND_BIND:-127.0.0.1}:${BACKEND_PORT:-9081}:9081"
+    volumes:
+      # 应用日志映射到宿主机日志目录（默认 ./logs），可直接在宿主机查看 uct8086-ai.log
+      # 后端以非 root（uid 10001）运行：Linux 下需确保宿主机目录属主为 10001:10001（deploy 脚本会自动处理）
+      - ${LOG_HOST_DIR:-./logs}:/app/logs
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9081/actuator/health >/dev/null || exit 1"]
       interval: 15s

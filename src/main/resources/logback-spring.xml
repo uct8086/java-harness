@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!-- Spring Boot 默认 pattern/转换规则 + 控制台 appender（保留原有控制台输出） -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+    <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+
+    <!--
+        日志目录：读取 Spring 属性 logging.file.path（application.yml 中为 ${LOG_DIR:logs}）。
+        - 本地 mvn spring-boot:run / IDE：默认 ./logs（项目工作目录下）
+        - 容器：LOG_DIR=/app/logs（Dockerfile / docker-compose 设置），宿主机挂载到 LOG_HOST_DIR（默认 ./logs）
+    -->
+    <springProperty scope="context" name="LOG_DIR" source="logging.file.path" defaultValue="logs"/>
+
+    <!--
+        应用日志文件：按天 + 按大小滚动。
+        当前文件始终是 ${LOG_DIR}/uct8086-ai.log；达到 maxFileSize 或跨天时滚动，
+        历史文件为 ${LOG_DIR}/uct8086-ai.yyyy-MM-dd.i.log（不压缩），最多保留 maxHistory 天，
+        历史文件总大小不超过 totalSizeCap。
+    -->
+    <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_DIR}/uct8086-ai.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_DIR}/uct8086-ai.%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <maxFileSize>50MB</maxFileSize>
+            <maxHistory>30</maxHistory>
+            <totalSizeCap>5GB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="FILE"/>
+    </root>
+</configuration>

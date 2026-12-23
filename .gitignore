@@ -27,9 +27,10 @@ release.properties
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs（忽略日志内容，保留 logs/.gitkeep 目录占位与说明）
 *.log
-logs/
+logs/*
+!logs/.gitkeep
 
 # UCT8086 data
 .uct8086/

@@ -8,7 +8,7 @@
 | 服务 | 镜像 / 构建 | 容器名 | 宿主机端口（默认） | 数据卷 | 健康检查 |
 |------|-------------|--------|-------------------|--------|----------|
 | `frontend` | `web/Dockerfile`（Node 构建 → `nginx:1.27-alpine`） | `java-harness-frontend` | `0.0.0.0:8081`（`FRONTEND_PORT`） | 无（静态产物在镜像内） | `wget http://127.0.0.1/` |
-| `backend` | 根 `Dockerfile`（Maven 构建 → `eclipse-temurin:21-jre`，非 root） | `java-harness-backend` | `127.0.0.1:9081`（`BACKEND_BIND` / `BACKEND_PORT`） | 无（日志走 Docker 日志） | `curl http://127.0.0.1:9081/actuator/health` |
+| `backend` | 根 `Dockerfile`（Maven 构建 → `eclipse-temurin:21-jre`，非 root） | `java-harness-backend` | `127.0.0.1:9081`（`BACKEND_BIND` / `BACKEND_PORT`） | `./logs:/app/logs`（`LOG_HOST_DIR` 可改；应用日志落盘） | `curl http://127.0.0.1:9081/actuator/health` |
 | `mysql` | `mysql:8.0` | `java-harness-mysql` | `127.0.0.1:3307`（`MYSQL_HOST_PORT`） | `mysql-data` | `mysqladmin ping` |
 | `mysql-migrate` | `mysql:8.0`（一次性迁移） | `java-harness-mysql-migrate` | 无 | 挂载 `docker/mysql/init`（只读） | 退出码 0（`service_completed_successfully`） |
 | `postgres` | `pgvector/pgvector:pg16` | `java-harness-postgres` | `127.0.0.1:5433`（`POSTGRES_HOST_PORT`） | `postgres-data` | `pg_isready` |
@@ -49,10 +49,11 @@ bash deploy.sh
 
 1. 检查 `docker`、`docker compose` 以及 Docker daemon 是否可用。
 2. `.env` 不存在时从 `.env.example` 复制；若 `SPRING_AI_OPENAI_API_KEY` 为空，交互式终端会提示输入并写回 `.env`（非交互终端则报错退出并提示手动填写）。
-3. 运行 `docker compose config -q` 校验编排文件。
-4. 运行 `docker compose up -d --build` 构建并启动全部服务。
-5. 轮询各容器健康状态，等待全部 `healthy` 且 `mysql-migrate` 以 0 退出（默认超时 300 秒，可用 `--timeout` / `-TimeoutSeconds` 调整）。
-6. 输出前端地址、后端健康检查地址与常用命令。
+3. 按 `.env` 的 `LOG_HOST_DIR`（默认 `./logs`）创建宿主机日志目录；Linux 下会尝试把属主调整为后端容器用户 `10001:10001`（有 sudo/root 权限时），否则回退为对该目录加 `o+wx`，保证容器内非 root 用户可写入日志。
+4. 运行 `docker compose config -q` 校验编排文件。
+5. 运行 `docker compose up -d --build` 构建并启动全部服务。
+6. 轮询各容器健康状态，等待全部 `healthy` 且 `mysql-migrate` 以 0 退出（默认超时 300 秒，可用 `--timeout` / `-TimeoutSeconds` 调整）。
+7. 输出前端地址、后端健康检查地址、宿主机日志路径与常用命令。
 
 可选参数：
 
@@ -84,6 +85,7 @@ docker compose ps
 | `FRONTEND_PORT` | `8081` | 前端入口宿主机端口（对外） |
 | `BACKEND_PORT` | `9081` | 后端宿主机映射端口（默认仅 `127.0.0.1`） |
 | `BACKEND_BIND` | `127.0.0.1` | 后端映射绑定地址；设为 `0.0.0.0` 可局域网直连 |
+| `LOG_HOST_DIR` | `./logs` | 宿主机日志目录（挂载到后端容器 `/app/logs`，文件为 `uct8086-ai.log`）；可写绝对路径 |
 | `MYSQL_HOST_PORT` | `3307` | MySQL 宿主机映射端口（默认 `3307` 避开本机 3306） |
 | `POSTGRES_HOST_PORT` | `5433` | PostgreSQL 宿主机映射端口 |
 | `REDIS_HOST_PORT` | `6380` | Redis 宿主机映射端口 |
@@ -108,15 +110,15 @@ docker compose ps
 - **MySQL / PostgreSQL 的账号密码、库名只在数据卷为空时由镜像初始化生效**；已有数据卷修改 `.env` 凭据不会自动变更数据库内账号，需手动改库或重置数据卷。生产部署务必修改默认密码，并同步修改 `.env`。
 - `.env` 中的 `MYSQL_USER` / `MYSQL_PASSWORD` 同时驱动后端连接串（`MYSQL_HOST=mysql`、`MYSQL_PORT=3306`）与 `mysql-migrate`。
 - 后端连接串已改为环境变量驱动（`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`PGVECTOR_HOST`、`PGVECTOR_PORT`、`PGVECTOR_DB`、`PGVECTOR_USER`、`PGVECTOR_PASSWORD`），未设置时仍回退本机默认值，兼容本机直接 `mvn spring-boot:run` 开发。
+- 应用日志目录由 `LOG_DIR` 控制：本地默认 `./logs`（相对启动工作目录），容器内由 Dockerfile/Compose 固定为 `/app/logs`，并通过 `LOG_HOST_DIR` 挂载到宿主机（默认 `./logs`）。日志格式/级别/滚动策略见 [configuration.md](./configuration.md)。
 - 如需更换 npm/maven 镜像源：前端可在构建时传 `--build-arg NPM_REGISTRY=...` / `PNPM_VERSION=...`；后端编辑 `docker/maven-settings.xml`。
-- 如需持久化 `.uct8086`（系统技能 / MCP 文件配置）或日志到宿主机，可新建 `docker-compose.override.yml` 添加 bind mount；注意后端以非 root（uid 10001）运行，Linux 宿主机目录需 `chown -R 10001:10001` 对应目录：
+- 如需持久化 `.uct8086`（系统技能 / MCP 文件配置）到宿主机，可新建 `docker-compose.override.yml` 添加 bind mount；注意后端以非 root（uid 10001）运行，Linux 宿主机目录需 `chown -R 10001:10001` 对应目录。日志目录已默认挂载，无需再写 override；如手动执行 `docker compose up`（不经 deploy 脚本），请先执行 `mkdir -p logs && sudo chown -R 10001:10001 logs`（无 root 权限时可用 `chmod o+wx logs` 让容器用户可写）：
 
   ```yaml
   services:
     backend:
       volumes:
         - ./.uct8086:/app/.uct8086
-        - ./logs:/app/logs
   ```
 
 ## 5. 日常运维
@@ -132,17 +134,39 @@ curl -fsS http://127.0.0.1:9081/actuator/health
 
 ### 查看日志
 
+后端同时输出到控制台（Docker 日志）与文件（应用日志）。应用日志默认写入容器内 `/app/logs/uct8086-ai.log`，并通过 bind mount 映射到宿主机 `LOG_HOST_DIR`（默认 `./logs/uct8086-ai.log`），可直接在宿主机查看：
+
 ```bash
+# 宿主机查看应用日志（默认 ./logs/uct8086-ai.log；LOG_HOST_DIR 可改）
+tail -f logs/uct8086-ai.log
+ls -lh logs/                            # 当前文件 + 滚动历史 uct8086-ai.yyyy-MM-dd.i.log
+```
+
+```powershell
+# Windows PowerShell 查看应用日志
+Get-Content -Wait -Tail 100 .\logs\uct8086-ai.log
+Get-ChildItem .\logs
+```
+
+```bash
+# Docker 控制台日志（与文件内容一致，可用于不挂载宿主机目录的排障）
 docker compose logs -f backend         # 后端（含 Agent 调用/工具执行日志）
 docker compose logs -f frontend        # Nginx 访问/代理日志
 docker compose logs --tail=100 mysql-migrate   # 迁移结果
 docker compose logs -f mysql postgres redis
 ```
 
-后端同时写入容器内 `/app/logs/uct8086-ai.log`（非 root 用户可写，未挂载到宿主机）：
+日志滚动与保留（`src/main/resources/logback-spring.xml`）：当前文件 `uct8086-ai.log` 达到 50MB 或跨天滚动为 `uct8086-ai.yyyy-MM-dd.i.log`（不压缩），最多保留 30 天、历史文件总大小上限 5GB。日志级别与输出格式在 `application.yml` 的 `logging.level` / `logging.pattern` 中配置。
+
+清理日志（宿主机文件，`docker compose down` 不会删除 bind mount 中的日志）：
 
 ```bash
-docker compose exec backend tail -n 200 logs/uct8086-ai.log
+# 仅删除历史滚动文件（容器运行中通常可直接执行）
+rm -f logs/uct8086-ai.20*.log
+# 清空当前日志：建议先停后端再删除/截断，避免 Windows 文件占用
+docker compose stop backend
+rm -f logs/uct8086-ai*.log
+docker compose start backend
 ```
 
 ### 更新 / 重启
@@ -244,7 +268,8 @@ Get-Content -Raw docker/mysql/init/migration_add_session_state.sql |
 
 - 多阶段：`maven:3.9-eclipse-temurin-21` 构建 → `eclipse-temurin:21-jre` 运行。
 - 依赖缓存：先复制 `pom.xml` 执行 `dependency:go-offline`，并使用 BuildKit cache mount `/root/.m2/repository`；`docker/maven-settings.xml` 使用阿里云 Maven 镜像（可按需修改）。
-- 运行时：非 root 用户 `harness`（uid/gid 10001），`/app/logs`、`/app/.uct8086` 可写；`TZ` 可配置（默认 `Asia/Shanghai`），`LANG/LC_ALL=C.UTF-8`，JVM `-Dfile.encoding=UTF-8`，`JAVA_OPTS` 可配置（默认 `MaxRAMPercentage=75%`、G1GC）。
+- 运行时：非 root 用户 `harness`（uid/gid 10001），`/app/logs`、`/app/.uct8086` 可写；`LOG_DIR=/app/logs` 为默认日志目录（Compose 挂载到宿主机 `LOG_HOST_DIR`，默认 `./logs`）；`TZ` 可配置（默认 `Asia/Shanghai`），`LANG/LC_ALL=C.UTF-8`，JVM `-Dfile.encoding=UTF-8`，`JAVA_OPTS` 可配置（默认 `MaxRAMPercentage=75%`、G1GC）。
+- 日志：`logback-spring.xml` 同时挂载 `CONSOLE` 与滚动文件 `FILE`（`${LOG_DIR}/uct8086-ai.log`，50MB/30 天/5GB，不压缩），根级别 `INFO`，控制台/文件格式分别由 `logging.pattern.console` / `logging.pattern.file` 控制。
 - 健康检查：`/actuator/health`（`SecurityConfig` 已 `permitAll`），Dockerfile 与 Compose 均配置 `HEALTHCHECK`。
 - 运行时包含 `bash`、`curl` 等基础工具，但为最小化 JRE 镜像，未安装 Python/Node/Maven/Git；Agent 的 `bash` 工具只能使用镜像内已有命令，如需扩展请自行在 Dockerfile 增加。
 
@@ -263,6 +288,8 @@ Get-Content -Raw docker/mysql/init/migration_add_session_state.sql |
 - **Docker daemon 不可用**：脚本会提示 `Docker daemon is not reachable`；请先启动 Docker Desktop 或 `dockerd`。`docker compose config -q` 本身不依赖 daemon，可在无 daemon 时做静态校验。
 - **端口占用**：修改 `.env` 中 `FRONTEND_PORT` / `MYSQL_HOST_PORT` / `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` 等。默认宿主机端口已避开常见占用：前端 `8081`、MySQL `3307`、PostgreSQL `5433`、Redis `6380`、后端 `9081`（仅回环）；如宿主机无冲突可自行改回常用端口。
 - **后端一直不健康**：`docker compose logs backend` 查看；常见原因为未填写 `SPRING_AI_OPENAI_API_KEY`、MySQL 初始化失败或凭据与已有数据卷不一致。
+- **宿主机 `./logs` 没有日志或容器报权限错误**：确认 `.env` 的 `LOG_HOST_DIR` 指向的目录存在且可写；后端以 uid/gid `10001` 运行，Linux 下执行 `sudo chown -R 10001:10001 logs`（或 `chmod o+wx logs`）后重启后端（`docker compose restart backend`）。若通过 `docker compose up` 手动启动且目录不存在，Docker 可能以 root 创建该目录，同样需要处理权限。也可用 `docker compose logs backend` / `docker compose exec backend ls -l /app/logs` 进一步确认。
+- **日志占用磁盘过多**：日志保留 30 天且历史总大小上限 5GB；可删除历史滚动文件 `logs/uct8086-ai.20*.log`，或按需调小 `src/main/resources/logback-spring.xml` 的 `maxHistory` / `totalSizeCap`。
 - **`mysql-migrate` 失败**：查看 `docker compose logs mysql-migrate`；确认 `harness_session` 表存在；若使用已有数据卷且数据卷内的 MySQL 账号与 `.env` 不一致，需要用 root 登录容器手动同步账号或重置数据卷。
 - **Ollama**：未在 Compose 中启动；默认通过 `host.docker.internal:11434` 访问宿主机 Ollama。未运行 Ollama 时对话主流程可用，但知识库 RAG / 记忆向量检索不可用（相关异常捕获后降级）。
 - **前端 `dist` / `node_modules`**：已通过 `.dockerignore` 排除，镜像内始终重新构建。

@@ -1,0 +1,3 @@
+# 运行时应用日志目录（uct8086-ai.log 及滚动历史），日志文件已被 .gitignore 忽略。
+# 本地默认写入 ./logs；Docker 部署默认挂载宿主机 ./logs（LOG_HOST_DIR 可改）。
+# 查看/清理与排障见 docs/deployment.md 第 5、8 节，路径与环境变量见 docs/configuration.md。

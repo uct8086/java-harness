@@ -201,13 +201,16 @@ chmod +x deploy.sh && ./deploy.sh
 
 - 前端入口：<http://localhost:8081>（`FRONTEND_PORT` 可配置），默认账号 `admin / admin123`（首次登录后请修改）。
 - 后端健康检查：<http://127.0.0.1:9081/actuator/health>（默认仅本机回环映射；前端经 Nginx 同源反代 `/api`，SSE `/api/chat/stream` 已透传）。
-- 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷。
+- 应用日志：后端同时输出控制台（Docker 日志）与文件，容器内 `/app/logs/uct8086-ai.log` 默认挂载到宿主机 `./logs/uct8086-ai.log`（`LOG_HOST_DIR` 可改宿主机目录；`LOG_DIR` 可覆盖应用日志目录，容器默认 `/app/logs`）；按 50MB/天滚动，保留 30 天、总上限 5GB。
+- 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 或 `tail -f logs/uct8086-ai.log` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷（不删除宿主机 `logs/` 中的日志）。
 - 已有数据库升级 `state_json`：Compose 内置的 `mysql-migrate` 每次启动都会幂等检查缺列并执行 `migration_add_session_state.sql`（新库由 `init.sql` 直接建出完整 schema）；外部 MySQL 需手动执行迁移脚本。
 - 完整说明（服务拓扑、端口、`.env` 配置、日志、重置数据、已有库迁移与排障）见 [docs/deployment.md](./docs/deployment.md)。
 
 ### 本地开发依赖（不用 Docker 时）
 
 本机运行 `mvn spring-boot:run` 时，`application.yml` 默认连接 `127.0.0.1:3306`（MySQL）、`127.0.0.1:6379`（Redis）、`localhost:5432`（pgvector），也可用环境变量覆盖：`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`PGVECTOR_HOST`、`PGVECTOR_PORT`、`PGVECTOR_DB`、`PGVECTOR_USER`、`PGVECTOR_PASSWORD`。
+
+本机启动时应用日志默认写入项目根目录 `logs/uct8086-ai.log`（与容器内相同的滚动/保留策略，可用 `LOG_DIR` 环境变量改目录），同时保留控制台输出；配置见 [docs/configuration.md](./docs/configuration.md)。
 
 本地可直接使用 Compose 只启动依赖服务：`docker compose up -d mysql mysql-migrate postgres redis`（对应宿主机映射端口为 `3307` / `5433` / `6380`，本机启动后端时请设置 `MYSQL_PORT=3307`、`PGVECTOR_PORT=5433`、`REDIS_PORT=6380`，或改 `.env` 端口映射）。
 

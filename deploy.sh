@@ -93,6 +93,34 @@ frontend_port="${FRONTEND_PORT:-$(trim "$(get_env_value FRONTEND_PORT)")}"
 backend_port="${BACKEND_PORT:-$(trim "$(get_env_value BACKEND_PORT)")}"
 [ -n "$backend_port" ] || backend_port=9081
 
+log_host_dir="${LOG_HOST_DIR:-$(trim "$(get_env_value LOG_HOST_DIR)")}"
+[ -n "$log_host_dir" ] || log_host_dir="./logs"
+case "$log_host_dir" in
+    /*) log_path="$log_host_dir" ;;
+    *) log_path="$(pwd)/$log_host_dir" ;;
+esac
+mkdir -p "$log_path"
+# The backend container runs as uid/gid 10001; on Linux try to fix host log dir ownership, else print a chown hint.
+case "$(uname -s)" in
+    Linux*)
+        if [ "$(id -u)" -eq 0 ]; then
+            chown -R 10001:10001 "$log_path" 2>/dev/null || true
+        elif [ "$(id -u)" -ne 10001 ]; then
+            owner="$(stat -c '%u' "$log_path" 2>/dev/null || true)"
+            if [ "$owner" != "10001" ]; then
+                if command -v sudo >/dev/null 2>&1 && sudo -n chown -R 10001:10001 "$log_path" 2>/dev/null; then
+                    :
+                else
+                    # Cannot chown without root: let container uid 10001 write into the directory.
+                    chmod o+wx "$log_path" 2>/dev/null || true
+                    log "Granted other-write on host log directory for container uid 10001 (chmod o+wx)."
+                fi
+            fi
+        fi
+        ;;
+esac
+log "Host log directory: $log_path"
+
 # ---------- 3. Validate compose config ----------
 log "Validating docker compose configuration..."
 docker compose config -q || fail "docker compose config failed."
@@ -183,7 +211,8 @@ printf '\n%s\n' "Deployment completed successfully."
 printf '  Frontend (UI):   http://localhost:%s\n' "$frontend_port"
 printf '  Backend health:  http://127.0.0.1:%s/actuator/health\n' "$backend_port"
 printf '  Default login:   admin / admin123 (change it after first login)\n'
-printf '  Logs:            docker compose logs -f backend\n'
+printf '  Logs (host):     %s/uct8086-ai.log\n' "$log_path"
+printf '  Logs (docker):   docker compose logs -f backend\n'
 printf '  Stop:            docker compose down\n'
 printf '  Reset data:      docker compose down -v   (deletes MySQL/PostgreSQL/Redis volumes)\n'
 printf '  Docs:            docs/deployment.md\n'
