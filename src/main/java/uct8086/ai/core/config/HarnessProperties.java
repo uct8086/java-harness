@@ -83,6 +83,10 @@ public class HarnessProperties {
     @Getter
     private final Memory memory = new Memory();
 
+    /** Skills settings (progressive disclosure + Skill Tree + retrieve/rerank). */
+    @Getter
+    private final Skills skills = new Skills();
+
     // ========== Command sandbox (allow-list) ==========
 
     /** Whether to enforce a command allow-list for shell tools (e.g. bash). When enabled,
@@ -223,6 +227,65 @@ public class HarnessProperties {
 
         /** Cron for scheduled memory maintenance. */
         private String maintenanceCron = "0 30 3 * * *";
+    }
+
+    /**
+     * Skills configuration. Maps to {@code uct8086.ai.skills.*}; defaults match
+     * the values documented in {@code application.yml} and {@code docs/skills.md}.
+     */
+    @Getter
+    @Setter
+    public static class Skills {
+
+        /** Master switch for skill injection/routing (tools are also gated by tools-enabled). */
+        private boolean enabled = true;
+
+        /** Whether retrieval/tree routing is enabled. When false, a bounded static
+         *  Skill Tree directory is injected without recall/rerank. */
+        private boolean progressiveDisclosure = true;
+
+        /** Whether skill_load / skill_search tools are registered. */
+        private boolean toolsEnabled = true;
+
+        /** Skill count at or below which the full Skill Tree directory is injected
+         *  directly and LLM rerank is skipped. */
+        private int autoInjectThreshold = 12;
+
+        /** Hard character budget for the injected skill directory block. */
+        private int maxIndexChars = 4000;
+
+        /** Maximum number of skill entries shown in the injected directory. */
+        private int maxSkillsInPrompt = 12;
+
+        /** Maximum characters returned by skill_load (content truncated beyond this). */
+        private int maxSkillContentChars = 12000;
+
+        /** Coarse-recall Top-K candidates (keyword + optional embedding). */
+        private int recallTopK = 10;
+
+        /** Whether LLM rerank is enabled (still degrades if the LLM is unavailable). */
+        private boolean rerankEnabled = true;
+
+        /** Whether the LLM rerank call itself is enabled. */
+        private boolean rerankLlmEnabled = true;
+
+        /** Number of skills selected by LLM rerank. */
+        private int rerankTopN = 5;
+
+        /** Timeout for the LLM rerank call in milliseconds; on timeout recall order is used. */
+        private long rerankTimeoutMs = 8000;
+
+        /** Whether embedding similarity is attempted during coarse recall. */
+        private boolean embeddingEnabled = true;
+
+        /** Weight added to the cosine similarity in the hybrid recall score. */
+        private double embeddingWeight = 2.0;
+
+        /** Default topK for skill_search when omitted. */
+        private int searchDefaultTopK = 5;
+
+        /** Upper bound for model-requested skill_search topK. */
+        private int toolSearchMaxTopK = 20;
     }
 
 }

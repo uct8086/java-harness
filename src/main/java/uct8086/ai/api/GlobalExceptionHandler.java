@@ -63,4 +63,17 @@ public class GlobalExceptionHandler {
                         "message", e.getMessage()
                 ));
     }
+
+    /**
+     * Request validation failures (e.g. blank/long skill name) → 400 with the message.
+     */
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> handleIllegalArgument(IllegalArgumentException e) {
+        log.warn("Invalid request: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error", "bad_request",
+                        "message", e.getMessage() != null ? e.getMessage() : "Invalid request"
+                ));
+    }
 }

@@ -28,6 +28,8 @@
 | `description` | `description` → `summary`，并追加来源信息 `来源:SkillHub slug=xxx v1.2.0`（可 `--no-source` 关闭） |
 | `content` | `SKILL.md` **完整内容（含 frontmatter）**（可 `--strip-frontmatter` 去掉 frontmatter） |
 
+> **Skills v2（可选）**：`POST /api/skills` 现支持可选字段 `whenToUse` / `whenNotToUse` / `category` / `subcategory`（旧请求体保持兼容）。若需要触发场景、Skill Tree 分类与负样本边界，可在脚本中透传这些字段，或直接写入系统技能 `.md` 的 frontmatter（详见 [skills.md](./skills.md)）。已有数据库请先执行 `docker/mysql/init/migration_add_skills_v2.sql`。
+
 ## 用法
 
 ```bash

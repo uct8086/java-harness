@@ -37,6 +37,29 @@
 |--------|--------|------|
 | `uct8086.ai.memory.consolidation-cron` | `0 0 * * * *` | 记忆自动总结 cron（默认每小时） |
 
+## Skills（渐进加载 + Skill Tree + 召回重排）
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.skills.enabled` | `true` | Skills 注入/路由总开关 |
+| `uct8086.ai.skills.progressive-disclosure` | `true` | true：树/召回/重排；false：静态目录（无召回/LLM） |
+| `uct8086.ai.skills.tools-enabled` | `true` | 是否注册 `skill_load` / `skill_search` 工具 |
+| `uct8086.ai.skills.auto-inject-threshold` | `12` | 技能数 ≤ 阈值时直接注入完整 Skill Tree，跳过 LLM 重排 |
+| `uct8086.ai.skills.max-index-chars` | `4000` | 注入技能目录区块的硬字符预算 |
+| `uct8086.ai.skills.max-skills-in-prompt` | `12` | 注入目录最多展示的技能条数 |
+| `uct8086.ai.skills.max-skill-content-chars` | `12000` | `skill_load` 返回内容最大字符数（超出截断） |
+| `uct8086.ai.skills.recall-top-k` | `10` | 粗排召回候选数 |
+| `uct8086.ai.skills.rerank-enabled` | `true` | 是否启用 LLM 精排（失败自动降级） |
+| `uct8086.ai.skills.rerank-llm-enabled` | `true` | 是否允许发起 LLM 精排调用 |
+| `uct8086.ai.skills.rerank-top-n` | `5` | LLM 精排最多选中的技能数 |
+| `uct8086.ai.skills.rerank-timeout-ms` | `8000` | LLM 精排超时（毫秒），超时降级为粗排结果 |
+| `uct8086.ai.skills.embedding-enabled` | `true` | 粗排是否尝试 Embedding 相似度（失败降级关键词） |
+| `uct8086.ai.skills.embedding-weight` | `2.0` | Embedding 余弦相似度权重 |
+| `uct8086.ai.skills.search-default-top-k` | `5` | `skill_search` 默认 topK |
+| `uct8086.ai.skills.tool-search-max-top-k` | `20` | `skill_search` topK 上限 |
+
+详见 [skills.md](./skills.md)。
+
 ## 服务与模型
 
 | 配置项 | 默认值 | 说明 |
