@@ -9,6 +9,9 @@ package uct8086.ai.core.engine;
  *   <li>{@code turn} — agent loop turn started (carries turn number)</li>
  *   <li>{@code tool} — a tool was called (carries tool name + result summary)</li>
  *   <li>{@code response} — final assistant response (carries response text)</li>
+ *   <li>{@code clarification} — the query rewriter needs clarification before
+ *       calling the model (carries the question; the SSE payload also includes the
+ *       structured {@code question}/{@code reason}/{@code options})</li>
  *   <li>{@code error} — execution failed (carries error message)</li>
  *   <li>{@code done} — stream complete (carries usage stats)</li>
  * </ul>
@@ -29,6 +32,11 @@ public record ChatStreamEvent(String type, String content) {
 
     public static ChatStreamEvent response(String text) {
         return new ChatStreamEvent("response", text);
+    }
+
+    public static ChatStreamEvent clarification(String question, String reason) {
+        String content = reason == null || reason.isBlank() ? question : question + " (" + reason + ")";
+        return new ChatStreamEvent("clarification", content);
     }
 
     public static ChatStreamEvent error(String message) {

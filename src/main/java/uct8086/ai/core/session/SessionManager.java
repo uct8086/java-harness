@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import uct8086.ai.common.model.AgentMessage;
+import uct8086.ai.common.model.ConversationState;
 import uct8086.ai.common.model.SessionInfo;
 import uct8086.ai.persistence.MessageEntity;
 import uct8086.ai.persistence.MessageMapper;
@@ -38,6 +39,7 @@ import org.springframework.stereotype.Component;
  *       (ordered index for paginated listing)</li>
  *   <li>{@code harness:session:meta:{userId}:{id}} -&gt; single {@link SessionInfo} JSON (TTL 10m)</li>
  *   <li>{@code harness:session:messages:{userId}:{id}} -&gt; list of {@link AgentMessage} (TTL 10m)</li>
+ *   <li>{@code harness:session:state:{userId}:{id}} -&gt; single {@link ConversationState} JSON (TTL 10m)</li>
  * </ul>
  */
 @Component
@@ -48,6 +50,7 @@ public class SessionManager {
     private static final String CACHE_SESSION_ZSET_PREFIX = "harness:session:zset:";
     private static final String CACHE_SESSION_META_PREFIX = "harness:session:meta:";
     private static final String CACHE_SESSION_MESSAGES_PREFIX = "harness:session:messages:";
+    private static final String CACHE_SESSION_STATE_PREFIX = "harness:session:state:";
     private static final Duration CACHE_TTL = Duration.ofMinutes(10);
     private static final Duration ZSET_TTL = Duration.ofHours(24);
     /** Max number of messages loaded/cached per session. */
@@ -55,6 +58,7 @@ public class SessionManager {
 
     private static final TypeReference<SessionInfo> SESSION_INFO_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<AgentMessage>> MESSAGE_LIST_TYPE = new TypeReference<>() {};
+    private static final TypeReference<ConversationState> CONVERSATION_STATE_TYPE = new TypeReference<>() {};
 
     private final SessionMapper sessionMapper;
     private final MessageMapper messageMapper;
@@ -201,6 +205,76 @@ public class SessionManager {
         return listSessions(userId, 0, 20);
     }
 
+    // ========== Structured conversation state ==========
+
+    /**
+     * Read the structured conversation state of a session (Redis-cached, MySQL-backed).
+     * Missing/null/blank {@code state_json} (legacy sessions) or unparseable JSON yields
+     * {@link Optional#empty()} rather than an error.
+     */
+    public Optional<ConversationState> getState(Long userId, String sessionId) {
+        if (userId == null || sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        String cacheKey = stateCacheKey(userId, sessionId);
+        Optional<ConversationState> cached = readCache(cacheKey, CONVERSATION_STATE_TYPE);
+        if (cached.isPresent()) {
+            log.debug("[SESSION-STATE] userId={} session={} 缓存命中", userId, sessionId);
+            return cached;
+        }
+        SessionEntity entity = sessionMapper.selectById(sessionId);
+        if (entity == null || !userId.equals(entity.getUserId())) {
+            return Optional.empty();
+        }
+        String json = entity.getStateJson();
+        if (json == null || json.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            ConversationState state = objectMapper.readValue(json, CONVERSATION_STATE_TYPE);
+            cacheJson(cacheKey, state);
+            log.debug("[SESSION-STATE] userId={} session={} 缓存未命中, 从DB加载", userId, sessionId);
+            return Optional.ofNullable(state);
+        } catch (Exception e) {
+            log.warn("Failed to deserialize state_json for session {}: {}", sessionId, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Persist the structured conversation state of a session, verifying ownership.
+     * Writes through to both MySQL ({@code state_json}) and the Redis state cache.
+     *
+     * <p>Only {@code state_json} is updated, so {@code message_count}/timestamps set by
+     * {@link #addMessage} are not clobbered.
+     *
+     * @return {@code true} when the state was persisted
+     */
+    public boolean updateState(Long userId, String sessionId, ConversationState state) {
+        if (userId == null || sessionId == null || sessionId.isBlank() || state == null) {
+            return false;
+        }
+        SessionEntity entity = sessionMapper.selectById(sessionId);
+        if (entity == null || !userId.equals(entity.getUserId())) {
+            log.warn("Session not found or not owned by user {}: {}", userId, sessionId);
+            return false;
+        }
+        try {
+            String json = objectMapper.writeValueAsString(state);
+            int updated = sessionMapper.updateStateJson(sessionId, json);
+            if (updated <= 0) {
+                log.warn("Session state update affected {} rows for session {}", updated, sessionId);
+                return false;
+            }
+            cacheJson(stateCacheKey(userId, sessionId), state);
+            log.debug("[SESSION-STATE] userId={} session={} 状态已持久化", userId, sessionId);
+            return true;
+        } catch (Exception e) {
+            log.warn("Failed to persist state for session {} user {}: {}", sessionId, userId, e.getMessage());
+            return false;
+        }
+    }
+
     /**
      * Attempt to read a page of sessions from the ZSET + meta caches. Returns null when
      * Redis is unavailable or the ZSET does not exist (caller falls back to DB).
@@ -259,6 +333,7 @@ public class SessionManager {
                 .eq(MessageEntity::getSessionId, sessionId));
         sessionMapper.deleteById(sessionId);
         invalidateMessagesCache(userId, sessionId);
+        invalidateStateCache(userId, sessionId);
         removeFromZsetAndMeta(userId, sessionId);
         log.info("Deleted session: {} for user {}", sessionId, userId);
         return true;
@@ -276,6 +351,7 @@ public class SessionManager {
         clearUserZset(userId);
         ids.forEach(id -> {
             invalidateMessagesCache(userId, id);
+            invalidateStateCache(userId, id);
             deleteSessionMeta(userId, id);
         });
         log.info("All sessions cleared for user {}", userId);
@@ -293,6 +369,10 @@ public class SessionManager {
 
     private static String messagesCacheKey(Long userId, String sessionId) {
         return CACHE_SESSION_MESSAGES_PREFIX + userId + ":" + sessionId;
+    }
+
+    private static String stateCacheKey(Long userId, String sessionId) {
+        return CACHE_SESSION_STATE_PREFIX + userId + ":" + sessionId;
     }
 
     /** Update (or insert) the ZSET score and per-session meta for the given entity. */
@@ -390,6 +470,14 @@ public class SessionManager {
             redisTemplate.delete(messagesCacheKey(userId, sessionId));
         } catch (Exception e) {
             log.warn("Failed to invalidate messages cache for session {} user {}", sessionId, userId, e);
+        }
+    }
+
+    private void invalidateStateCache(Long userId, String sessionId) {
+        try {
+            redisTemplate.delete(stateCacheKey(userId, sessionId));
+        } catch (Exception e) {
+            log.warn("Failed to invalidate state cache for session {} user {}", sessionId, userId, e);
         }
     }
 

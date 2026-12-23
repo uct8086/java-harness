@@ -26,6 +26,24 @@ public class HarnessProperties {
     @Getter
     private int maxHistoryMessages = 10;
 
+    // ========== Query Rewrite (rule fast path + LLM fallback) ==========
+
+    /** Whether the LLM fallback query rewriter is enabled. When false, only rule-based
+     *  rewriting runs (the chat model is never called for rewriting). Default true. */
+    @Getter
+    private boolean rewriteLlmEnabled = true;
+
+    /** Minimum confidence accepted from the LLM rewrite. Below this threshold the
+     *  rewrite is not applied: the raw query and previous state are kept and a
+     *  pendingClarify question is produced. Default 0.6. */
+    @Getter
+    private double rewriteConfidenceThreshold = 0.6;
+
+    /** Number of recent history messages (user/assistant) passed to the LLM query
+     *  rewriter. Default 6. */
+    @Getter
+    private int rewriteHistoryMessages = 6;
+
     /** MCP tool call request timeout in seconds. A slow/unresponsive MCP server will
      *  fail the call after this duration instead of blocking the agent loop. */
     @Getter

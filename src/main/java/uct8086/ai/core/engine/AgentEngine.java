@@ -3,7 +3,9 @@ package uct8086.ai.core.engine;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -37,11 +39,14 @@ import org.springframework.stereotype.Component;
 
 import uct8086.ai.common.enums.PermissionMode;
 import uct8086.ai.common.model.AgentMessage;
+import uct8086.ai.common.model.ConversationState.PendingClarify;
 import uct8086.ai.common.model.TokenUsage;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.coordinator.AgentScope;
 import uct8086.ai.coordinator.OrchestrationMode;
 import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.core.conversation.QueryRewriteResult;
+import uct8086.ai.core.conversation.QueryRewriteService;
 import uct8086.ai.core.cost.CostTracker;
 import uct8086.ai.core.permission.PermissionChecker;
 import uct8086.ai.core.prompt.PromptAssembler;
@@ -73,6 +78,7 @@ public class AgentEngine {
     private final ChatMetrics chatMetrics;
     private final SkillRegistry skillRegistry;
     private final MemoryVectorService memoryVectorService;
+    private final QueryRewriteService queryRewriteService;
 
     @Autowired(required = false)
     @Qualifier("pgVectorStore")
@@ -90,7 +96,8 @@ public class AgentEngine {
                        McpConnectionManager mcpConnectionManager,
                        ChatMetrics chatMetrics,
                        SkillRegistry skillRegistry,
-                       MemoryVectorService memoryVectorService) {
+                       MemoryVectorService memoryVectorService,
+                       QueryRewriteService queryRewriteService) {
         this.chatModel = chatModel;
         this.toolRegistry = toolRegistry;
         this.toolExecutionService = toolExecutionService;
@@ -104,6 +111,77 @@ public class AgentEngine {
         this.chatMetrics = chatMetrics;
         this.skillRegistry = skillRegistry;
         this.memoryVectorService = memoryVectorService;
+        this.queryRewriteService = queryRewriteService;
+    }
+
+    /**
+     * Resolve the query sent downstream (RAG, model, tools): for main-agent turns the
+     * query is rewritten against the persisted conversation state (step 1-2), while
+     * sub-agent task prompts are passed through unchanged.
+     */
+    private QueryRewriteResult resolveQuery(Long userId, String sessionId, String rawQuery, AgentScope scope) {
+        if (scope != AgentScope.MAIN) {
+            return new QueryRewriteResult(rawQuery, null, false);
+        }
+        return queryRewriteService.rewriteAndPersist(userId, sessionId, rawQuery);
+    }
+
+    /**
+     * Short-circuit a main-agent turn that needs clarification before the model is
+     * invoked: persist the raw user turn and the clarification question as an
+     * assistant message, and return a successful loop result with zero usage. No
+     * ChatModel, RAG, memory search or tool callbacks are touched.
+     */
+    private AgentLoopResult clarificationResult(Long userId, String sessionId, String userPrompt,
+                                                QueryRewriteResult rewriteResult) {
+        PendingClarify pending = rewriteResult.state().pendingClarify();
+        String question = pending.question();
+        String reason = pending.reason();
+        sessionManager.addMessage(userId, sessionId, AgentMessage.user(userPrompt));
+        sessionManager.addMessage(userId, sessionId, AgentMessage.assistant(question));
+        log.info("[CLARIFY-SHORT-CIRCUIT] session={} reason={} question='{}' (sync)",
+                sessionId, reason, question);
+        return AgentLoopResult.clarification(question, reason, List.of());
+    }
+
+    /**
+     * Streaming counterpart of {@link #clarificationResult}: persist the user turn and
+     * the clarification as an assistant message, then push a {@code session} event, a
+     * {@code clarification} event (JSON object with question/reason/options) and a
+     * {@code done} event with zero usage. The model is never called and no {@code error}
+     * event is emitted.
+     */
+    private void emitClarificationStream(Long userId, String sessionId, String userPrompt,
+                                         QueryRewriteResult rewriteResult, SseEmitter emitter) {
+        PendingClarify pending = rewriteResult.state().pendingClarify();
+        String question = pending.question();
+        String reason = pending.reason();
+        sessionManager.addMessage(userId, sessionId, AgentMessage.user(userPrompt));
+        sessionManager.addMessage(userId, sessionId, AgentMessage.assistant(question));
+        log.info("[CLARIFY-SHORT-CIRCUIT] session={} reason={} question='{}' (stream)",
+                sessionId, reason, question);
+        try {
+            emitter.send(SseEmitter.event().name("session")
+                    .data(Map.of("sessionId", sessionId)));
+            Map<String, Object> clarification = new LinkedHashMap<>();
+            clarification.put("question", question);
+            clarification.put("reason", reason);
+            clarification.put("options", List.of());
+            emitter.send(SseEmitter.event().name("clarification").data(clarification));
+            Map<String, Object> done = new LinkedHashMap<>();
+            done.put("sessionId", sessionId);
+            done.put("inputTokens", 0L);
+            done.put("outputTokens", 0L);
+            done.put("totalTokens", 0L);
+            done.put("cost", 0.0);
+            emitter.send(SseEmitter.event().name("done").data(done));
+            emitter.complete();
+        } catch (IllegalStateException alreadyCompleted) {
+            log.warn("Stream emitter already completed when sending clarification for session {}", sessionId);
+        } catch (Exception e) {
+            log.error("Stream clarification delivery failed for session {}", sessionId, e);
+            emitter.completeWithError(e);
+        }
     }
 
     /**
@@ -343,11 +421,18 @@ public class AgentEngine {
         ToolExecutionContext context = new ToolExecutionContext(
                 session.id(), workingDir, permissionMode);
 
-        String baseSystemPrompt = buildSystemPrompt(userId, userPrompt, additionalContext, excludedTools);
-        final String systemPrompt = enrichWithRag(baseSystemPrompt, userPrompt);
+        QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, scope);
+        if (scope == AgentScope.MAIN && rewriteResult.needsClarification()) {
+            return clarificationResult(userId, session.id(), userPrompt, rewriteResult);
+        }
+        final String resolvedQuery = rewriteResult.resolvedQuery();
+        String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, additionalContext, excludedTools);
+        final String systemPrompt = enrichWithRag(baseSystemPrompt, resolvedQuery);
         // Load prior conversation history BEFORE persisting the current turn, so the
         // history injected into the prompt excludes the current user message (which is
         // appended separately via .user(...)).
+        // The original (raw) user message is preserved in MySQL history for auditing;
+        // downstream model/RAG use the resolved query instead.
         List<Message> historyMessages = buildHistoryMessages(userId, session.id());
         sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
 
@@ -386,7 +471,7 @@ public class AgentEngine {
 
             ChatClientResponse clientResponse = chatClient.prompt()
                     .messages(historyMessages)
-                    .user(userPrompt)
+                    .user(resolvedQuery)
                     .call()
                     .chatClientResponse();
 
@@ -443,9 +528,16 @@ public class AgentEngine {
         Path workingDir = Path.of(properties.getWorkingDirectory());
         ToolExecutionContext context = new ToolExecutionContext(session.id(), workingDir, permissionMode);
 
-        String baseSystemPrompt = buildSystemPrompt(userId, userPrompt, null, orchestrationExcludedTools(AgentScope.MAIN));
-        final String systemPrompt = enrichWithRag(baseSystemPrompt, userPrompt);
+        QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, AgentScope.MAIN);
+        if (rewriteResult.needsClarification()) {
+            emitClarificationStream(userId, session.id(), userPrompt, rewriteResult, emitter);
+            return;
+        }
+        final String resolvedQuery = rewriteResult.resolvedQuery();
+        String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, null, orchestrationExcludedTools(AgentScope.MAIN));
+        final String systemPrompt = enrichWithRag(baseSystemPrompt, resolvedQuery);
         // Load prior history before persisting the current turn (see executeInternal).
+        // The original (raw) user message is preserved in MySQL history for auditing.
         List<Message> historyMessages = buildHistoryMessages(userId, session.id());
         sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
 
@@ -486,7 +578,7 @@ public class AgentEngine {
 
             Flux<ChatClientResponse> flux = chatClient.prompt()
                     .messages(historyMessages)
-                    .user(userPrompt)
+                    .user(resolvedQuery)
                     .stream()
                     .chatClientResponse();
 
@@ -534,7 +626,7 @@ public class AgentEngine {
                     // (DeepSeek streaming omits usage without stream_options.include_usage),
                     // estimate tokens so cost tracking still works.
                     long in = inputTokens[0] > 0 ? inputTokens[0]
-                            : estimateTokens(systemPrompt) + estimateTokens(userPrompt);
+                            : estimateTokens(systemPrompt) + estimateTokens(resolvedQuery);
                     long out = outputTokens[0] > 0 ? outputTokens[0]
                             : estimateTokens(response);
 

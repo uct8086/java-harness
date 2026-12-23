@@ -134,6 +134,16 @@ uct8086:
     context-compression: true
     compression-threshold: 100000
 
+    # ========== Query Rewrite (rule fast path + LLM fallback) ==========
+    # Enable LLM fallback rewriting when rules cannot resolve an ellipsis/reference.
+    # When false, rewriting is rule-only (the chat model is never called for rewrites).
+    rewrite-llm-enabled: true
+    # Minimum LLM rewrite confidence to accept its resolved query/state; below this
+    # threshold the raw query + previous state are kept with a pendingClarify question.
+    rewrite-confidence-threshold: 0.6
+    # Number of recent user/assistant messages shown to the LLM rewriter.
+    rewrite-history-messages: 6
+
     # Working directory for file operations
     working-directory: ${user.dir}
 

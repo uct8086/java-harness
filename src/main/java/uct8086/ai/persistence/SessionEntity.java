@@ -36,4 +36,8 @@ public class SessionEntity {
     /** Internal sessions (sub-agent sessions spawned by orchestration tools) are hidden from the session list. */
     @TableField("internal")
     private Boolean internal;
+
+    /** Structured conversation state (JSON). Null or blank for legacy sessions means "no state". */
+    @TableField("state_json")
+    private String stateJson;
 }

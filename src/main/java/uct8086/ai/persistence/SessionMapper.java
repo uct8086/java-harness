@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 import java.util.List;
 
@@ -20,4 +21,8 @@ public interface SessionMapper extends BaseMapper<SessionEntity> {
     List<SessionEntity> findByUserIdOrderByUpdatedAtDescPaged(@Param("userId") Long userId,
                                                               @Param("offset") long offset,
                                                               @Param("limit") int limit);
+
+    /** Update only {@code state_json} (structured conversation state) for a session. */
+    @Update("UPDATE harness_session SET state_json = #{stateJson} WHERE id = #{id}")
+    int updateStateJson(@Param("id") String id, @Param("stateJson") String stateJson);
 }
