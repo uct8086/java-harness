@@ -44,8 +44,13 @@ public class HarnessCoreAutoConfiguration {
                 && properties.getMemory().isToolsEnabled();
         boolean skillToolsEnabled = properties.getSkills().isEnabled()
                 && properties.getSkills().isToolsEnabled();
-        log.info("Registering {} harness tools (orchestration mode: {}, memoryTools: {}, skillTools: {})...",
-                tools.size(), mode, memoryToolsEnabled, skillToolsEnabled);
+        boolean knowledgeToolsEnabled = properties.getRag().isEnabled()
+                && properties.getRag().isToolsEnabled();
+        boolean wikiToolsEnabled = properties.getRag().isEnabled()
+                && properties.getRag().isWikiEnabled()
+                && properties.getRag().isWikiToolsEnabled();
+        log.info("Registering {} harness tools (orchestration mode: {}, memoryTools: {}, skillTools: {}, knowledgeTools: {}, wikiTools: {})...",
+                tools.size(), mode, memoryToolsEnabled, skillToolsEnabled, knowledgeToolsEnabled, wikiToolsEnabled);
         for (HarnessTool tool : tools) {
             // LOCAL mode: the orchestration primitives stay out of the registry
             // entirely, so they never show up in prompts or tool callbacks.
@@ -61,6 +66,16 @@ public class HarnessCoreAutoConfiguration {
             // / uct8086.ai.skills.enabled).
             if (!skillToolsEnabled && tool.getName() != null && tool.getName().startsWith("skill_")) {
                 log.info("Skipping skill tool (skill tools disabled): {}", tool.getName());
+                continue;
+            }
+            // Knowledge/RAG tools are gated by uct8086.ai.rag.enabled && tools-enabled.
+            if (!knowledgeToolsEnabled && tool.getName() != null && tool.getName().startsWith("knowledge_")) {
+                log.info("Skipping knowledge tool (knowledge tools disabled): {}", tool.getName());
+                continue;
+            }
+            // Wiki tools are gated by rag.enabled && rag.wiki-enabled && rag.wiki-tools-enabled.
+            if (!wikiToolsEnabled && tool.getName() != null && tool.getName().startsWith("wiki_")) {
+                log.info("Skipping wiki tool (wiki tools disabled): {}", tool.getName());
                 continue;
             }
             toolRegistry.register(tool);

@@ -60,6 +60,73 @@
 
 详见 [skills.md](./skills.md)。
 
+## 知识库 / RAG（阶段 A）
+
+知识库使用 MySQL 真相源（`harness_knowledge_document` / `harness_knowledge_chunk`）+ 独立
+pgvector 向量表（`knowledge_chunk_vec`）+ 混合检索（向量 + FULLTEXT/LIKE 稀疏召回 + RRF +
+可选 LLM 精排）+ `knowledge_search` / `knowledge_read` 工具。完整说明见 [rag.md](./rag.md)。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.rag.enabled` | `true` | RAG 注入与 `knowledge_`/`wiki_` 工具总开关 |
+| `uct8086.ai.rag.tools-enabled` | `true` | 是否注册 `knowledge_search` / `knowledge_read` 工具 |
+| `uct8086.ai.rag.default-visibility` | `shared` | ingest 默认可见性（`shared`/`private`） |
+| `uct8086.ai.rag.vector-table` | `knowledge_chunk_vec` | 知识库独立 pgvector 表名（不再与 Memory 共用 `vector_store`） |
+| `uct8086.ai.rag.dimensions` | `1024` | 向量维度（需与 embedding 模型一致） |
+| `uct8086.ai.rag.auto-inject-enabled` | `true` | 是否自动向 system prompt 注入知识块 |
+| `uct8086.ai.rag.inject-max-chars` | `4000` | 注入知识块硬字符预算 |
+| `uct8086.ai.rag.inject-top-k` | `4` | 注入最多命中条数 |
+| `uct8086.ai.rag.recall-top-k` | `20` | 向量/稀疏召回候选数 |
+| `uct8086.ai.rag.similarity-threshold` | `0.0` | 向量相似度阈值（0=接受全部） |
+| `uct8086.ai.rag.hybrid-enabled` | `true` | 是否融合向量 + 稀疏召回（RRF） |
+| `uct8086.ai.rag.rrf-k` | `60` | RRF 常数 k |
+| `uct8086.ai.rag.rerank-enabled` | `true` | 是否启用 LLM 精排（失败自动降级融合顺序） |
+| `uct8086.ai.rag.rerank-llm-enabled` | `true` | 是否允许发起精排 LLM 调用 |
+| `uct8086.ai.rag.rerank-top-n` | `4` | 精排优先选出的候选数 |
+| `uct8086.ai.rag.rerank-timeout-ms` | `8000` | 精排超时（毫秒） |
+| `uct8086.ai.rag.rerank-cost-session` | `rag-rerank` | 精排 CostTracker 伪会话 |
+| `uct8086.ai.rag.chunk-size` | `800` | 子块字符大小 |
+| `uct8086.ai.rag.chunk-overlap` | `120` | 相邻子块重叠字符数 |
+| `uct8086.ai.rag.parent-chunk-enabled` | `true` | 是否启用 Small-to-Big 父块扩展 |
+| `uct8086.ai.rag.parent-chunk-size` | `2000` | 父块窗口最大字符数 |
+| `uct8086.ai.rag.max-ingest-chars` | `200000` | 单文档最大摄取字符数 |
+| `uct8086.ai.rag.max-top-k` | `20` | 搜索 API topK 上限 |
+| `uct8086.ai.rag.search-default-top-k` | `5` | 搜索/工具默认 topK |
+| `uct8086.ai.rag.tool-search-max-top-k` | `20` | `knowledge_search` topK 上限 |
+| `uct8086.ai.rag.read-max-chars` | `12000` | `knowledge_read` 返回正文最大字符数 |
+| `uct8086.ai.rag.consumed-dedup-enabled` | `true` | 同 session 已消费 chunk 去重（Redis best-effort） |
+| `uct8086.ai.rag.consumed-ttl-seconds` | `1800` | consumed 集合 TTL（秒） |
+| `uct8086.ai.rag.consumed-max-ids` | `200` | consumed 集合最大 id 数 |
+| `uct8086.ai.rag.embedding-model` | `bge-m3` | 分块记录的 embedding 模型元数据（可选） |
+| `uct8086.ai.rag.embedding-version` | `1` | 分块记录的 embedding 版本元数据（可选） |
+| `uct8086.ai.rag.wiki-enabled` | `true` | LLM Wiki 总开关（wiki-first 路由与 wiki 工具注册） |
+| `uct8086.ai.rag.wiki-first-enabled` | `true` | 综合类 query 优先 wiki 路由 |
+| `uct8086.ai.rag.wiki-first-keywords` | 总结/综述/概述/主题/对比/比较/演变/发展/关系/区别/有哪些观点/梳理/归纳/概览/全局/整体/历史 | 综合类意图关键词列表 |
+| `uct8086.ai.rag.wiki-tools-enabled` | `true` | 是否注册 `wiki_search` / `wiki_read` 工具 |
+| `uct8086.ai.rag.wiki-search-default-top-k` | `3` | `wiki_search` 默认 topK |
+| `uct8086.ai.rag.wiki-search-max-top-k` | `10` | `wiki_search` topK 上限 |
+| `uct8086.ai.rag.wiki-max-pages` | `1` | 每次 wiki-first 注入的最大 wiki 页数 |
+| `uct8086.ai.rag.wiki-max-chars` | `2500` | wiki 注入页面内容最大字符数（同时受 `inject-max-chars` 约束） |
+| `uct8086.ai.rag.wiki-build-max-chunks` | `40` | 构建 wiki 最多取用 chunk 数 |
+| `uct8086.ai.rag.wiki-build-max-chars` | `16000` | 构建 wiki 候选源内容总字符上限 |
+| `uct8086.ai.rag.wiki-build-timeout-ms` | `30000` | 构建 wiki 的 LLM 调用超时（毫秒） |
+| `uct8086.ai.rag.wiki-auto-refresh-enabled` | `false` | 是否定时刷新 stale wiki |
+| `uct8086.ai.rag.wiki-refresh-cron` | `0 0 4 * * *` | stale wiki 定时刷新 cron |
+| `uct8086.ai.rag.wiki-refresh-max-pages` | `5` | 每次定时刷新最多重建的 stale 页数 |
+| `uct8086.ai.rag.wiki-build-cost-session` | `rag-wiki-build` | wiki 构建 LLM 用量记账伪会话 |
+
+## 可观测 / Trace
+
+全流程 trace 落库 `harness_trace_event`（best-effort），同时通过 MDC 让日志带 `[traceId]`。完整
+stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10 节。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.observability.enabled` | `true` | Trace 记录总开关 |
+| `uct8086.ai.observability.db-enabled` | `true` | 是否落库 `harness_trace_event`（false 时仅保留 context/MDC） |
+| `uct8086.ai.observability.capture-content` | `true` | 是否将 query/answer 等正文预览写入 attributes（默认开、截断） |
+| `uct8086.ai.observability.attr-max-chars` | `2000` | 单个字符串属性最大字符数，超出截断 |
+
 ## 服务与模型
 
 | 配置项 | 默认值 | 说明 |

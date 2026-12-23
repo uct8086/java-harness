@@ -9,6 +9,8 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import uct8086.ai.common.exception.CostLimitExceededException;
 import uct8086.ai.common.exception.Uct8086Exception;
 import uct8086.ai.memory.MemoryValidationException;
+import uct8086.ai.rag.KnowledgeNotFoundException;
+import uct8086.ai.rag.KnowledgeValidationException;
 
 import java.util.Map;
 
@@ -48,6 +50,32 @@ public class GlobalExceptionHandler {
                 .body(Map.of(
                         "error", "memory_rejected",
                         "message", e.getMessage() != null ? e.getMessage() : "Memory rejected"
+                ));
+    }
+
+    /**
+     * Knowledge ingest/search validation failures → 400.
+     */
+    @ExceptionHandler(KnowledgeValidationException.class)
+    public ResponseEntity<Map<String, Object>> handleKnowledgeValidation(KnowledgeValidationException e) {
+        log.warn("Knowledge request rejected: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error", "knowledge_rejected",
+                        "message", e.getMessage() != null ? e.getMessage() : "Knowledge request rejected"
+                ));
+    }
+
+    /**
+     * Missing/inaccessible knowledge document or chunk → 404.
+     */
+    @ExceptionHandler(KnowledgeNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleKnowledgeNotFound(KnowledgeNotFoundException e) {
+        log.warn("Knowledge resource not found: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of(
+                        "error", "not_found",
+                        "message", e.getMessage() != null ? e.getMessage() : "Knowledge resource not found"
                 ));
     }
 

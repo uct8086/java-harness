@@ -2,6 +2,7 @@ package uct8086.ai.core.config;
 
 import lombok.Getter;
 import lombok.Setter;
+import java.util.List;
 import uct8086.ai.common.enums.PermissionMode;
 import uct8086.ai.coordinator.OrchestrationMode;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -86,6 +87,14 @@ public class HarnessProperties {
     /** Skills settings (progressive disclosure + Skill Tree + retrieve/rerank). */
     @Getter
     private final Skills skills = new Skills();
+
+    /** Knowledge base / RAG settings (unified retrieval + Agentic tools + LLM Wiki). */
+    @Getter
+    private final Rag rag = new Rag();
+
+    /** Observability / full-flow trace settings. */
+    @Getter
+    private final Observability observability = new Observability();
 
     // ========== Command sandbox (allow-list) ==========
 
@@ -286,6 +295,177 @@ public class HarnessProperties {
 
         /** Upper bound for model-requested skill_search topK. */
         private int toolSearchMaxTopK = 20;
+    }
+
+    /**
+     * Knowledge base / RAG configuration. Maps to {@code uct8086.ai.rag.*}; defaults match
+     * the values documented in {@code application.yml} and {@code docs/rag.md}.
+     */
+    @Getter
+    @Setter
+    public static class Rag {
+
+        /** Master switch for RAG injection and knowledge_ / wiki_ agent tools. */
+        private boolean enabled = true;
+
+        /** Whether the knowledge_search / knowledge_read agent tools are registered. */
+        private boolean toolsEnabled = true;
+
+        /** Default visibility for ingested documents: shared or private. */
+        private String defaultVisibility = "shared";
+
+        /** PostgreSQL/pgvector table storing knowledge chunk vectors. */
+        private String vectorTable = "knowledge_chunk_vec";
+
+        /** Embedding dimensions (must match the embedding model; bge-m3 = 1024). */
+        private int dimensions = 1024;
+
+        /** Whether AgentEngine auto-injects relevant knowledge into the system prompt. */
+        private boolean autoInjectEnabled = true;
+
+        /** Hard character budget for the injected knowledge block. */
+        private int injectMaxChars = 4000;
+
+        /** Maximum knowledge hits injected into the system prompt. */
+        private int injectTopK = 4;
+
+        /** Candidate count requested from vector/sparse recall before fusion. */
+        private int recallTopK = 20;
+
+        /** Minimum vector similarity accepted (0.0 = accept all). */
+        private double similarityThreshold = 0.0;
+
+        /** Whether vector + sparse (FULLTEXT/LIKE) recall are fused with RRF. */
+        private boolean hybridEnabled = true;
+
+        /** Reciprocal rank fusion constant k. */
+        private double rrfK = 60.0;
+
+        /** Whether LLM rerank is enabled (still degrades to fused order on failure). */
+        private boolean rerankEnabled = true;
+
+        /** Whether the LLM rerank call itself is enabled. */
+        private boolean rerankLlmEnabled = true;
+
+        /** Number of candidates prioritized by LLM rerank. */
+        private int rerankTopN = 4;
+
+        /** Timeout for the LLM rerank call in milliseconds. */
+        private long rerankTimeoutMs = 8000;
+
+        /** Child chunk size in characters. */
+        private int chunkSize = 800;
+
+        /** Overlap between adjacent child chunks in characters. */
+        private int chunkOverlap = 120;
+
+        /** Whether Small-to-Big parent context expansion is enabled. */
+        private boolean parentChunkEnabled = true;
+
+        /** Maximum parent context chunk size in characters. */
+        private int parentChunkSize = 2000;
+
+        /** Maximum accepted document content length for ingest. */
+        private int maxIngestChars = 200000;
+
+        /** Upper bound for search/API topK. */
+        private int maxTopK = 20;
+
+        /** Default topK for search APIs / tools when omitted. */
+        private int searchDefaultTopK = 5;
+
+        /** Upper bound for model-requested knowledge_search topK. */
+        private int toolSearchMaxTopK = 20;
+
+        /** Maximum characters returned by knowledge_read / read API. */
+        private int readMaxChars = 12000;
+
+        /** Whether knowledge_search filters out chunk ids already consumed in the session. */
+        private boolean consumedDedupEnabled = true;
+
+        /** TTL in seconds for the per-session consumed chunk id set. */
+        private int consumedTtlSeconds = 1800;
+
+        /** Maximum chunk ids kept in the per-session consumed set. */
+        private int consumedMaxIds = 200;
+
+        /** Embedding model name recorded on chunks (optional). */
+        private String embeddingModel = "bge-m3";
+
+        /** Embedding version recorded on chunks (optional). */
+        private String embeddingVersion = "1";
+
+        /** Master switch for LLM Wiki (phase B). */
+        private boolean wikiEnabled = true;
+
+        /** Whether composite/summary queries route to active wiki pages first (phase B). */
+        private boolean wikiFirstEnabled = true;
+
+        /** Keywords indicating a synthesis/composite query eligible for wiki-first routing (phase B). */
+        private List<String> wikiFirstKeywords = List.of(
+                "总结", "综述", "概述", "主题", "对比", "比较", "演变", "发展", "关系", "区别",
+                "有哪些观点", "梳理", "归纳", "概览", "全局", "整体", "历史");
+
+        /** Whether wiki_search / wiki_read tools are registered (phase B). */
+        private boolean wikiToolsEnabled = true;
+
+        /** Default topK for wiki_search / wiki context lookup (phase B). */
+        private int wikiSearchDefaultTopK = 3;
+
+        /** Upper bound for wiki_search topK (phase B). */
+        private int wikiSearchMaxTopK = 10;
+
+        /** Maximum wiki pages injected per prompt (phase B). */
+        private int wikiMaxPages = 1;
+
+        /** Maximum wiki characters injected per prompt (phase B). */
+        private int wikiMaxChars = 2500;
+
+        /** Maximum chunks used to build one wiki page (phase B). */
+        private int wikiBuildMaxChunks = 40;
+
+        /** Maximum source characters sent to the wiki builder LLM (phase B). */
+        private int wikiBuildMaxChars = 16000;
+
+        /** Timeout for the wiki builder LLM call in milliseconds (phase B). */
+        private long wikiBuildTimeoutMs = 30000;
+
+        /** Whether stale wiki pages are rebuilt by a scheduled job (phase B). */
+        private boolean wikiAutoRefreshEnabled = false;
+
+        /** Cron for the optional stale-wiki refresh job (phase B). */
+        private String wikiRefreshCron = "0 0 4 * * *";
+
+        /** Maximum stale wiki pages rebuilt per scheduled refresh run (phase B). */
+        private int wikiRefreshMaxPages = 5;
+
+        /** CostTracker pseudo session for wiki build usage (phase B). */
+        private String wikiBuildCostSession = "rag-wiki-build";
+
+        /** CostTracker pseudo session for RAG rerank usage. */
+        private String rerankCostSession = "rag-rerank";
+    }
+
+    /**
+     * Observability / trace configuration. Maps to {@code uct8086.ai.observability.*}.
+     * Trace events are written best-effort to {@code harness_trace_event}; failures never
+     * block business requests.
+     */
+    @Getter
+    @Setter
+    public static class Observability {
+
+        /** Master switch for trace recording. */
+        private boolean enabled = true;
+
+        /** Whether trace events are persisted to MySQL (false = context/MDC only). */
+        private boolean dbEnabled = true;
+
+        /** Whether query/answer previews are captured in attributes (truncated by attr-max-chars). */
+        private boolean captureContent = true;
+
+        /** Maximum characters kept for each string attribute value. */
+        private int attrMaxChars = 2000;
     }
 
 }

@@ -207,6 +207,97 @@ uct8086:
       search-default-top-k: 5
       tool-search-max-top-k: 20
 
+    # ========== Knowledge Base / RAG (unified retrieval + Agentic tools + wiki) ==========
+    rag:
+      # Master switch for prompt RAG injection and knowledge_/wiki_ agent tools.
+      enabled: true
+      # Register the knowledge_search / knowledge_read agent tools.
+      tools-enabled: true
+      # Default visibility for ingested docs: shared or private.
+      default-visibility: shared
+      # Isolated pgvector table for knowledge chunks (separate from memory vector_store).
+      vector-table: knowledge_chunk_vec
+      dimensions: 1024
+      # Automatic injection of relevant knowledge into the system prompt.
+      auto-inject-enabled: true
+      inject-max-chars: 4000
+      inject-top-k: 4
+      # Recall / fusion.
+      recall-top-k: 20
+      similarity-threshold: 0.0
+      hybrid-enabled: true
+      rrf-k: 60
+      # Optional LLM rerank (strictly validates candidate ids; degrades to fused order).
+      rerank-enabled: true
+      rerank-llm-enabled: true
+      rerank-top-n: 4
+      rerank-timeout-ms: 8000
+      rerank-cost-session: rag-rerank
+      # Chunking / Small-to-Big parent context.
+      chunk-size: 800
+      chunk-overlap: 120
+      parent-chunk-enabled: true
+      parent-chunk-size: 2000
+      # Ingest / API / tool limits.
+      max-ingest-chars: 200000
+      max-top-k: 20
+      search-default-top-k: 5
+      tool-search-max-top-k: 20
+      read-max-chars: 12000
+      # Per-session consumed chunk id dedup (Redis best-effort).
+      consumed-dedup-enabled: true
+      consumed-ttl-seconds: 1800
+      consumed-max-ids: 200
+      # Optional embedding metadata recorded on chunks.
+      embedding-model: bge-m3
+      embedding-version: "1"
+      # LLM Wiki (phase B; tables are created in init.sql, business logic comes later).
+      wiki-enabled: true
+      wiki-first-enabled: true
+      wiki-tools-enabled: true
+      # Keywords indicating a synthesis/composite query eligible for wiki-first routing.
+      wiki-first-keywords:
+        - 总结
+        - 综述
+        - 概述
+        - 主题
+        - 对比
+        - 比较
+        - 演变
+        - 发展
+        - 关系
+        - 区别
+        - 有哪些观点
+        - 梳理
+        - 归纳
+        - 概览
+        - 全局
+        - 整体
+        - 历史
+      # Default / max topK for wiki_search and wiki-first lookup.
+      wiki-search-default-top-k: 3
+      wiki-search-max-top-k: 10
+      wiki-max-pages: 1
+      wiki-max-chars: 2500
+      wiki-build-max-chunks: 40
+      wiki-build-max-chars: 16000
+      wiki-build-timeout-ms: 30000
+      wiki-auto-refresh-enabled: false
+      wiki-refresh-cron: "0 0 4 * * *"
+      wiki-refresh-max-pages: 5
+      wiki-build-cost-session: rag-wiki-build
+
+    # ========== Observability / full-flow Trace ==========
+    observability:
+      # Master switch for harness_trace_event recording.
+      enabled: true
+      # Persist trace events to MySQL (false = trace context/MDC only).
+      db-enabled: true
+      # Capture query/answer previews in trace attributes (truncated).
+      capture-content: true
+      # Maximum characters kept per string attribute value.
+      attr-max-chars: 2000
+
     # ========== Cost / Budget Alerting ==========
     # Enable cost alerting (WARN/ERROR logs when budget thresholds exceeded)
     cost-alert-enabled: true
@@ -254,5 +345,5 @@ logging:
     uct8086.ai: INFO
     org.springframework.ai: INFO
   pattern:
-    console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
-    file: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+    console: "%d{HH:mm:ss.SSS} [%thread] [%X{traceId:-}] %-5level %logger{36} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] [%X{traceId:-}] %-5level %logger{36} - %msg%n"
