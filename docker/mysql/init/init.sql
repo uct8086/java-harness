@@ -206,9 +206,15 @@ CREATE TABLE IF NOT EXISTS `harness_skill` (
     `description`   VARCHAR(512) NULL COMMENT '技能描述',
     `content`       LONGTEXT     NULL COMMENT '技能内容(Markdown)',
     `metadata_json` TEXT         NULL COMMENT '元数据(JSON)',
+    `when_to_use`     LONGTEXT     NULL COMMENT '触发场景(何时使用)',
+    `when_not_to_use` LONGTEXT     NULL COMMENT '负样本(何时不要使用)',
+    `category`        VARCHAR(128) NULL COMMENT '技能大类(Skill Tree)',
+    `subcategory`     VARCHAR(128) NULL COMMENT '技能子类(Skill Tree)',
     `created_at`    DATETIME(3)  NULL COMMENT '创建时间',
     `updated_at`    DATETIME(3)  NULL COMMENT '更新时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_user_skill` (`user_id`, `name`),
     KEY `idx_user_id` (`user_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'AI用户技能表';
+
+-- 已有库升级：执行 migration_add_skills_v2.sql（为 harness_skill 补 when_to_use/when_not_to_use/category/subcategory 列）

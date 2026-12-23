@@ -34,6 +34,22 @@ public class SkillEntity {
     @TableField("metadata_json")
     private String metadataJson;
 
+    /** Trigger scenario ("when to use"), v2 column; null on legacy rows. */
+    @TableField("when_to_use")
+    private String whenToUse;
+
+    /** Negative boundary ("when NOT to use"), v2 column; null on legacy rows. */
+    @TableField("when_not_to_use")
+    private String whenNotToUse;
+
+    /** Skill Tree category, v2 column; null on legacy rows. */
+    @TableField("category")
+    private String category;
+
+    /** Skill Tree subcategory, v2 column; null on legacy rows. */
+    @TableField("subcategory")
+    private String subcategory;
+
     @TableField("created_at")
     private LocalDateTime createdAt;
 

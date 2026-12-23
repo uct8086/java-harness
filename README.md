@@ -452,6 +452,8 @@ description: Git 操作指南和最佳实践
 > **项目结构详情**：各模块类职责说明详见 [docs/project-structure.md](./docs/project-structure.md)。
 >
 > **配置参考**：全部配置项说明详见 [docs/configuration.md](./docs/configuration.md)。
+>
+> **Skills 体系**：渐进加载、触发场景描述、Skill Tree、负样本与召回+重排详见 [docs/skills.md](./docs/skills.md)。
 
 ## License
 

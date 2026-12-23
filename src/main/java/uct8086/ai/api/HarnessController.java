@@ -13,6 +13,7 @@ import uct8086.ai.core.permission.PermissionChecker;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.ToolRegistry;
 import uct8086.ai.skills.Skill;
+import uct8086.ai.skills.SkillNormalizer;
 import uct8086.ai.skills.SkillRegistry;
 import uct8086.ai.mcp.McpClientService;
 import uct8086.ai.mcp.McpConfigManager;
@@ -216,9 +217,15 @@ public class HarnessController {
 
     @PostMapping("/skills")
     public Skill addSkill(@RequestBody AddSkillRequest request) {
-        Skill skill = new Skill(request.name(), request.description(), request.content(), null);
-        skillRegistry.register(CurrentUser.requireId(), skill);
-        return skill;
+        if (request == null) {
+            throw new IllegalArgumentException("请求体不能为空");
+        }
+        Skill skill = new Skill(request.name(), request.description(), request.content(), null,
+                Map.of(), request.whenToUse(), request.whenNotToUse(),
+                request.category(), request.subcategory());
+        Skill normalized = SkillNormalizer.normalize(skill);
+        skillRegistry.register(CurrentUser.requireId(), normalized);
+        return normalized;
     }
 
     @GetMapping("/skills/{name}")
@@ -447,7 +454,13 @@ public class HarnessController {
 
     public record AddMemoryRequest(String category, String content) {}
 
-    public record AddSkillRequest(String name, String description, String content) {}
+    /**
+     * Skill creation payload. {@code name}/{@code description}/{@code content} keep the
+     * legacy contract; the new structured fields are optional.
+     */
+    public record AddSkillRequest(String name, String description, String content,
+                                  String whenToUse, String whenNotToUse,
+                                  String category, String subcategory) {}
 
     public record AddMcpServerRequest(String name, String type, String command,
                                        List<String> args, String url) {}

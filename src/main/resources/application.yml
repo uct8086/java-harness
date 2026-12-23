@@ -176,6 +176,37 @@ uct8086:
       maintenance-enabled: true
       maintenance-cron: "0 30 3 * * *"
 
+    # ========== Skills (progressive disclosure + Skill Tree + retrieve/rerank) ==========
+    skills:
+      # Master switch for skill directory injection/routing.
+      enabled: true
+      # true: Skill Tree + coarse recall (+ LLM rerank above auto-inject-threshold).
+      # false: bounded static Skill Tree directory only (no recall/rerank/LLM).
+      progressive-disclosure: true
+      # Register the skill_load / skill_search agent tools.
+      tools-enabled: true
+      # <= this many skills: inject the full Skill Tree directory and skip LLM rerank.
+      auto-inject-threshold: 12
+      # Hard character budget for the injected skill directory block.
+      max-index-chars: 4000
+      # Maximum skill entries shown in the injected directory.
+      max-skills-in-prompt: 12
+      # Maximum characters returned by skill_load (content truncated beyond this).
+      max-skill-content-chars: 12000
+      # Coarse-recall candidate count (keyword + optional embedding similarity).
+      recall-top-k: 10
+      # LLM rerank (strictly validates names; degrades to recall results on any failure).
+      rerank-enabled: true
+      rerank-llm-enabled: true
+      rerank-top-n: 5
+      rerank-timeout-ms: 8000
+      # Optional embedding recall (falls back to keyword-only when unavailable/failing).
+      embedding-enabled: true
+      embedding-weight: 2.0
+      # skill_search default / max topK.
+      search-default-top-k: 5
+      tool-search-max-top-k: 20
+
     # ========== Cost / Budget Alerting ==========
     # Enable cost alerting (WARN/ERROR logs when budget thresholds exceeded)
     cost-alert-enabled: true

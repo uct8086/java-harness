@@ -56,7 +56,10 @@ import uct8086.ai.core.tool.ToolRegistry;
 import uct8086.ai.mcp.McpConnectionManager;
 import uct8086.ai.metrics.ChatMetrics;
 import uct8086.ai.skills.Skill;
+import uct8086.ai.skills.SkillPromptBuilder;
 import uct8086.ai.skills.SkillRegistry;
+import uct8086.ai.skills.SkillRoutingResult;
+import uct8086.ai.skills.SkillRouter;
 import uct8086.ai.memory.MemoryContext;
 import uct8086.ai.memory.MemoryContextBuilder;
 import uct8086.ai.memory.MemoryEntry;
@@ -88,6 +91,12 @@ public class AgentEngine {
 
     @Autowired(required = false)
     private MemoryContextBuilder memoryContextBuilder;
+
+    @Autowired(required = false)
+    private SkillRouter skillRouter;
+
+    @Autowired(required = false)
+    private SkillPromptBuilder skillPromptBuilder;
 
     public AgentEngine(@Qualifier("openAiChatModel") ChatModel chatModel,
                        ToolRegistry toolRegistry,
@@ -190,9 +199,9 @@ public class AgentEngine {
     }
 
     /**
-     * Build the base system prompt, then inject system-wide and user-owned skills
-     * so the model knows what skills are available and can apply them. Skill content
-     * is capped per skill to avoid blowing up the prompt token budget.
+     * Build the base system prompt, then inject a budget-bounded skill directory
+     * (progressive disclosure: names/triggers/exclusions/tree only, never full
+     * contents) via {@link SkillRouter}, plus relevant memories.
      */
     private String buildSystemPrompt(Long userId, String userPrompt, String additionalContext, Set<String> excludedTools) {
         String base = (additionalContext != null)
@@ -201,36 +210,65 @@ public class AgentEngine {
                         ? properties.getSystemPrompt()
                         : promptAssembler.buildSystemPrompt(null, excludedTools));
 
-        List<String> systemSkills = skillRegistry.getAllContents();
-        List<String> userSkills = skillRegistry.listSkills(userId).stream().map(Skill::content).toList();
-
         StringBuilder sb = new StringBuilder(base);
-        appendSkills(sb, "System Skills", systemSkills);
-        appendSkills(sb, "Your Skills", userSkills);
+        appendSkills(sb, userId, userPrompt);
         appendMemories(sb, userId, userPrompt);
 
-        log.info("[PROMPT-BUILD] userId={} 系统技能={} 用户技能={} 注入后systemPrompt长度={}",
-                userId, systemSkills.size(), userSkills.size(), sb.length());
+        log.info("[PROMPT-BUILD] userId={} 注入后systemPrompt长度={}", userId, sb.length());
         return sb.toString();
     }
 
-    private void appendSkills(StringBuilder sb, String title, List<String> contents) {
-        if (contents == null || contents.isEmpty()) {
-            log.info("[SKILL-INJECT] {}: 0 条 (跳过)", title);
+    /**
+     * Inject only the skill directory (never full contents). Production wiring uses
+     * {@link SkillRouter} (tree / retrieve / rerank, using the resolved query); when the
+     * router bean is unavailable (lightweight tests/callers), fall back to a static
+     * directory built with the same budget settings.
+     */
+    private void appendSkills(StringBuilder sb, Long userId, String userPrompt) {
+        if (!properties.getSkills().isEnabled()) {
+            log.info("[SKILL-INJECT] userId={} skills disabled, skipped", userId);
             return;
         }
-        int injected = 0;
-        sb.append("\n\n## ").append(title).append("\n");
-        for (String content : contents) {
-            if (content == null || content.isBlank()) {
-                continue;
+        SkillRoutingResult routing = null;
+        if (skillRouter != null) {
+            try {
+                routing = skillRouter.route(userId, userPrompt);
+            } catch (Exception e) {
+                log.warn("[SKILL-INJECT] userId={} skill routing failed, skipped: {}", userId, e.getMessage());
             }
-            // Cap each skill's injected text to keep the prompt manageable.
-            String capped = content.length() > MAX_SKILL_CHARS ? content.substring(0, MAX_SKILL_CHARS) : content;
-            sb.append("\n---\n").append(capped);
-            injected++;
         }
-        log.info("[SKILL-INJECT] {}: 注入 {} 条技能", title, injected);
+        String promptText = routing == null ? null : routing.promptText();
+        if ((promptText == null || promptText.isBlank()) && skillRouter == null) {
+            try {
+                Map<String, Skill> byName = new LinkedHashMap<>();
+                List<Skill> system = skillRegistry.listSystemSkills();
+                if (system != null) {
+                    system.forEach(s -> byName.put(s.name(), s));
+                }
+                List<Skill> user = skillRegistry.listSkills(userId);
+                if (user != null) {
+                    user.forEach(s -> byName.put(s.name(), s));
+                }
+                SkillPromptBuilder builder = skillPromptBuilder != null
+                        ? skillPromptBuilder : new SkillPromptBuilder(properties);
+                promptText = builder.buildCatalogPrompt(new ArrayList<>(byName.values()));
+            } catch (Exception e) {
+                log.warn("[SKILL-INJECT] userId={} fallback skill directory failed, skipped: {}",
+                        userId, e.getMessage());
+            }
+        }
+        if (promptText == null || promptText.isBlank()) {
+            log.info("[SKILL-INJECT] userId={} 无技能目录注入 (mode={})",
+                    userId, routing == null ? "none" : routing.mode());
+            return;
+        }
+        sb.append("\n\n").append(promptText);
+        log.info("[SKILL-INJECT] userId={} mode={} total={} selected={} chars={}",
+                userId,
+                routing == null ? "fallback" : routing.mode(),
+                routing == null ? "?" : routing.totalSkills(),
+                routing == null ? "?" : routing.selectedSkills().size(),
+                promptText.length());
     }
 
     /**
@@ -260,9 +298,6 @@ public class AgentEngine {
             log.warn("[MEMORY-INJECT] userId={} 记忆上下文构建失败，跳过注入: {}", userId, e.getMessage());
         }
     }
-
-    /** Max characters of a single skill's content injected into the system prompt. */
-    private static final int MAX_SKILL_CHARS = 4000;
 
     /** Max number of relevant memories injected per prompt. */
     private static final int MAX_MEMORY_RESULTS = 5;

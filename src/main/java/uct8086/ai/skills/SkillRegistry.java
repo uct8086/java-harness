@@ -1,6 +1,5 @@
 package uct8086.ai.skills;
 
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import uct8086.ai.core.config.HarnessProperties;
@@ -57,10 +56,19 @@ public class SkillRegistry {
 
     /**
      * Register a user-owned skill, persisted to MySQL.
+     * Normalizes/validates the skill via {@link SkillNormalizer} before persisting.
      */
     public void register(Long userId, Skill skill) {
-        SkillEntity existing = findByUserAndName(userId, skill.name());
-        SkillEntity entity = toEntity(userId, skill);
+        registerAndReturn(userId, skill);
+    }
+
+    /**
+     * Register a user-owned skill and return the normalized skill that was persisted.
+     */
+    public Skill registerAndReturn(Long userId, Skill skill) {
+        Skill normalized = SkillNormalizer.normalize(skill);
+        SkillEntity existing = findByUserAndName(userId, normalized.name());
+        SkillEntity entity = toEntity(userId, normalized);
         if (existing != null) {
             entity.setId(existing.getId());
             entity.setCreatedAt(existing.getCreatedAt());
@@ -68,7 +76,9 @@ public class SkillRegistry {
         } else {
             skillMapper.insert(entity);
         }
-        log.info("Registered skill for user {}: {}", userId, skill.name());
+        log.info("Registered skill for user {}: {} [{}/{}]",
+                userId, normalized.name(), normalized.category(), normalized.subcategory());
+        return normalized;
     }
 
     public Optional<Skill> getSkill(Long userId, String name) {
@@ -84,8 +94,8 @@ public class SkillRegistry {
      * List user-owned skills for the given user (from MySQL).
      */
     public List<Skill> listSkills(Long userId) {
-        return skillMapper.findByUserIdOrderByNameAsc(userId)
-                .stream().map(this::toSkill).toList();
+        List<SkillEntity> entities = skillMapper.findByUserIdOrderByNameAsc(userId);
+        return entities == null ? List.of() : entities.stream().map(this::toSkill).toList();
     }
 
     /**
@@ -110,13 +120,51 @@ public class SkillRegistry {
         return systemSkills.values().stream().map(Skill::content).toList();
     }
 
+    /**
+     * All skills available to a user: system skills plus the user's own skills.
+     * When a user skill has the same name as a system skill, the user skill wins.
+     * Used by routing / skill_search; {@link #getAllContents()} remains only for
+     * legacy callers.
+     */
+    public List<Skill> listAvailableSkills(Long userId) {
+        Map<String, Skill> byName = new LinkedHashMap<>();
+        listSystemSkills().forEach(s -> byName.put(s.name(), s));
+        if (userId != null) {
+            try {
+                listSkills(userId).forEach(s -> byName.put(s.name(), s));
+            } catch (Exception e) {
+                log.warn("Failed to load user skills for user {}: {}", userId, e.getMessage());
+            }
+        }
+        return new ArrayList<>(byName.values());
+    }
+
+    /**
+     * Resolve one skill for a user (own user skill first, then system skill), enforcing
+     * ownership: other users' skills are never visible. Used by {@code skill_load}.
+     */
+    public Optional<Skill> getAvailableSkill(Long userId, String name) {
+        if (name == null || name.isBlank()) {
+            return Optional.empty();
+        }
+        String trimmed = name.trim();
+        if (userId != null) {
+            try {
+                Optional<Skill> own = getSkill(userId, trimmed);
+                if (own.isPresent()) {
+                    return own;
+                }
+            } catch (Exception e) {
+                log.warn("Failed to load user skill '{}' for user {}: {}", trimmed, userId, e.getMessage());
+            }
+        }
+        return Optional.ofNullable(systemSkills.get(trimmed));
+    }
+
     // ========== Persistence helpers ==========
 
     private SkillEntity findByUserAndName(Long userId, String name) {
-        return skillMapper.selectOne(
-                Wrappers.<SkillEntity>lambdaQuery()
-                        .eq(SkillEntity::getUserId, userId)
-                        .eq(SkillEntity::getName, name));
+        return skillMapper.findByUserIdAndName(userId, name);
     }
 
     private SkillEntity toEntity(Long userId, Skill skill) {
@@ -126,6 +174,10 @@ public class SkillRegistry {
         e.setDescription(skill.description());
         e.setContent(skill.content());
         e.setMetadataJson(serializeMetadata(skill.metadata()));
+        e.setWhenToUse(skill.whenToUse());
+        e.setWhenNotToUse(skill.whenNotToUse());
+        e.setCategory(skill.category());
+        e.setSubcategory(skill.subcategory());
         LocalDateTime now = LocalDateTime.now();
         e.setCreatedAt(now);
         e.setUpdatedAt(now);
@@ -133,13 +185,48 @@ public class SkillRegistry {
     }
 
     private Skill toSkill(SkillEntity entity) {
+        Map<String, String> metadata = deserializeMetadata(entity.getMetadataJson());
         return new Skill(
                 entity.getName(),
                 entity.getDescription(),
                 entity.getContent(),
                 null,
-                deserializeMetadata(entity.getMetadataJson())
+                metadata,
+                firstNonBlank(entity.getWhenToUse(),
+                        metadataLookup(metadata, "whentouse", "triggers", "trigger")),
+                firstNonBlank(entity.getWhenNotToUse(),
+                        metadataLookup(metadata, "whennottouse", "whennotuse")),
+                firstNonBlank(entity.getCategory(), metadataLookup(metadata, "category")),
+                firstNonBlank(entity.getSubcategory(),
+                        metadataLookup(metadata, "subcategory"))
         );
+    }
+
+    private static String firstNonBlank(String first, String fallback) {
+        if (first != null && !first.isBlank()) {
+            return first;
+        }
+        return fallback;
+    }
+
+    private static String metadataLookup(Map<String, String> metadata, String... normalizedKeys) {
+        if (metadata == null || metadata.isEmpty()) {
+            return null;
+        }
+        Set<String> wanted = Set.of(normalizedKeys);
+        for (Map.Entry<String, String> entry : metadata.entrySet()) {
+            String key = entry.getKey();
+            if (key == null) {
+                continue;
+            }
+            String normalized = key.toLowerCase(Locale.ROOT)
+                    .replace("_", "").replace("-", "").replace(" ", "");
+            if (wanted.contains(normalized) && entry.getValue() != null
+                    && !entry.getValue().isBlank()) {
+                return entry.getValue().trim();
+            }
+        }
+        return null;
     }
 
     private String serializeMetadata(Map<String, String> metadata) {
