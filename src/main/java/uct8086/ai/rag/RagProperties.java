@@ -5,6 +5,11 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 /**
  * Configuration properties for the RAG (Retrieval-Augmented Generation) subsystem.
  *
+ * @deprecated Legacy placeholder kept for source compatibility only. It is NOT registered
+ * and NOT read by any runtime code. All RAG configuration lives in
+ * {@link uct8086.ai.core.config.HarnessProperties.Rag} ({@code uct8086.ai.rag.*}),
+ * which is registered via {@code @EnableConfigurationProperties(HarnessProperties.class)}.
+ *
  * <p>Supports:
  * <ul>
  *   <li>In-memory vector store (dev/test)</li>
@@ -12,6 +17,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   <li>Chroma (lightweight vector DB)</li>
  * </ul>
  */
+@Deprecated
 @ConfigurationProperties(prefix = "uct8086.ai.rag")
 public class RagProperties {
 

@@ -131,23 +131,33 @@ uct8086-ai/
 
 ### RAG 知识库
 
-项目集成了基于 **pgvector + Ollama** 的 RAG（检索增强生成）能力，在每次 Agent 调用前自动从知识库检索相关文档注入到系统 Prompt 中。
+项目集成了「**MySQL 真相源 + 独立 pgvector 向量表 + 混合检索 + Agentic 工具**」的 RAG（检索增强生成）能力，在每次 Agent 调用前自动从知识库检索相关分块（带引用编号/安全声明/预算截断）注入系统 Prompt，同时提供 `knowledge_search` / `knowledge_read` 工具供 Agent 按需继续检索。详见 [docs/rag.md](./docs/rag.md)。
 
 ```
-用户 Prompt
-    │
-    ▼
-AgentEngine.enrichWithRag()
-    │
-    ├──→ Ollama bge-m3 (本地 Embedding) ──→ 将 Prompt 转为 1024 维向量
-    │
-    ├──→ PgVectorStore.similaritySearch() ──→ PostgreSQL + pgvector 余弦相似度搜索
-    │
-    ▼
-系统 Prompt + "\n\n## Relevant Documents\n" + 检索到的文档
-    │
-    ▼
-DeepSeek Chat API（生成回答）
+写入：POST /api/knowledge/ingest（旧 {content, metadata} 兼容，新增可选 title/collection/visibility）
+  → KnowledgeIngestService：规范化/SHA-256 幂等/元数据白名单/TextChunker 父子分块
+  → MySQL harness_knowledge_document + harness_knowledge_chunk（真相源）
+  → 仅子块写入独立 pgvector 表 knowledge_chunk_vec（metadata 白名单）
+
+检索：KnowledgeService.search(userId, query, options)
+  → 权限/状态/collection 过滤 → 向量召回（recall-top-k + 阈值）+ MySQL FULLTEXT(ngram)→LIKE 稀疏召回
+  → RRF 融合 → 可选 LLM 精排（RagReranker，CostTracker rag-rerank，失败降级）
+  → topK 截断 → 父块扩展（Small-to-Big）→ KnowledgeHit
+
+注入：AgentEngine.enrichWithRag(userId, systemPrompt, resolvedQuery)
+  → RagContextBuilder：综合类 query 先查 active Wiki（wiki-first）→ 命中注入 ## Relevant Knowledge (Wiki)，
+    未命中/非综合类回退经典：## Relevant Documents + [n] 引用 + 安全声明 + 工具提示 + 字符预算
+  → RagContext（空/异常降级返回原 prompt）
+
+Wiki（阶段 B）：
+  POST /api/knowledge/wiki/build → WikiBuildService：选源（chunkIds/documentIds/topic/collection，截断 40 chunks/16000 chars）
+  → openAiChatModel 严格 JSON {title,topic,summary,content,sourceChunkIds}（校验来源 ⊆ 候选）→ MySQL harness_knowledge_wiki
+  → 文档 ingest/delete/reindex 自动 markStaleByDocumentIds → status=stale（不自动注入，可 rebuild/定时刷新）
+  API：GET /api/knowledge/wiki、GET/DELETE /api/knowledge/wiki/{id}、POST /api/knowledge/wiki/build、POST /api/knowledge/wiki/{id}/rebuild
+
+工具：knowledge_search(query, topK?, collection?) / knowledge_read(chunkId | documentId)
+      wiki_search(query, topK?) / wiki_read(wikiId | title)
+  （knowledge_ 由 rag.enabled && tools-enabled 门控；wiki_ 由 rag.enabled && wiki-enabled && wiki-tools-enabled 门控；userId 只从 session 解析）
 ```
 
 **架构说明：**
@@ -156,11 +166,23 @@ DeepSeek Chat API（生成回答）
 |------|------|------|
 | **DeepSeek API** | Chat | 对话生成（OpenAI 兼容协议，DeepSeek 不支持 Embedding） |
 | **Ollama `bge-m3`** | Embedding | 本地运行，将文本转为 1024 维向量，免费、数据不出内网 |
-| **PostgreSQL + pgvector** | 向量存储 | 存储知识库文档向量，支持余弦相似度搜索和 HNSW 索引 |
+| **MySQL `harness_knowledge_*`** | 真相源 | 文档/分块/权限/状态/正文（`harness_knowledge_wiki` 为阶段 B 预留） |
+| **PostgreSQL + pgvector** | 向量存储 | 知识库独立表 `knowledge_chunk_vec`（`uct8086.ai.rag.vector-table`）+ 余弦/HNSW；Memory 仍用 `vector_store` |
+| **FULLTEXT(ngram) / LIKE** | 稀疏召回 | `harness_knowledge_chunk` FULLTEXT 索引，失败/为空回退 LIKE 关键词 |
 
 **为什么不直接用 DeepSeek 做 Embedding？** DeepSeek 专注对话/推理模型，不提供 Embedding API。Ollama 本地补位，无需额外购买 API Key。
 
-> **记忆检索同样走 pgvector**：用户的长期记忆（`harness_memory` 表）在写入时也同步 embedding 到同一个 pgvector，检索时通过 `metadata.type=memory` + `metadata.userId` 与知识库文档隔离，只注入当前用户的相关记忆（top-5）。
+> **知识库与记忆向量隔离**：用户的长期记忆（`harness_memory` 表）仍写入/检索 `pgVectorStore`（`public.vector_store`，`metadata.type=memory`）；知识库使用独立的 `knowledgeVectorStore`（`knowledge_chunk_vec`），并在 MySQL 真相源上按 `(visibility='shared' OR owner_user_id=userId)` 做权限过滤，历史上 `/api/knowledge/search` 的 memory 泄露问题已修复。
+
+**知识库 API / 工具：**
+
+- `POST /api/knowledge/ingest`（旧契约兼容；返回 `success/documentId/chunks/title/deduplicated/status` 等）
+- `GET /api/knowledge/search?q=&topK=&collection=&documentId=`（保留旧 `content/metadata`，追加 `documentId/chunkId/title/sectionPath/score/citationId`）
+- `GET /api/knowledge/documents`、`GET /api/knowledge/documents/{id}`、`DELETE /api/knowledge/documents/{id}`、`POST /api/knowledge/documents/{id}/reindex`
+- Wiki（阶段 B）：`GET /api/knowledge/wiki`、`GET/DELETE /api/knowledge/wiki/{id}`、`POST /api/knowledge/wiki/build`、`POST /api/knowledge/wiki/{id}/rebuild`（LLM 严选来源编译主题页；文档 ingest/delete/reindex 自动把引用它的 wiki 置 stale）
+- Agent 工具：`knowledge_search`、`knowledge_read`（`uct8086.ai.rag.enabled && tools-enabled` 时注册）；`wiki_search`、`wiki_read`（`rag.enabled && wiki-enabled && wiki-tools-enabled` 时注册）
+- 配置：`uct8086.ai.rag.*`（见 [docs/configuration.md](./docs/configuration.md) 与 [docs/rag.md](./docs/rag.md)）
+- 可观测 / Trace：每次 HTTP/Agent 请求生成/透传 `X-Trace-Id`，全流程 stage 事件（`request.start/complete`、`query_rewrite`、`skill_route`、`memory_retrieve`、`rag_route`、`rag_retrieve` + `vector_recall/sparse_recall/fusion/rerank/context_build`、`llm_call`、`knowledge_*`、`knowledge_tool.*`、`wiki_search/wiki_read/wiki_build/wiki_stale`）best-effort 写入 MySQL `harness_trace_event`，日志带 `[traceId]`；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`；配置 `uct8086.ai.observability.*`，详见 [docs/rag.md](./docs/rag.md) 第 10 节
 
 ### 内置工具
 
@@ -203,7 +225,7 @@ chmod +x deploy.sh && ./deploy.sh
 - 后端健康检查：<http://127.0.0.1:9081/actuator/health>（默认仅本机回环映射；前端经 Nginx 同源反代 `/api`，SSE `/api/chat/stream` 已透传）。
 - 应用日志：后端同时输出控制台（Docker 日志）与文件，容器内 `/app/logs/uct8086-ai.log` 默认挂载到宿主机 `./logs/uct8086-ai.log`（`LOG_HOST_DIR` 可改宿主机目录；`LOG_DIR` 可覆盖应用日志目录，容器默认 `/app/logs`）；按 50MB/天滚动，保留 30 天、总上限 5GB。
 - 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 或 `tail -f logs/uct8086-ai.log` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷（不删除宿主机 `logs/` 中的日志）。
-- 已有数据库升级 `state_json`：Compose 内置的 `mysql-migrate` 每次启动都会幂等检查缺列并执行 `migration_add_session_state.sql`（新库由 `init.sql` 直接建出完整 schema）；外部 MySQL 需手动执行迁移脚本。
+- 已有数据库升级 `state_json` / 知识库表 / Trace 表：Compose 内置的 `mysql-migrate` 每次启动都会幂等检查缺列与缺表，执行 `migration_add_session_state.sql` / `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`（新库由 `init.sql` 直接建出完整 schema）；外部 MySQL 需手动执行迁移脚本。
 - 完整说明（服务拓扑、端口、`.env` 配置、日志、重置数据、已有库迁移与排障）见 [docs/deployment.md](./docs/deployment.md)。
 
 ### 本地开发依赖（不用 Docker 时）
@@ -224,14 +246,16 @@ mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS uct8086_ai DEFAULT CHARACTER 
 mysql -u root -p uct8086_ai < docker/mysql/init/init.sql
 ```
 
-> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节）。
-> PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store` 表由 `PgVectorStore` 启动时自动创建（1024 维）。
+> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
+> PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store`（Memory）与 `knowledge_chunk_vec`（知识库）表由 `PgVectorStore` 启动时自动创建（1024 维）。
 
 脚本会创建以下表，并初始化默认角色（`ROLE_USER`/`ROLE_ADMIN`）与默认管理员账号 **`admin / admin123`**（首次部署后请尽快修改密码）：
 
 - `auth_user`、`auth_role`、`auth_user_role` — 用户、角色及关联
 - `harness_session`、`harness_message` — 会话与消息
 - `harness_memory` — 用户长期记忆（MySQL 真相源）
+- `harness_knowledge_document` / `harness_knowledge_chunk` — 知识库文档与分块（RAG 真相源）；`harness_knowledge_wiki` — LLM Wiki 预编译主题页（派生层，含 source_refs_json/version/stale 状态）
+- `harness_trace_event` — 全流程 Trace 事件（append-only，评测/排查）
 - `cost_usage` — 成本使用明细（配额熔断依据）
 - `harness_skill` — 用户自定义技能
 

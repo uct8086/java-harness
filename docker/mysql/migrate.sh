@@ -6,6 +6,9 @@
 # - Existing data volume (old schema): adds missing columns using the SQL files
 #   in docker/mysql/init/ (migration_add_user_id.sql, migration_add_internal.sql,
 #   migration_add_session_state.sql), safe to run on every `docker compose up`.
+# - Knowledge/RAG v2 tables: the three harness_knowledge_* tables are created via
+#   migration_add_knowledge_v2.sql (CREATE TABLE IF NOT EXISTS, idempotent) when missing.
+# - Trace table: harness_trace_event is created via migration_add_trace_v1.sql when missing.
 # ============================================================
 set -eu
 
@@ -97,4 +100,37 @@ if ! column_exists harness_session state_json; then
     exit 1
 fi
 
-echo "[migrate] schema is up to date (harness_session.state_json present)."
+# 4) knowledge/RAG v2 tables (migration_add_knowledge_v2.sql, idempotent CREATE TABLE IF NOT EXISTS)
+need_knowledge_migration=0
+for table in harness_knowledge_document harness_knowledge_chunk harness_knowledge_wiki; do
+    if ! table_exists "$table"; then
+        need_knowledge_migration=1
+    fi
+done
+
+if [ "$need_knowledge_migration" = "1" ]; then
+    apply_migration migration_add_knowledge_v2.sql
+else
+    echo "[migrate] skip migration_add_knowledge_v2.sql (knowledge tables already exist)"
+fi
+
+for table in harness_knowledge_document harness_knowledge_chunk harness_knowledge_wiki; do
+    if ! table_exists "$table"; then
+        echo "[migrate] ERROR: table '${table}' is still missing after migration" >&2
+        exit 1
+    fi
+done
+
+# 5) trace/observability table (migration_add_trace_v1.sql, idempotent CREATE TABLE IF NOT EXISTS)
+if ! table_exists harness_trace_event; then
+    apply_migration migration_add_trace_v1.sql
+else
+    echo "[migrate] skip migration_add_trace_v1.sql (harness_trace_event already exists)"
+fi
+
+if ! table_exists harness_trace_event; then
+    echo "[migrate] ERROR: table 'harness_trace_event' is still missing after migration" >&2
+    exit 1
+fi
+
+echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event present)."

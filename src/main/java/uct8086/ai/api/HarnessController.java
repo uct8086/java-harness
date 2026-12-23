@@ -25,17 +25,35 @@ import uct8086.ai.memory.MemoryService;
 import uct8086.ai.memory.MemoryStore;
 import uct8086.ai.memory.MemoryConsolidationService;
 import uct8086.ai.memory.MemoryValidationException;
+import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.rag.KnowledgeDocumentDetail;
+import uct8086.ai.rag.KnowledgeDocumentEntity;
+import uct8086.ai.rag.KnowledgeHit;
+import uct8086.ai.rag.KnowledgeIngestCommand;
+import uct8086.ai.rag.KnowledgeIngestResult;
+import uct8086.ai.rag.KnowledgeIngestService;
+import uct8086.ai.rag.KnowledgeNotFoundException;
+import uct8086.ai.rag.KnowledgeSearchOptions;
+import uct8086.ai.rag.KnowledgeSearchResult;
+import uct8086.ai.rag.KnowledgeService;
+import uct8086.ai.rag.KnowledgeValidationException;
+import uct8086.ai.rag.KnowledgeWikiDetail;
+import uct8086.ai.rag.KnowledgeWikiService;
+import uct8086.ai.rag.WikiBuildRequest;
+import uct8086.ai.rag.WikiBuildResult;
+import uct8086.ai.rag.WikiBuildService;
+import uct8086.ai.observability.TraceEventEntity;
+import uct8086.ai.observability.TraceRecorder;
+import uct8086.ai.observability.TraceContextHolder;
 import uct8086.ai.tasks.BackgroundTask;
 import uct8086.ai.tasks.TaskManager;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.ai.document.Document;
-import org.springframework.ai.vectorstore.SearchRequest;
-import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.web.bind.annotation.*;
 
 /**
@@ -62,10 +80,24 @@ public class HarnessController {
     private final McpConfigManager mcpConfigManager;
     private final McpConnectionManager mcpConnectionManager;
 
-    /** RAG vector store (optional — disabled when pgvector is unavailable). */
+    /** Knowledge ingest/search services (optional — degrade gracefully if unavailable). */
     @Autowired(required = false)
-    @Qualifier("pgVectorStore")
-    private VectorStore vectorStore;
+    private KnowledgeIngestService knowledgeIngestService;
+
+    @Autowired(required = false)
+    private KnowledgeService knowledgeService;
+
+    @Autowired(required = false)
+    private HarnessProperties properties;
+
+    @Autowired(required = false)
+    private TraceRecorder traceRecorder;
+
+    @Autowired(required = false)
+    private KnowledgeWikiService wikiService;
+
+    @Autowired(required = false)
+    private WikiBuildService wikiBuildService;
 
     public HarnessController(AgentEngine agentEngine,
                              ToolRegistry toolRegistry,
@@ -307,39 +339,322 @@ public class HarnessController {
         return Map.of("cancelled", taskManager.cancelTask(CurrentUser.requireId(), id));
     }
 
-    // ========== Knowledge (Vector Store / pgvector) ==========
+    // ========== Knowledge (RAG v2: MySQL truth source + isolated vector table) ==========
 
     @PostMapping("/knowledge/ingest")
     public Map<String, Object> ingestKnowledge(@RequestBody IngestRequest request) {
-        if (vectorStore == null) {
-            return Map.of("success", false, "error", "VectorStore not configured (pgvector unavailable)");
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (request == null || request.content() == null || request.content().isBlank()) {
+            throw new KnowledgeValidationException("知识内容不能为空");
+        }
+        if (knowledgeIngestService == null) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", false);
+            body.put("error", "Knowledge service not configured");
+            return body;
         }
         try {
-            Document doc = new Document(request.content(),
-                    request.metadata() != null ? request.metadata() : Map.of());
-            vectorStore.add(List.of(doc));
-            log.info("Ingested document to knowledge base ({} chars)", request.content().length());
-            return Map.of("success", true);
+            KnowledgeIngestResult result = knowledgeIngestService.ingest(userId,
+                    new KnowledgeIngestCommand(
+                            request.content(),
+                            request.title(),
+                            request.collection(),
+                            request.visibility(),
+                            request.metadata(),
+                            "text",
+                            null,
+                            null));
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", result.success());
+            body.put("documentId", result.documentId());
+            body.put("chunks", result.chunks());
+            body.put("title", result.title());
+            body.put("deduplicated", result.deduplicated());
+            body.put("status", result.status());
+            body.put("collection", result.collection());
+            body.put("visibility", result.visibility());
+            if (!result.success()) {
+                body.put("error", result.error());
+            }
+            log.info("Ingested knowledge document userId={} documentId={} success={} chunks={}",
+                    userId, result.documentId(), result.success(), result.chunks());
+            return body;
+        } catch (KnowledgeValidationException | KnowledgeNotFoundException e) {
+            throw e;
         } catch (Exception e) {
-            log.error("Failed to ingest document", e);
-            return Map.of("success", false, "error", e.getMessage());
+            log.error("Failed to ingest knowledge document", e);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", false);
+            body.put("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            return body;
         }
     }
 
     @GetMapping("/knowledge/search")
     public List<SearchResult> searchKnowledge(@RequestParam String q,
-                                              @RequestParam(defaultValue = "5") int topK) {
-        if (vectorStore == null) return List.of();
-        return vectorStore.similaritySearch(
-                        SearchRequest.builder().query(q).topK(topK).build())
-                .stream()
-                .map(d -> new SearchResult(d.getText(), d.getMetadata()))
-                .toList();
+                                              @RequestParam(defaultValue = "5") int topK,
+                                              @RequestParam(required = false) String collection,
+                                              @RequestParam(required = false) String documentId) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (q == null || q.isBlank()) {
+            throw new KnowledgeValidationException("查询参数 q 不能为空");
+        }
+        if (topK < 1) {
+            throw new KnowledgeValidationException("topK 必须大于 0");
+        }
+        int configuredMax = properties != null && properties.getRag().getMaxTopK() > 0
+                ? properties.getRag().getMaxTopK() : 20;
+        int effectiveTopK = Math.min(topK, configuredMax);
+        if (knowledgeService == null) {
+            return List.of();
+        }
+        KnowledgeSearchResult result;
+        try {
+            result = knowledgeService.search(userId, q, new KnowledgeSearchOptions(
+                    effectiveTopK, collection, documentId, null, null, null));
+        } catch (KnowledgeValidationException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("Knowledge search failed userId={} query='{}': {}", userId, q, e.getMessage());
+            return List.of();
+        }
+        if (result == null || result.hits() == null || result.hits().isEmpty()) {
+            return List.of();
+        }
+        List<SearchResult> out = new ArrayList<>(result.hits().size());
+        int citationId = 0;
+        for (KnowledgeHit hit : result.hits()) {
+            citationId++;
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("type", "knowledge");
+            metadata.put("documentId", hit.documentId());
+            metadata.put("chunkId", hit.chunkId());
+            metadata.put("title", hit.title());
+            if (hit.sectionPath() != null) {
+                metadata.put("sectionPath", hit.sectionPath());
+            }
+            if (hit.collection() != null) {
+                metadata.put("collection", hit.collection());
+            }
+            metadata.put("score", hit.score());
+            metadata.put("citationId", citationId);
+            out.add(new SearchResult(hit.content(), metadata, hit.documentId(), hit.chunkId(),
+                    hit.title(), hit.sectionPath(), hit.score(), citationId));
+        }
+        return out;
     }
 
-    public record SearchResult(String content, Map<String, Object> metadata) {}
+    @GetMapping("/knowledge/documents")
+    public List<KnowledgeDocumentEntity> listKnowledgeDocuments(
+            @RequestParam(defaultValue = "0") int offset,
+            @RequestParam(defaultValue = "20") int limit,
+            @RequestParam(required = false) String collection) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (knowledgeService == null) {
+            return List.of();
+        }
+        int safeOffset = Math.max(0, offset);
+        int safeLimit = limit <= 0 ? 20 : Math.min(limit, 100);
+        return knowledgeService.listDocuments(userId, collection, safeOffset, safeLimit);
+    }
 
-    public record IngestRequest(String content, Map<String, Object> metadata) {}
+    @GetMapping("/knowledge/documents/{id}")
+    public KnowledgeDocumentDetail getKnowledgeDocument(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (knowledgeService == null) {
+            throw new KnowledgeNotFoundException("知识文档不存在: " + id);
+        }
+        KnowledgeDocumentDetail detail = knowledgeService.getDocument(userId, id);
+        if (detail == null) {
+            throw new KnowledgeNotFoundException("知识文档不存在或无权访问: " + id);
+        }
+        return detail;
+    }
+
+    @DeleteMapping("/knowledge/documents/{id}")
+    public Map<String, Object> deleteKnowledgeDocument(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (knowledgeService == null) {
+            throw new KnowledgeNotFoundException("知识文档不存在: " + id);
+        }
+        boolean deleted = knowledgeService.deleteDocument(userId, id);
+        if (!deleted) {
+            throw new KnowledgeNotFoundException("知识文档不存在或无权操作: " + id);
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("deleted", true);
+        body.put("documentId", id);
+        return body;
+    }
+
+    @PostMapping("/knowledge/documents/{id}/reindex")
+    public Map<String, Object> reindexKnowledgeDocument(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (knowledgeService == null) {
+            throw new KnowledgeNotFoundException("知识文档不存在: " + id);
+        }
+        KnowledgeIngestResult result = knowledgeService.reindexDocument(userId, id);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("success", result.success());
+        body.put("documentId", result.documentId());
+        body.put("chunks", result.chunks());
+        body.put("title", result.title());
+        body.put("status", result.status());
+        if (!result.success()) {
+            body.put("error", result.error());
+        }
+        return body;
+    }
+
+    /**
+     * Response item for {@code GET /api/knowledge/search}. Keeps the legacy
+     * {@code content}/{@code metadata} fields and appends the new source/citation fields.
+     */
+    public record SearchResult(String content, Map<String, Object> metadata,
+                               String documentId, String chunkId, String title,
+                               String sectionPath, double score, int citationId) {}
+
+    /**
+     * Ingest payload. Keeps the legacy {@code content}/{@code metadata} shape; the
+     * optional title/collection/visibility fields are additive.
+     */
+    public record IngestRequest(String content, Map<String, Object> metadata,
+                                String title, String collection, String visibility) {}
+
+    // ========== Knowledge Wiki (LLM Wiki, phase B) ==========
+
+    @GetMapping("/knowledge/wiki")
+    public List<KnowledgeWikiDetail> listWiki(@RequestParam(required = false) String status,
+                                              @RequestParam(required = false) String collection,
+                                              @RequestParam(required = false) String topic) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (wikiService == null) {
+            return List.of();
+        }
+        return wikiService.list(userId, status, collection, topic);
+    }
+
+    @GetMapping("/knowledge/wiki/{id}")
+    public KnowledgeWikiDetail getWiki(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (wikiService == null) {
+            throw new KnowledgeNotFoundException("Wiki 页不存在: " + id);
+        }
+        KnowledgeWikiDetail detail = wikiService.get(userId, id);
+        if (detail == null) {
+            throw new KnowledgeNotFoundException("Wiki 页不存在或无权访问: " + id);
+        }
+        return detail;
+    }
+
+    @DeleteMapping("/knowledge/wiki/{id}")
+    public Map<String, Object> deleteWiki(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (wikiService == null) {
+            throw new KnowledgeNotFoundException("Wiki 页不存在: " + id);
+        }
+        boolean archived = wikiService.archive(userId, id);
+        if (!archived) {
+            throw new KnowledgeNotFoundException("Wiki 页不存在或无权操作: " + id);
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("deleted", true);
+        body.put("archived", true);
+        body.put("wikiId", id);
+        return body;
+    }
+
+    @PostMapping("/knowledge/wiki/build")
+    public KnowledgeWikiDetail buildWiki(@RequestBody WikiBuildRequest request) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (wikiBuildService == null) {
+            throw new KnowledgeValidationException("Wiki 构建服务未配置");
+        }
+        WikiBuildResult result = wikiBuildService.build(userId, request, "api");
+        if (result == null || !result.success()) {
+            throw new KnowledgeValidationException(result != null && result.error() != null
+                    ? result.error() : "Wiki 构建失败");
+        }
+        return result.wiki();
+    }
+
+    @PostMapping("/knowledge/wiki/{id}/rebuild")
+    public KnowledgeWikiDetail rebuildWiki(@PathVariable String id,
+                                           @RequestBody(required = false) WikiBuildRequest request) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (wikiBuildService == null) {
+            throw new KnowledgeNotFoundException("Wiki 页不存在: " + id);
+        }
+        WikiBuildResult result = wikiBuildService.rebuild(userId, id, request);
+        if (result == null || !result.success()) {
+            throw new KnowledgeValidationException(result != null && result.error() != null
+                    ? result.error() : "Wiki 重建失败");
+        }
+        return result.wiki();
+    }
+
+    // ========== Traces (observability / evaluation) ==========
+
+    /**
+     * Return all trace events of one request trace (ordered by insertion time).
+     * Requires login and verifies that the trace belongs to the current user.
+     */
+    @GetMapping("/traces/{traceId}")
+    public List<TraceEventEntity> getTrace(@PathVariable String traceId) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (traceRecorder == null || traceId == null || traceId.isBlank()) {
+            throw new KnowledgeNotFoundException("Trace not found: " + traceId);
+        }
+        List<TraceEventEntity> events = traceRecorder.findByTraceId(traceId.trim());
+        if (events == null || events.isEmpty()) {
+            throw new KnowledgeNotFoundException("Trace not found: " + traceId);
+        }
+        boolean hasOtherUser = events.stream()
+                .anyMatch(e -> e != null && e.getUserId() != null && !userId.equals(e.getUserId()));
+        boolean hasOwn = events.stream()
+                .anyMatch(e -> e != null && userId.equals(e.getUserId()));
+        if (hasOtherUser && !hasOwn) {
+            throw new KnowledgeNotFoundException("Trace not found or access denied: " + traceId);
+        }
+        return events;
+    }
+
+    /**
+     * Optional debugging endpoint: recent trace events of one session (newest first),
+     * filtered to the current user's events.
+     */
+    @GetMapping("/traces")
+    public List<TraceEventEntity> listTraceEvents(@RequestParam String sessionId,
+                                                  @RequestParam(defaultValue = "100") int limit) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new KnowledgeValidationException("sessionId 不能为空");
+        }
+        if (traceRecorder == null) {
+            return List.of();
+        }
+        int safeLimit = limit <= 0 ? 100 : Math.min(limit, 500);
+        List<TraceEventEntity> events = traceRecorder.findBySessionId(sessionId.trim(), safeLimit);
+        if (events == null) {
+            return List.of();
+        }
+        return events.stream()
+                .filter(e -> e != null && (e.getUserId() == null || userId.equals(e.getUserId())))
+                .toList();
+    }
 
     // ========== MCP (Model Context Protocol) ==========
 

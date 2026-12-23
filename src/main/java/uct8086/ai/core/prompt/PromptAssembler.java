@@ -75,6 +75,25 @@ public class PromptAssembler {
                       .append(": ").append(desc.description()).append("\n");
                 });
 
+        // Knowledge/RAG/Wiki guidance is only emitted when the corresponding tools are
+        // actually registered (rag.enabled && tools-enabled / wiki tools enabled), so it
+        // never misleads the model when the tools are turned off.
+        boolean hasKnowledgeTools = toolRegistry.hasTool("knowledge_search")
+                || toolRegistry.hasTool("knowledge_read");
+        boolean hasWikiTools = toolRegistry.hasTool("wiki_search")
+                || toolRegistry.hasTool("wiki_read");
+        if (hasKnowledgeTools || hasWikiTools) {
+            sb.append("\n--- Knowledge / RAG Guidance ---\n");
+            if (hasWikiTools) {
+                sb.append("- 对于总结/综述/对比等综合类问题，可调用 wiki_search / wiki_read 查预编译主题页。\n");
+            }
+            if (hasKnowledgeTools) {
+                sb.append("- 当已有资料不足或需要查证项目知识库时，可调用 knowledge_search 继续检索；需要读取指定片段或文档全文时调用 knowledge_read。\n");
+            }
+            sb.append("- 引用知识库/主题页内容时请注明来源（如 [n] 标题/章节）。\n");
+            sb.append("- 如果检索后资料仍不足，请明确说明不知道，不要编造。\n");
+        }
+
         // Additional context (skills, memory, project config)
         if (additionalContext != null && !additionalContext.isBlank()) {
             sb.append("\n--- Additional Context ---\n");

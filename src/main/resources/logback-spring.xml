@@ -2,7 +2,22 @@
 <configuration>
     <!-- Spring Boot 默认 pattern/转换规则 + 控制台 appender（保留原有控制台输出） -->
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
-    <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+
+    <!--
+        日志 pattern 在原有格式中增加 [%X{traceId:-}]（请求 traceId，未设置时为 "-"），
+        读取 application.yml 的 logging.pattern.*，未配置时使用带 traceId 的默认值。
+    -->
+    <springProperty scope="context" name="CONSOLE_PATTERN" source="logging.pattern.console"
+                    defaultValue="%d{HH:mm:ss.SSS} [%thread] [%X{traceId:-}] %-5level %logger{36} - %msg%n"/>
+    <springProperty scope="context" name="FILE_PATTERN" source="logging.pattern.file"
+                    defaultValue="%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] [%X{traceId:-}] %-5level %logger{36} - %msg%n"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${CONSOLE_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
 
     <!--
         日志目录：读取 Spring 属性 logging.file.path（application.yml 中为 ${LOG_DIR:logs}）。
@@ -26,7 +41,7 @@
             <totalSizeCap>5GB</totalSizeCap>
         </rollingPolicy>
         <encoder>
-            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <pattern>${FILE_PATTERN}</pattern>
             <charset>UTF-8</charset>
         </encoder>
     </appender>
