@@ -1,0 +1,215 @@
+#!/usr/bin/env pwsh
+#requires -Version 5.1
+<#
+.SYNOPSIS
+One-click deploy for java-harness (Docker Compose): checks, builds, starts and waits for health.
+
+.DESCRIPTION
+Works with Windows PowerShell 5.1+ and PowerShell 7+.
+Idempotent: safe to re-run for updates. See docs/deployment.md for details.
+
+.PARAMETER NoBuild
+Skip `docker compose build` and reuse existing images.
+
+.PARAMETER TimeoutSeconds
+Timeout (seconds) for waiting until all services are healthy. Default: 300.
+#>
+[CmdletBinding()]
+param(
+    [switch]$NoBuild,
+    [int]$TimeoutSeconds = 300
+)
+
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $Root
+
+function Write-Info([string]$Message) {
+    Write-Host "[deploy] $Message"
+}
+
+function Fail([string]$Message) {
+    Write-Host "[deploy] ERROR: $Message" -ForegroundColor Red
+    exit 1
+}
+
+function Get-EnvValue([string]$Text, [string]$Name) {
+    $pattern = '(?m)^[ \t]*' + [regex]::Escape($Name) + '=(.*)$'
+    $m = [regex]::Match($Text, $pattern)
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    return ''
+}
+
+# ---------- 1. Prerequisite checks ----------
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    Fail "Docker CLI not found. Install Docker Engine or Docker Desktop first."
+}
+
+& docker compose version *> $null
+if ($LASTEXITCODE -ne 0) {
+    Fail "Docker Compose v2 is required ('docker compose version' failed)."
+}
+
+& docker info *> $null
+if ($LASTEXITCODE -ne 0) {
+    Fail "Docker daemon is not reachable. Start Docker Desktop / dockerd, then re-run this script."
+}
+
+# ---------- 2. .env bootstrap + LLM key check ----------
+$envPath = Join-Path $Root '.env'
+$envExamplePath = Join-Path $Root '.env.example'
+if (-not (Test-Path -LiteralPath $envExamplePath)) {
+    Fail ".env.example not found in $Root"
+}
+if (-not (Test-Path -LiteralPath $envPath)) {
+    Copy-Item -LiteralPath $envExamplePath -Destination $envPath
+    Write-Info "Created .env from .env.example"
+}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$envText = [System.IO.File]::ReadAllText($envPath, [System.Text.Encoding]::UTF8)
+
+$apiKey = Get-EnvValue $envText 'SPRING_AI_OPENAI_API_KEY'
+$envApiKey = $env:SPRING_AI_OPENAI_API_KEY
+if ([string]::IsNullOrWhiteSpace($apiKey) -and [string]::IsNullOrWhiteSpace($envApiKey)) {
+    Write-Info "SPRING_AI_OPENAI_API_KEY is not configured in .env (or shell environment)."
+    $interactive = $true
+    try {
+        if ([Console]::IsInputRedirected) { $interactive = $false }
+    } catch {
+        $interactive = $false
+    }
+    if ($interactive) {
+        $entered = Read-Host "Enter SPRING_AI_OPENAI_API_KEY (DeepSeek API key, blank to abort)"
+        if ([string]::IsNullOrWhiteSpace($entered)) {
+            Fail "Set SPRING_AI_OPENAI_API_KEY in .env (e.g. sk-...) and re-run this script."
+        }
+        $entered = $entered.Trim()
+        $lines = [regex]::Split($envText, "\r?\n")
+        $found = $false
+        for ($i = 0; $i -lt $lines.Length; $i++) {
+            if ($lines[$i] -match '^\s*SPRING_AI_OPENAI_API_KEY=') {
+                $lines[$i] = 'SPRING_AI_OPENAI_API_KEY=' + $entered
+                $found = $true
+            }
+        }
+        if (-not $found) {
+            $newText = ($lines -join "`n")
+            if ($newText.Length -gt 0 -and -not $newText.EndsWith("`n")) { $newText += "`n" }
+            $newText += "SPRING_AI_OPENAI_API_KEY=" + $entered + "`n"
+            [System.IO.File]::WriteAllText($envPath, $newText, $utf8NoBom)
+        } else {
+            [System.IO.File]::WriteAllText($envPath, ($lines -join "`n"), $utf8NoBom)
+        }
+        Write-Info "Saved SPRING_AI_OPENAI_API_KEY to .env"
+        $envText = [System.IO.File]::ReadAllText($envPath, [System.Text.Encoding]::UTF8)
+    } else {
+        Fail "SPRING_AI_OPENAI_API_KEY is empty. Edit .env (SPRING_AI_OPENAI_API_KEY=sk-...) and re-run."
+    }
+}
+if ([string]::IsNullOrWhiteSpace($apiKey) -and -not [string]::IsNullOrWhiteSpace($envApiKey)) {
+    Write-Info "Using SPRING_AI_OPENAI_API_KEY from shell environment."
+}
+
+$frontendPort = Get-EnvValue $envText 'FRONTEND_PORT'
+if ([string]::IsNullOrWhiteSpace($frontendPort)) { $frontendPort = '8081' }
+if (-not [string]::IsNullOrWhiteSpace($env:FRONTEND_PORT)) { $frontendPort = $env:FRONTEND_PORT }
+$backendPort = Get-EnvValue $envText 'BACKEND_PORT'
+if ([string]::IsNullOrWhiteSpace($backendPort)) { $backendPort = '9081' }
+if (-not [string]::IsNullOrWhiteSpace($env:BACKEND_PORT)) { $backendPort = $env:BACKEND_PORT }
+
+# ---------- 3. Validate compose config ----------
+Write-Info "Validating docker compose configuration..."
+& docker compose config -q
+if ($LASTEXITCODE -ne 0) {
+    Fail "docker compose config failed."
+}
+
+# ---------- 4. Build + start (idempotent) ----------
+$upArgs = @('compose', 'up', '-d')
+if (-not $NoBuild) { $upArgs += '--build' }
+Write-Info ("Running: docker " + ($upArgs -join ' '))
+& docker @upArgs
+if ($LASTEXITCODE -ne 0) {
+    Fail "docker compose up failed."
+}
+
+# ---------- 5. Wait for health ----------
+$services = @(
+    @{ Display = 'mysql';    Name = 'java-harness-mysql' },
+    @{ Display = 'postgres'; Name = 'java-harness-postgres' },
+    @{ Display = 'redis';    Name = 'java-harness-redis' },
+    @{ Display = 'backend';  Name = 'java-harness-backend' },
+    @{ Display = 'frontend'; Name = 'java-harness-frontend' }
+)
+$migrateContainer = 'java-harness-mysql-migrate'
+$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+$lastReport = [DateTime]::MinValue
+
+Write-Info "Waiting for services to become healthy (timeout ${TimeoutSeconds}s)..."
+while ($true) {
+    $allOk = $true
+    $statusParts = @()
+
+    $migrateState = (& docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $migrateContainer 2>$null | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($migrateState)) {
+        $allOk = $false
+        $statusParts += 'mysql-migrate=missing'
+    } else {
+        $migrateState = $migrateState.Trim()
+        if ($migrateState -eq 'exited 0') {
+            $statusParts += 'mysql-migrate=ok'
+        } elseif ($migrateState -like 'exited *') {
+            Write-Host "[deploy] ERROR: mysql-migrate failed (state: $migrateState)" -ForegroundColor Red
+            & docker compose logs --tail=80 mysql-migrate
+            exit 1
+        } else {
+            $allOk = $false
+            $statusParts += "mysql-migrate=$migrateState"
+        }
+    }
+
+    foreach ($svc in $services) {
+        $health = (& docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' $svc.Name 2>$null | Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($health)) { $health = 'missing' } else { $health = $health.Trim() }
+        if ($health -eq 'healthy') {
+            $statusParts += "$($svc.Display)=healthy"
+        } elseif ($health -eq 'unhealthy') {
+            Write-Host "[deploy] ERROR: $($svc.Display) is unhealthy." -ForegroundColor Red
+            & docker compose ps
+            & docker compose logs --tail=80 $svc.Display
+            exit 1
+        } else {
+            $allOk = $false
+            $statusParts += "$($svc.Display)=$health"
+        }
+    }
+
+    if ($allOk) {
+        Write-Info "All containers are healthy."
+        break
+    }
+
+    if ((Get-Date) -ge $deadline) {
+        Write-Host "[deploy] ERROR: Timed out waiting for services. Current status: $($statusParts -join ', ')" -ForegroundColor Red
+        & docker compose ps
+        & docker compose logs --tail=80 backend
+        exit 1
+    }
+    if (((Get-Date) - $lastReport).TotalSeconds -ge 15) {
+        Write-Info ("Waiting... " + ($statusParts -join ', '))
+        $lastReport = Get-Date
+    }
+    Start-Sleep -Seconds 3
+}
+
+# ---------- 6. Summary ----------
+Write-Host ""
+Write-Host "Deployment completed successfully." -ForegroundColor Green
+Write-Host "  Frontend (UI):   http://localhost:$frontendPort"
+Write-Host "  Backend health:  http://127.0.0.1:$backendPort/actuator/health"
+Write-Host "  Default login:   admin / admin123 (change it after first login)"
+Write-Host "  Logs:            docker compose logs -f backend"
+Write-Host "  Stop:            docker compose down"
+Write-Host "  Reset data:      docker compose down -v   (deletes MySQL/PostgreSQL/Redis volumes)"
+Write-Host "  Docs:            docs/deployment.md"

@@ -1,0 +1,100 @@
+#!/bin/sh
+# ============================================================
+# Idempotent schema migration for the java-harness MySQL database.
+# - Fresh data volume: docker/mysql/init/init.sql already creates the full
+#   schema (including harness_session.state_json); this script only verifies it.
+# - Existing data volume (old schema): adds missing columns using the SQL files
+#   in docker/mysql/init/ (migration_add_user_id.sql, migration_add_internal.sql,
+#   migration_add_session_state.sql), safe to run on every `docker compose up`.
+# ============================================================
+set -eu
+
+MYSQL_HOST="${MYSQL_HOST:-mysql}"
+MYSQL_PORT="${MYSQL_PORT:-3306}"
+MYSQL_DATABASE="${MYSQL_DATABASE:-uct8086_ai}"
+MYSQL_USER="${MYSQL_USER:-root}"
+MYSQL_PASSWORD="${MYSQL_PASSWORD:-}"
+MIGRATIONS_DIR="${MIGRATIONS_DIR:-/migrations}"
+
+if [ -n "$MYSQL_PASSWORD" ]; then
+    export MYSQL_PWD="$MYSQL_PASSWORD"
+fi
+
+run_mysql() {
+    mysql --protocol=TCP --default-character-set=utf8mb4 \
+        -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$@"
+}
+
+echo "[migrate] waiting for MySQL ${MYSQL_HOST}:${MYSQL_PORT} ..."
+attempt=0
+until run_mysql -e "SELECT 1" >/dev/null 2>&1; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 60 ]; then
+        echo "[migrate] ERROR: MySQL is not reachable after 120s" >&2
+        exit 1
+    fi
+    sleep 2
+done
+
+column_exists() {
+    table="$1"
+    column="$2"
+    count=$(run_mysql -N -B -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='${MYSQL_DATABASE}' AND TABLE_NAME='${table}' AND COLUMN_NAME='${column}'" | tr -d '[:space:]')
+    [ "$count" = "1" ]
+}
+
+table_exists() {
+    table="$1"
+    count=$(run_mysql -N -B -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='${MYSQL_DATABASE}' AND TABLE_NAME='${table}'" | tr -d '[:space:]')
+    [ "$count" = "1" ]
+}
+
+apply_migration() {
+    file="$1"
+    echo "[migrate] applying ${file} ..."
+    run_mysql "$MYSQL_DATABASE" < "${MIGRATIONS_DIR}/${file}"
+}
+
+if ! table_exists harness_session; then
+    echo "[migrate] ERROR: table 'harness_session' not found in database '${MYSQL_DATABASE}'." >&2
+    echo "[migrate] Check that docker/mysql/init/init.sql was mounted at /docker-entrypoint-initdb.d/01-init.sql" >&2
+    echo "[migrate] (it only runs on a fresh data volume)." >&2
+    exit 1
+fi
+
+# 1) user_id columns (migration_add_user_id.sql)
+need_session_user_id=0
+need_message_user_id=0
+if ! column_exists harness_session user_id; then need_session_user_id=1; fi
+if ! column_exists harness_message user_id; then need_message_user_id=1; fi
+
+if [ "$need_session_user_id" = "1" ] && [ "$need_message_user_id" = "1" ]; then
+    apply_migration migration_add_user_id.sql
+elif [ "$need_session_user_id" = "1" ]; then
+    echo "[migrate] adding harness_session.user_id ..."
+    run_mysql "$MYSQL_DATABASE" -e "ALTER TABLE \`harness_session\` ADD COLUMN \`user_id\` BIGINT NOT NULL DEFAULT 0 COMMENT '所属用户ID' AFTER \`id\`, ADD KEY \`idx_user_id\` (\`user_id\`);"
+elif [ "$need_message_user_id" = "1" ]; then
+    echo "[migrate] adding harness_message.user_id ..."
+    run_mysql "$MYSQL_DATABASE" -e "ALTER TABLE \`harness_message\` ADD COLUMN \`user_id\` BIGINT NOT NULL DEFAULT 0 COMMENT '所属用户ID' AFTER \`id\`, ADD KEY \`idx_user_id\` (\`user_id\`);"
+fi
+
+# 2) internal column (must exist before state_json: state_json is added AFTER internal)
+if ! column_exists harness_session internal; then
+    apply_migration migration_add_internal.sql
+else
+    echo "[migrate] skip migration_add_internal.sql (column already exists)"
+fi
+
+# 3) state_json column (multi-turn conversation state)
+if ! column_exists harness_session state_json; then
+    apply_migration migration_add_session_state.sql
+else
+    echo "[migrate] skip migration_add_session_state.sql (column already exists)"
+fi
+
+if ! column_exists harness_session state_json; then
+    echo "[migrate] ERROR: harness_session.state_json is still missing after migration" >&2
+    exit 1
+fi
+
+echo "[migrate] schema is up to date (harness_session.state_json present)."

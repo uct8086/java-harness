@@ -50,7 +50,7 @@ cd web
 npm run build     # 输出到 dist/
 ```
 
-`dist/` 目录可交由 Spring Boot 静态托管，实现前后端一体部署。
+生产部署推荐使用容器化方案：`web/Dockerfile` 使用 Node + pnpm 构建静态资源，再由 `nginx:1.27-alpine` 托管，并通过 `web/nginx.conf` 实现 SPA fallback 与 `/api` 反向代理（含 SSE `/api/chat/stream` 的关闭缓冲、长超时透传）。前端 `src/api/client.js` 的 `baseURL` 为相对路径 `/api`，SSE 请求也使用相对路径 `/api/chat/stream`，因此生产环境无需写死 `localhost`，同源经 Nginx 访问即可。详见 [deployment.md](./deployment.md)。
 
 ## 目录结构
 

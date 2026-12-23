@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# One-click deploy for java-harness (Docker Compose): checks, builds, starts and waits for health.
+# Works on Linux, macOS and Git Bash (Windows). Idempotent: safe to re-run for updates.
+# See docs/deployment.md for details.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+NO_BUILD=0
+TIMEOUT_SECONDS=300
+
+usage() {
+    cat <<'EOF'
+Usage: bash deploy.sh [--no-build] [--timeout SECONDS]
+  --no-build         Use existing images (skip building)
+  --timeout SECONDS  Timeout for health wait (default: 300)
+  -h, --help         Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-build) NO_BUILD=1; shift ;;
+        --timeout)
+            [ $# -ge 2 ] || { echo "[deploy] ERROR: --timeout requires a value" >&2; exit 1; }
+            TIMEOUT_SECONDS="$2"
+            shift 2
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "[deploy] ERROR: unknown option: $1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+log() { printf '[deploy] %s\n' "$*"; }
+fail() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# ---------- 1. Prerequisite checks ----------
+command -v docker >/dev/null 2>&1 || fail "Docker CLI not found. Install Docker Engine or Docker Desktop first."
+docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required ('docker compose version' failed)."
+docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable. Start Docker Desktop / dockerd, then re-run this script."
+
+# ---------- 2. .env bootstrap + LLM key check ----------
+[ -f .env.example ] || fail ".env.example not found in $(pwd)"
+if [ ! -f .env ]; then
+    cp .env.example .env
+    log "Created .env from .env.example"
+fi
+
+trim() {
+    printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+get_env_value() {
+    # get_env_value <name>: value of NAME in .env (empty if missing)
+    sed -n "s/^[[:space:]]*$1=//p" .env | tail -n 1 | tr -d '\r'
+}
+
+set_env_value() {
+    # set_env_value <name> <value>: replace or append NAME=value in .env
+    name="$1"
+    value="$2"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/java-harness-env.XXXXXX")"
+    awk -v n="$name" -v v="$value" '
+        BEGIN { done = 0 }
+        $0 ~ "^[[:space:]]*" n "=" { print n "=" v; done = 1; next }
+        { print }
+        END { if (!done) print n "=" v }
+    ' .env > "$tmp"
+    mv "$tmp" .env
+}
+
+api_key="$(trim "$(get_env_value SPRING_AI_OPENAI_API_KEY)")"
+if [ -z "$api_key" ] && [ -z "${SPRING_AI_OPENAI_API_KEY:-}" ]; then
+    log "SPRING_AI_OPENAI_API_KEY is not configured in .env (or shell environment)."
+    if [ -t 0 ]; then
+        printf '[deploy] Enter SPRING_AI_OPENAI_API_KEY (DeepSeek API key, blank to abort): '
+        IFS= read -r entered_key || entered_key=""
+        entered_key="$(trim "$entered_key")"
+        if [ -z "$entered_key" ]; then
+            fail "Set SPRING_AI_OPENAI_API_KEY in .env (e.g. sk-...) and re-run this script."
+        fi
+        set_env_value SPRING_AI_OPENAI_API_KEY "$entered_key"
+        log "Saved SPRING_AI_OPENAI_API_KEY to .env"
+    else
+        fail "SPRING_AI_OPENAI_API_KEY is empty. Edit .env (SPRING_AI_OPENAI_API_KEY=sk-...) and re-run."
+    fi
+elif [ -z "$api_key" ] && [ -n "${SPRING_AI_OPENAI_API_KEY:-}" ]; then
+    log "Using SPRING_AI_OPENAI_API_KEY from shell environment."
+fi
+
+frontend_port="${FRONTEND_PORT:-$(trim "$(get_env_value FRONTEND_PORT)")}"
+[ -n "$frontend_port" ] || frontend_port=8081
+backend_port="${BACKEND_PORT:-$(trim "$(get_env_value BACKEND_PORT)")}"
+[ -n "$backend_port" ] || backend_port=9081
+
+# ---------- 3. Validate compose config ----------
+log "Validating docker compose configuration..."
+docker compose config -q || fail "docker compose config failed."
+
+# ---------- 4. Build + start (idempotent) ----------
+if [ "$NO_BUILD" -eq 1 ]; then
+    log "Running: docker compose up -d"
+    docker compose up -d || fail "docker compose up failed."
+else
+    log "Running: docker compose up -d --build"
+    docker compose up -d --build || fail "docker compose up failed."
+fi
+
+# ---------- 5. Wait for health ----------
+deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
+last_report=0
+log "Waiting for services to become healthy (timeout ${TIMEOUT_SECONDS}s)..."
+
+while :; do
+    all_ok=1
+    status=""
+
+    migrate_state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' java-harness-mysql-migrate 2>/dev/null || true)"
+    case "$migrate_state" in
+        "exited 0")
+            status="${status}mysql-migrate=ok "
+            ;;
+        "exited "*)
+            echo "[deploy] ERROR: mysql-migrate failed (state: $migrate_state)" >&2
+            docker compose logs --tail=80 mysql-migrate || true
+            exit 1
+            ;;
+        *)
+            [ -n "$migrate_state" ] || migrate_state="missing"
+            all_ok=0
+            status="${status}mysql-migrate=${migrate_state} "
+            ;;
+    esac
+
+    for pair in \
+        "mysql:java-harness-mysql" \
+        "postgres:java-harness-postgres" \
+        "redis:java-harness-redis" \
+        "backend:java-harness-backend" \
+        "frontend:java-harness-frontend"; do
+        svc="${pair%%:*}"
+        cname="${pair##*:}"
+        health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cname" 2>/dev/null || true)"
+        [ -n "$health" ] || health="missing"
+        case "$health" in
+            healthy)
+                status="${status}${svc}=healthy "
+                ;;
+            unhealthy)
+                echo "[deploy] ERROR: ${svc} is unhealthy." >&2
+                docker compose ps || true
+                docker compose logs --tail=80 "$svc" || true
+                exit 1
+                ;;
+            *)
+                all_ok=0
+                status="${status}${svc}=${health} "
+                ;;
+        esac
+    done
+
+    if [ "$all_ok" -eq 1 ]; then
+        log "All containers are healthy."
+        break
+    fi
+
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then
+        echo "[deploy] ERROR: Timed out waiting for services. Current status: ${status}" >&2
+        docker compose ps || true
+        docker compose logs --tail=80 backend || true
+        exit 1
+    fi
+    if [ $((now - last_report)) -ge 15 ]; then
+        log "Waiting... ${status}"
+        last_report=$now
+    fi
+    sleep 3
+done
+
+# ---------- 6. Summary ----------
+printf '\n%s\n' "Deployment completed successfully."
+printf '  Frontend (UI):   http://localhost:%s\n' "$frontend_port"
+printf '  Backend health:  http://127.0.0.1:%s/actuator/health\n' "$backend_port"
+printf '  Default login:   admin / admin123 (change it after first login)\n'
+printf '  Logs:            docker compose logs -f backend\n'
+printf '  Stop:            docker compose down\n'
+printf '  Reset data:      docker compose down -v   (deletes MySQL/PostgreSQL/Redis volumes)\n'
+printf '  Docs:            docs/deployment.md\n'

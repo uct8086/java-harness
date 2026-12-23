@@ -42,8 +42,28 @@
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `server.port` | `9081` | 服务端口 |
+| `server.forward-headers-strategy` | `framework` | 支持 Nginx 反代 `X-Forwarded-*` 头 |
 | `spring.ai.openai.timeout` | `300s` | OpenAI(DeepSeek) 请求超时 |
 | `spring.ai.openai.embedding.enabled` | `false` | DeepSeek 不支持 Embedding，必须关闭 |
 | `spring.ai.ollama.embedding.options.model` | `bge-m3` | Ollama Embedding 模型（1024 维） |
 | `spring.ai.ollama.chat.enabled` | `false` | Ollama 不用于 Chat，只用 Embedding |
-| `pgvector.datasource.url` | `jdbc:postgresql://localhost:5432/postgres` | PostgreSQL 连接（向量存储） |
+| `pgvector.datasource.url` | `jdbc:postgresql://${PGVECTOR_HOST:localhost}:${PGVECTOR_PORT:5432}/${PGVECTOR_DB:postgres}` | PostgreSQL 连接（向量存储） |
+
+## 环境变量覆盖（本地/容器部署通用）
+
+| 环境变量 | 默认值 | 说明 |
+|----------|--------|------|
+| `MYSQL_HOST` / `MYSQL_PORT` | `127.0.0.1` / `3306` | MySQL 主机与端口 |
+| `MYSQL_DATABASE` | `uct8086_ai` | 业务库名 |
+| `MYSQL_USER` / `MYSQL_PASSWORD` | `root` / `root.2026` | MySQL 账号密码 |
+| `REDIS_HOST` / `REDIS_PORT` | `127.0.0.1` / `6379` | Redis 主机与端口 |
+| `REDIS_PASSWORD` | 空 | Redis 密码 |
+| `PGVECTOR_HOST` / `PGVECTOR_PORT` | `localhost` / `5432` | pgvector 主机与端口 |
+| `PGVECTOR_DB` / `PGVECTOR_USER` / `PGVECTOR_PASSWORD` | `postgres` / `postgres` / `321432` | pgvector 库与账号 |
+| `SPRING_AI_OPENAI_API_KEY` | 空（必填） | DeepSeek API Key |
+| `SPRING_AI_OPENAI_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容接口地址 |
+| `SPRING_AI_MODEL` | `deepseek-v4-pro` | 对话模型 |
+| `TZ` | `Asia/Shanghai` | 容器/JVM 时区（同时用于 JDBC `serverTimezone`） |
+| `JAVA_OPTS` | `MaxRAMPercentage=75%` 等 | 容器运行时 JVM 参数（Dockerfile/Compose） |
+
+容器部署的完整 `.env` 说明见 [deployment.md](./deployment.md)。

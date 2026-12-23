@@ -178,52 +178,51 @@ DeepSeek Chat API（生成回答）
 
 - JDK 21+
 - Maven 3.8+
-- MySQL 8.x（外部实例 `10.94.77.17:3506`，会话/消息持久化）
+- MySQL 8.x（本地默认 `127.0.0.1:3306`，或使用一键部署内置 MySQL）
 - Redis 7.x（会话缓存）
 - PostgreSQL 16+ + pgvector 扩展（向量存储）
 - Ollama（本地 Embedding 模型）
 
-### 安装依赖服务
+### Docker 一键部署（推荐）
 
-项目根目录提供了 `docker-compose.yml`，一键启动 Redis、PostgreSQL+pgvector（MySQL 使用外部实例，不包含在内）：
+项目根目录提供完整的前后端容器化编排：`mysql` + `postgres`（pgvector）+ `redis` + `backend`（Java 21）+ `frontend`（Vue/Nginx），一条命令构建并启动：
 
 ```powershell
-# 启动所有服务（后台运行）
-docker compose up -d
-
-# 查看服务状态
-docker compose ps
-
-# 查看日志
-docker compose logs -f
-
-# 停止服务
-docker compose down
-
-# 停止并清理数据卷（重置数据库）
-docker compose down -v
+# Windows PowerShell（.env 不存在时自动从 .env.example 复制并提示填写 SPRING_AI_OPENAI_API_KEY）
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1
 ```
 
-各服务端口与凭证（与 `application.yml` 默认值一致）：
+```bash
+# Linux / macOS / Git Bash
+chmod +x deploy.sh && ./deploy.sh
+```
 
-| 服务 | 端口 | 用户名 | 密码 |
-|------|------|--------|------|
-| Redis 7 | 6379 | — | 无 |
-| PostgreSQL 17 + pgvector | 5432 | postgres | 321432 |
+等价手动命令：`cp .env.example .env`（填写 `SPRING_AI_OPENAI_API_KEY`）→ `docker compose up -d --build`。
 
-> **说明：** MySQL 使用外部实例 `10.94.77.17:3506`（user: `root`，password: `root.2026`），不在 Docker Compose 中管理。数据库 `uct8086_ai` 需预先创建，表结构通过手动执行 `docker/mysql/init/init.sql` 创建（应用启动不再自动建表）。
-> PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装。
-> `vector_store` 表由 `PgVectorStore` 启动时自动创建（1024 维）。
+- 前端入口：<http://localhost:8081>（`FRONTEND_PORT` 可配置），默认账号 `admin / admin123`（首次登录后请修改）。
+- 后端健康检查：<http://127.0.0.1:9081/actuator/health>（默认仅本机回环映射；前端经 Nginx 同源反代 `/api`，SSE `/api/chat/stream` 已透传）。
+- 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷。
+- 已有数据库升级 `state_json`：Compose 内置的 `mysql-migrate` 每次启动都会幂等检查缺列并执行 `migration_add_session_state.sql`（新库由 `init.sql` 直接建出完整 schema）；外部 MySQL 需手动执行迁移脚本。
+- 完整说明（服务拓扑、端口、`.env` 配置、日志、重置数据、已有库迁移与排障）见 [docs/deployment.md](./docs/deployment.md)。
 
-**MySQL 数据库初始化（手动执行一次）：**
+### 本地开发依赖（不用 Docker 时）
+
+本机运行 `mvn spring-boot:run` 时，`application.yml` 默认连接 `127.0.0.1:3306`（MySQL）、`127.0.0.1:6379`（Redis）、`localhost:5432`（pgvector），也可用环境变量覆盖：`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`PGVECTOR_HOST`、`PGVECTOR_PORT`、`PGVECTOR_DB`、`PGVECTOR_USER`、`PGVECTOR_PASSWORD`。
+
+本地可直接使用 Compose 只启动依赖服务：`docker compose up -d mysql mysql-migrate postgres redis`（对应宿主机映射端口为 `3307` / `5433` / `6380`，本机启动后端时请设置 `MYSQL_PORT=3307`、`PGVECTOR_PORT=5433`、`REDIS_PORT=6380`，或改 `.env` 端口映射）。
+
+**MySQL 数据库初始化（本机/外部实例手动执行一次）：**
 
 ```bash
 # 1. 创建数据库（如尚未创建）
 mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS uct8086_ai DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
 
-# 2. 执行建表脚本（幂等，可重复执行）
+# 2. 执行建表脚本（幂等，可重复执行；已包含 state_json 列）
 mysql -u root -p uct8086_ai < docker/mysql/init/init.sql
 ```
+
+> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节）。
+> PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store` 表由 `PgVectorStore` 启动时自动创建（1024 维）。
 
 脚本会创建以下表，并初始化默认角色（`ROLE_USER`/`ROLE_ADMIN`）与默认管理员账号 **`admin / admin123`**（首次部署后请尽快修改密码）：
 
@@ -233,7 +232,7 @@ mysql -u root -p uct8086_ai < docker/mysql/init/init.sql
 - `cost_usage` — 成本使用明细（配额熔断依据）
 - `harness_skill` — 用户自定义技能
 
-**4. Ollama**（本地 Embedding，需单独安装）：
+**Ollama**（本地 Embedding，需单独安装，容器部署默认通过 `host.docker.internal:11434` 访问宿主机 Ollama）：
 ```bash
 # 下载安装：https://ollama.com/download/windows
 # 拉取中文 Embedding 模型（约 1.2GB）
