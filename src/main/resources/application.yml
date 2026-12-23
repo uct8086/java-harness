@@ -151,11 +151,30 @@ uct8086:
     # Memory file location (default: <working-directory>/.uct8086/MEMORY.md)
     # memory-file: ${user.dir}/.uct8086/MEMORY.md
 
-    # ========== Memory Auto-Consolidation ==========
+    # ========== Memory (v1) ==========
     # Cron schedule for automatically summarizing user conversations into memories.
     # Default: every hour. See MemoryConsolidationService.
     memory:
+      enabled: true
+      tools-enabled: true
+      # Hard character budget for the injected memory block (system prompt).
+      inject-max-chars: 3500
+      # Max relevant memories requested by MemoryContextBuilder.
+      inject-top-k: 8
+      # Default / max topK for memory_search / MemoryService.search.
+      search-top-k: 5
+      tool-search-max-top-k: 20
+      # Default importance (1-5) when a write omits it.
+      default-importance: 3
+      dedupe-enabled: true
+      vector-search-enabled: true
+      consolidation-min-messages: 4
+      consolidation-batch-size: 200
+      consolidation-batch-chars: 10000
+      consolidation-lock-seconds: 120
       consolidation-cron: "0 0 * * * *"
+      maintenance-enabled: true
+      maintenance-cron: "0 30 3 * * *"
 
     # ========== Cost / Budget Alerting ==========
     # Enable cost alerting (WARN/ERROR logs when budget thresholds exceeded)

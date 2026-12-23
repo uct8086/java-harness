@@ -9,16 +9,11 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * MySQL-backed implementation of {@link MemoryStore}.
+ * MySQL-backed implementation of {@link MemoryStore} (legacy CRUD facade).
  *
- * <p>Replaces the file-based {@link FileMemoryStore} so that memory is:
- * <ul>
- *   <li>persisted in the shared database (survives restarts),</li>
- *   <li>shared across horizontally-scaled instances,</li>
- *   <li>queryable by user / category / keyword.</li>
- * </ul>
- *
- * <p>All operations remain scoped to a {@code userId}, preserving per-user isolation.
+ * <p>New write paths (dedupe, history, soft-delete, vector sync) go through
+ * {@link MemoryService}; this class keeps the original {@link MemoryStore} contract working
+ * for existing callers and reads only active rows through {@link MemoryMapper}.
  */
 @Component
 public class MySqlMemoryStore implements MemoryStore {
@@ -42,7 +37,7 @@ public class MySqlMemoryStore implements MemoryStore {
         } else {
             memoryMapper.insert(entity);
         }
-        // Index into the vector store for relevance-based retrieval.
+        // Index into the vector store for relevance-based retrieval (upsert by memory id).
         memoryVectorService.index(userId, entry);
         log.debug("Saved memory entry: {} ({}) for user {}", entry.id(), entry.category(), userId);
         return entry;
@@ -75,7 +70,7 @@ public class MySqlMemoryStore implements MemoryStore {
         memoryMapper.update(entity, Wrappers.<MemoryEntity>lambdaUpdate()
                 .eq(MemoryEntity::getUserId, userId)
                 .eq(MemoryEntity::getId, entry.id()));
-        // Re-index (content may have changed).
+        // Re-index (content may have changed); stable document id updates the vector row.
         memoryVectorService.index(userId, entry);
         return entry;
     }
@@ -85,6 +80,9 @@ public class MySqlMemoryStore implements MemoryStore {
         int deleted = memoryMapper.delete(Wrappers.<MemoryEntity>lambdaQuery()
                 .eq(MemoryEntity::getUserId, userId)
                 .eq(MemoryEntity::getId, id));
+        if (deleted > 0) {
+            memoryVectorService.delete(userId, id);
+        }
         log.debug("Deleted memory entry: {} for user {}", id, userId);
         return deleted > 0;
     }
@@ -97,8 +95,12 @@ public class MySqlMemoryStore implements MemoryStore {
 
     @Override
     public void clear(Long userId) {
+        List<String> ids = memoryMapper.selectList(
+                        Wrappers.<MemoryEntity>lambdaQuery().eq(MemoryEntity::getUserId, userId))
+                .stream().map(MemoryEntity::getId).toList();
         memoryMapper.delete(Wrappers.<MemoryEntity>lambdaQuery()
                 .eq(MemoryEntity::getUserId, userId));
+        ids.forEach(id -> memoryVectorService.delete(userId, id));
         log.info("Memory cleared for user {}", userId);
     }
 }
