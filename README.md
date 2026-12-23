@@ -200,14 +200,14 @@ Wiki（阶段 B）：
 
 - JDK 21+
 - Maven 3.8+
-- MySQL 8.x（本地默认 `127.0.0.1:3306`，或使用一键部署内置 MySQL）
+- MySQL 8.x（本地默认 `127.0.0.1:3306`；Docker 默认直连宿主机 MySQL，也可启用可选内置 MySQL）
 - Redis 7.x（会话缓存）
 - PostgreSQL 16+ + pgvector 扩展（向量存储）
 - Ollama（本地 Embedding 模型）
 
 ### Docker 一键部署（推荐）
 
-项目根目录提供完整的前后端容器化编排：`mysql` + `postgres`（pgvector）+ `redis` + `backend`（Java 21）+ `frontend`（Vue/Nginx），一条命令构建并启动：
+项目根目录提供完整的前后端容器化编排，默认**直连宿主机本地 MySQL**：`postgres`（pgvector）+ `redis` + `backend`（Java 21，经 `host.docker.internal:3306` 访问宿主机 MySQL）+ `frontend`（Vue/Nginx），共 4 个服务，一条命令构建并启动：
 
 ```powershell
 # Windows PowerShell（.env 不存在时自动从 .env.example 复制并提示填写 SPRING_AI_OPENAI_API_KEY）
@@ -219,13 +219,29 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1
 chmod +x deploy.sh && ./deploy.sh
 ```
 
-等价手动命令：`cp .env.example .env`（填写 `SPRING_AI_OPENAI_API_KEY`）→ `docker compose up -d --build`。
+等价手动命令：`cp .env.example .env`（填写 `SPRING_AI_OPENAI_API_KEY`，并按宿主机 MySQL 实际地址/凭据调整 `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_USER`/`MYSQL_PASSWORD`）→ `docker compose up -d --build`。
+
+使用前请准备好宿主机 MySQL：创建 `uct8086_ai` 库并执行 `docker/mysql/init/init.sql`（旧库按需执行 `migration_add_*.sql`），并确保账号允许来自 Docker 容器（`'%'` 主机）的连接；详见下方「MySQL 数据库初始化」与 [docs/deployment.md](./docs/deployment.md)。
+
+没有本地 MySQL 的机器可使用**可选内置 MySQL**（额外启动 `mysql` + `mysql-migrate` 容器，MySQL 映射 `127.0.0.1:3307`，后端改为连接容器内 `mysql:3306`）：
+
+```powershell
+.\deploy.ps1 -BundledMysql
+# 或
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
+```
+
+```bash
+bash deploy.sh --bundled-mysql
+# 或
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
+```
 
 - 前端入口：<http://localhost:8081>（`FRONTEND_PORT` 可配置），默认账号 `admin / admin123`（首次登录后请修改）。
 - 后端健康检查：<http://127.0.0.1:9081/actuator/health>（默认仅本机回环映射；前端经 Nginx 同源反代 `/api`，SSE `/api/chat/stream` 已透传）。
 - 应用日志：后端同时输出控制台（Docker 日志）与文件，容器内 `/app/logs/uct8086-ai.log` 默认挂载到宿主机 `./logs/uct8086-ai.log`（`LOG_HOST_DIR` 可改宿主机目录；`LOG_DIR` 可覆盖应用日志目录，容器默认 `/app/logs`）；按 50MB/天滚动，保留 30 天、总上限 5GB。
-- 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 或 `tail -f logs/uct8086-ai.log` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷（不删除宿主机 `logs/` 中的日志）。
-- 已有数据库升级 `state_json` / 知识库表 / Trace 表：Compose 内置的 `mysql-migrate` 每次启动都会幂等检查缺列与缺表，执行 `migration_add_session_state.sql` / `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`（新库由 `init.sql` 直接建出完整 schema）；外部 MySQL 需手动执行迁移脚本。
+- 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 或 `tail -f logs/uct8086-ai.log` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷（默认模式仅删 PostgreSQL/Redis 卷，宿主机 MySQL 与 `logs/` 日志不受影响；bundled 模式额外删除 `mysql-data`）。bundled 模式下上述 `docker compose` 命令需带 `-f docker-compose.yml -f docker-compose.bundled-mysql.yml`。
+- 已有数据库升级 `state_json` / 知识库表 / Trace 表：默认宿主机 MySQL 需手动执行迁移脚本；可选内置模式的 `mysql-migrate` 每次启动都会幂等检查缺列与缺表，执行 `migration_add_session_state.sql` / `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`（新库由 `init.sql` 直接建出完整 schema）。
 - 完整说明（服务拓扑、端口、`.env` 配置、日志、重置数据、已有库迁移与排障）见 [docs/deployment.md](./docs/deployment.md)。
 
 ### 本地开发依赖（不用 Docker 时）
@@ -234,7 +250,7 @@ chmod +x deploy.sh && ./deploy.sh
 
 本机启动时应用日志默认写入项目根目录 `logs/uct8086-ai.log`（与容器内相同的滚动/保留策略，可用 `LOG_DIR` 环境变量改目录），同时保留控制台输出；配置见 [docs/configuration.md](./docs/configuration.md)。
 
-本地可直接使用 Compose 只启动依赖服务：`docker compose up -d mysql mysql-migrate postgres redis`（对应宿主机映射端口为 `3307` / `5433` / `6380`，本机启动后端时请设置 `MYSQL_PORT=3307`、`PGVECTOR_PORT=5433`、`REDIS_PORT=6380`，或改 `.env` 端口映射）。
+本地可直接使用 Compose 只启动依赖服务：使用本机 MySQL 时执行 `docker compose up -d postgres redis`（映射端口 `5433` / `6380`）；使用内置 MySQL 时执行 `docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d mysql postgres redis`（`mysql-migrate` 随后执行一次，映射端口 `3307` / `5433` / `6380`）。本机启动后端时请相应设置 `MYSQL_PORT`（`3306` 或 `3307`）、`PGVECTOR_PORT=5433`、`REDIS_PORT=6380`，或改 `.env` 端口映射。
 
 **MySQL 数据库初始化（本机/外部实例手动执行一次）：**
 
@@ -244,9 +260,12 @@ mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS uct8086_ai DEFAULT CHARACTER 
 
 # 2. 执行建表脚本（幂等，可重复执行；已包含 state_json 列）
 mysql -u root -p uct8086_ai < docker/mysql/init/init.sql
+
+# 3. 创建/授权允许容器访问的应用账号（示例；使用 root 可跳过）
+mysql -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harness.2026'; GRANT ALL PRIVILEGES ON uct8086_ai.* TO 'harness'@'%'; FLUSH PRIVILEGES;"
 ```
 
-> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
+> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_memory_v2.sql`、`migration_add_skills_v2.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
 > PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store`（Memory）与 `knowledge_chunk_vec`（知识库）表由 `PgVectorStore` 启动时自动创建（1024 维）。
 
 脚本会创建以下表，并初始化默认角色（`ROLE_USER`/`ROLE_ADMIN`）与默认管理员账号 **`admin / admin123`**（首次部署后请尽快修改密码）：

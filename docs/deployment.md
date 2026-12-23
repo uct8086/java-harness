@@ -1,21 +1,31 @@
 # 容器化部署指南（一键部署）
 
-`java-harness` 支持通过 Docker Compose 一键部署完整前后端及依赖：**MySQL + PostgreSQL/pgvector + Redis + 后端 + 前端（Nginx）**。
-本文档覆盖一键脚本、端口、配置、日志、停止/重置以及已有数据库的 `state_json` 迁移。
+`java-harness` 支持通过 Docker Compose 一键部署完整前后端及依赖。**默认模式直连宿主机本地 MySQL（`host.docker.internal:3306`）**，容器编排只包含 `postgres`/pgvector + `redis` + `backend` + `frontend` 4 个服务；没有本地 MySQL 的机器可追加可选 override 文件，额外启动内置 `mysql` + `mysql-migrate`（映射 `127.0.0.1:3307`）。
+本文档覆盖一键脚本、两种 MySQL 模式、端口、配置、日志、停止/重置以及已有数据库的迁移。
 
 ## 1. 部署拓扑
+
+默认模式（宿主机 MySQL，4 个服务，`docker-compose.yml`）：
 
 | 服务 | 镜像 / 构建 | 容器名 | 宿主机端口（默认） | 数据卷 | 健康检查 |
 |------|-------------|--------|-------------------|--------|----------|
 | `frontend` | `web/Dockerfile`（Node 构建 → `nginx:1.27-alpine`） | `java-harness-frontend` | `0.0.0.0:8081`（`FRONTEND_PORT`） | 无（静态产物在镜像内） | `wget http://127.0.0.1/` |
 | `backend` | 根 `Dockerfile`（Maven 构建 → `eclipse-temurin:21-jre`，非 root） | `java-harness-backend` | `127.0.0.1:9081`（`BACKEND_BIND` / `BACKEND_PORT`） | `./logs:/app/logs`（`LOG_HOST_DIR` 可改；应用日志落盘） | `curl http://127.0.0.1:9081/actuator/health` |
-| `mysql` | `mysql:8.0` | `java-harness-mysql` | `127.0.0.1:3307`（`MYSQL_HOST_PORT`） | `mysql-data` | `mysqladmin ping` |
-| `mysql-migrate` | `mysql:8.0`（一次性迁移） | `java-harness-mysql-migrate` | 无 | 挂载 `docker/mysql/init`（只读） | 退出码 0（`service_completed_successfully`） |
 | `postgres` | `pgvector/pgvector:pg16` | `java-harness-postgres` | `127.0.0.1:5433`（`POSTGRES_HOST_PORT`） | `postgres-data` | `pg_isready` |
 | `redis` | `redis:7-alpine`（开启 AOF） | `java-harness-redis` | `127.0.0.1:6380`（`REDIS_HOST_PORT`） | `redis-data` | `redis-cli ping` |
 
-- 自定义网络：`harness-net`（bridge）。容器间通过服务名访问：`mysql:3306`、`postgres:5432`、`redis:6379`、`backend:9081`。
-- 依赖顺序：`mysql`(healthy) → `mysql-migrate`(completed) → `backend`(healthy) → `frontend`；`mysql/postgres/redis` 均需 healthy 后后端才启动。
+可选内置 MySQL override（`docker-compose.bundled-mysql.yml`，与 base 合并后共 6 个服务）：
+
+| 服务 | 镜像 / 构建 | 容器名 | 宿主机端口（默认） | 数据卷 | 健康检查 |
+|------|-------------|--------|-------------------|--------|----------|
+| `mysql` | `mysql:8.0` | `java-harness-mysql` | `127.0.0.1:3307`（`MYSQL_HOST_PORT`） | `mysql-data` | `mysqladmin ping` |
+| `mysql-migrate` | `mysql:8.0`（一次性迁移） | `java-harness-mysql-migrate` | 无 | 挂载 `docker/mysql/init`（只读） | 退出码 0（`service_completed_successfully`） |
+
+- 默认拓扑：`postgres + redis → backend (host MySQL host.docker.internal:3306) → frontend`；base compose 不包含 `mysql`/`mysql-migrate`，也不声明 `mysql-data` 卷。
+- 可选 bundled 拓扑：`mysql (healthy) → mysql-migrate (completed) → backend`，与 `postgres`/`redis` 一起等待就绪后启动 `frontend`。
+- 自定义网络：`harness-net`（bridge）。默认模式下容器间通过服务名访问 `postgres:5432`、`redis:6379`、`backend:9081`，后端经 `extra_hosts: host.docker.internal:host-gateway` 访问宿主机 MySQL `3306`（可用 `.env` 的 `MYSQL_HOST`/`MYSQL_PORT` 覆盖）；bundled 模式下额外通过 `mysql:3306` 访问内置 MySQL。
+- 依赖顺序（默认模式）：`postgres`/`redis`(healthy) → `backend`(healthy) → `frontend`。
+- 依赖顺序（bundled 模式）：`mysql`(healthy) → `mysql-migrate`(completed) → `backend`(healthy) → `frontend`；`mysql`/`postgres`/`redis` 均 healthy 且迁移成功退出后后端才启动。override 将 `backend` 的 `MYSQL_HOST` 覆盖为 `mysql`、`MYSQL_PORT` 覆盖为 `"3306"`、`MYSQL_USER`/`MYSQL_PASSWORD` 覆盖为 `BUNDLED_MYSQL_USER`/`BUNDLED_MYSQL_PASSWORD`，并追加 `mysql`/`mysql-migrate` 到 `depends_on`（base 的 `postgres`/`redis` 依赖合并保留）。
 - 只有前端默认对外暴露；后端与基础组件默认只绑定 `127.0.0.1`，避免把数据库/Actuator 直接暴露到公网。
 - 前端所有接口走同源 `/api`（Nginx 反向代理），`web/src/api/client.js` 的 `baseURL` 与 SSE 请求 `/api/chat/stream` 均已使用相对路径，无需改代码。
 
@@ -24,12 +34,29 @@
 - Docker Engine 24+ 或 Docker Desktop（含 Compose v2，`docker compose version` 可用）。
 - 建议至少 4 GB 可用内存；首次构建需下载 Maven/npm 依赖与基础镜像。
 - Linux 上请确保当前用户可执行 `docker`（加入 `docker` 组或使用 `sudo`）。
+- **宿主机 MySQL（默认模式必选）**：
+  - MySQL 8.x，监听 `3306`（或与 `.env` 的 `MYSQL_PORT` 一致），允许来自 Docker 容器的连接（不要只监听 `127.0.0.1`）。Windows/macOS Docker Desktop 由内置 DNS 解析 `host.docker.internal`；Linux 由 compose 的 `extra_hosts: host.docker.internal:host-gateway` 映射到宿主机桥接网关。
+  - 已创建业务库 `uct8086_ai` 并执行 `docker/mysql/init/init.sql`；已有旧库按第 6 节按需执行 `migration_add_*.sql`。
+  - 创建/授权允许容器访问的账号（宿主机 `root` 常仅允许 `localhost`，容器内访问需显式授权 `'%'` 或对应容器网段）：
+
+    ```sql
+    CREATE USER 'harness'@'%' IDENTIFIED BY 'harness.2026';
+    GRANT ALL PRIVILEGES ON uct8086_ai.* TO 'harness'@'%';
+    FLUSH PRIVILEGES;
+    ```
+
+    然后把 `.env` 中 `MYSQL_USER` / `MYSQL_PASSWORD` 改为本机实际（已授权的）账号信息；`MYSQL_HOST` 默认 `host.docker.internal`、`MYSQL_PORT` 默认 `3306`。
+  - 若容器内 `host.docker.internal` 解析异常，可在 `.env` 把 `MYSQL_HOST` 改为宿主机桥接网关 IP（Linux 常见 `172.17.0.1`，可用 `ip addr show docker0` 或 `docker network inspect java-harness_harness-net` 确认）。
+  - 本仓库根目录当前不含 `.env`，deploy 脚本首次运行会从 `.env.example` 复制生成；请按本机宿主机 MySQL 实际凭据核对 `MYSQL_*`。
+- **可选内置 MySQL（没有本地 MySQL 的机器）**：无需宿主机 MySQL，通过 `-BundledMysql` / `--bundled-mysql` 或 `docker-compose.bundled-mysql.yml` 启动自带的 `mysql`（8.0）+ `mysql-migrate` 容器。
 - （可选）宿主机 Ollama + `bge-m3` 模型，用于 Embedding / RAG / 记忆向量检索；未启动 Ollama 时后端仍可启动和对话，RAG 与记忆向量检索会优雅降级（日志 WARN），不会导致主流程不可用。
 - LLM API Key（DeepSeek，`SPRING_AI_OPENAI_API_KEY`）。
 
 ## 3. 一键部署
 
-### Windows（PowerShell 5.1 / 7+）
+### 默认模式：连接宿主机 MySQL
+
+#### Windows（PowerShell 5.1 / 7+）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\deploy.ps1
@@ -37,7 +64,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1
 .\deploy.ps1
 ```
 
-### Linux / macOS / Git Bash
+#### Linux / macOS / Git Bash
 
 ```bash
 chmod +x deploy.sh && ./deploy.sh
@@ -45,29 +72,57 @@ chmod +x deploy.sh && ./deploy.sh
 bash deploy.sh
 ```
 
+### 可选模式：内置 MySQL（无本地 MySQL 时）
+
+```powershell
+# Windows PowerShell
+.\deploy.ps1 -BundledMysql
+# 等价手动命令
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
+```
+
+```bash
+# Linux / macOS / Git Bash
+bash deploy.sh --bundled-mysql
+# 等价手动命令
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
+```
+
 脚本执行内容（可重复执行，幂等）：
 
 1. 检查 `docker`、`docker compose` 以及 Docker daemon 是否可用。
-2. `.env` 不存在时从 `.env.example` 复制；若 `SPRING_AI_OPENAI_API_KEY` 为空，交互式终端会提示输入并写回 `.env`（非交互终端则报错退出并提示手动填写）。
+2. `.env` 不存在时从 `.env.example` 复制；若 `SPRING_AI_OPENAI_API_KEY` 为空，交互式终端会提示输入并写回 `.env`（非交互终端则报错退出并提示手动填写）。默认模式请同时确认 `.env` 的 `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_DATABASE`/`MYSQL_USER`/`MYSQL_PASSWORD` 指向宿主机 MySQL 实际凭据。
 3. 按 `.env` 的 `LOG_HOST_DIR`（默认 `./logs`）创建宿主机日志目录；Linux 下会尝试把属主调整为后端容器用户 `10001:10001`（有 sudo/root 权限时），否则回退为对该目录加 `o+wx`，保证容器内非 root 用户可写入日志。
-4. 运行 `docker compose config -q` 校验编排文件。
-5. 运行 `docker compose up -d --build` 构建并启动全部服务。
-6. 轮询各容器健康状态，等待全部 `healthy` 且 `mysql-migrate` 以 0 退出（默认超时 300 秒，可用 `--timeout` / `-TimeoutSeconds` 调整）。
-7. 输出前端地址、后端健康检查地址、宿主机日志路径与常用命令。
+4. 组合 compose 参数并打印当前 MySQL 模式：默认 `docker compose -f docker-compose.yml`（日志显示 `MySQL mode: host MySQL at <MYSQL_HOST>:<MYSQL_PORT>`）；`-BundledMysql` / `--bundled-mysql` 时为 `docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml`（日志显示 `bundled container`）。后续 `config`/`up`/`ps`/`logs` 全部复用这组参数。
+5. 运行 `docker compose ... config -q` 校验编排文件。
+6. 运行 `docker compose ... up -d --remove-orphans`（默认带 `--build`，`--no-build` / `-NoBuild` 时跳过构建）。`--remove-orphans` 在从旧版内置 MySQL stack 切回宿主机模式时会清理不再属于当前编排的旧 `mysql`/`mysql-migrate` 孤儿容器，但不会删除任何数据卷。
+7. 健康等待：默认模式只等待 `postgres`、`redis`、`backend`、`frontend` 全部 `healthy`（不再检查 `java-harness-mysql`/`java-harness-mysql-migrate`）；bundled 模式额外等待 `mysql` healthy 并检查 `mysql-migrate` 以 0 退出，迁移失败会打印日志并退出。默认超时 300 秒，可用 `--timeout` / `-TimeoutSeconds` 调整。
+8. 输出前端地址、后端健康检查地址、宿主机日志路径与按模式区分的 Stop/Reset 命令（默认 reset 只删 PostgreSQL/Redis 卷；bundled 额外删除 `mysql-data`）。
 
 可选参数：
 
 - 跳过重新构建：`bash deploy.sh --no-build` / `.\deploy.ps1 -NoBuild`
+- 启用内置 MySQL：`bash deploy.sh --bundled-mysql` / `.\deploy.ps1 -BundledMysql`
 - 自定义超时：`bash deploy.sh --timeout 600` / `.\deploy.ps1 -TimeoutSeconds 600`
 
 ### 手动等价命令
 
+默认（宿主机 MySQL）：
+
 ```bash
 cp .env.example .env
-# 编辑 .env，至少填写 SPRING_AI_OPENAI_API_KEY
+# 编辑 .env：至少填写 SPRING_AI_OPENAI_API_KEY，并确认 MYSQL_HOST/MYSQL_PORT/MYSQL_USER/MYSQL_PASSWORD 指向本机宿主机 MySQL
 docker compose config -q
 docker compose up -d --build
 docker compose ps
+```
+
+可选内置 MySQL：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml config -q
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml ps
 ```
 
 ### 访问
@@ -75,6 +130,21 @@ docker compose ps
 - 前端：<http://localhost:8081>（默认账号 `admin / admin123`，首次登录后请尽快修改；另有测试账号 `Cruise / 321432`）。
 - 后端健康检查（仅本机回环）：<http://127.0.0.1:9081/actuator/health>。
 - 前端登录依赖 Cookie，经 Nginx 同源转发；浏览器直接访问前端地址即可。
+
+### 旧版运行中的 stack 切换（旧默认包含内置 MySQL）
+
+旧版本默认在 compose 中启动 `java-harness-mysql`（宿主机 `3307`）与 `java-harness-mysql-migrate`。升级后 base compose 不再包含这两个服务，默认改为连接宿主机 MySQL `3306`：
+
+1. 先备份并确认数据：如宿主机 MySQL 还没有旧数据，可从旧容器导出后导入（仅作示例，请先核对旧容器状态并备份）：
+   ```bash
+   docker exec java-harness-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --no-tablespaces uct8086_ai' > backup_uct8086_ai.sql
+   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < backup_uct8086_ai.sql
+   ```
+2. 按第 2、6 节在宿主机 MySQL 建库、执行 `init.sql` 或增量迁移并授权；更新 `.env` 的 `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_DATABASE`/`MYSQL_USER`/`MYSQL_PASSWORD` 为宿主机实际凭据。
+3. 重新执行 `.\deploy.ps1` / `bash deploy.sh` 或 `docker compose up -d --build --remove-orphans`。`--remove-orphans` 会移除旧 `java-harness-mysql`、`java-harness-mysql-migrate` 容器；**不会**自动删除旧数据卷 `java-harness_mysql-data`（保留以便备份/回滚，确认无用后可手动 `docker volume rm java-harness_mysql-data`）。
+4. 若希望保留一键自包含行为，直接使用 `-BundledMysql` / `--bundled-mysql` 或叠加 override 文件启动，继续沿用 `mysql-data` 卷与原有迁移逻辑。
+
+注意：直接运行 `docker compose up -d`（不带 `--remove-orphans`）不会自动清理旧容器。本次配置改造未重启/停止任何正在运行的容器，实际切换请在方便窗口手动执行。
 
 ## 4. 环境变量与配置（`.env`）
 
@@ -86,20 +156,24 @@ docker compose ps
 | `BACKEND_PORT` | `9081` | 后端宿主机映射端口（默认仅 `127.0.0.1`） |
 | `BACKEND_BIND` | `127.0.0.1` | 后端映射绑定地址；设为 `0.0.0.0` 可局域网直连 |
 | `LOG_HOST_DIR` | `./logs` | 宿主机日志目录（挂载到后端容器 `/app/logs`，文件为 `uct8086-ai.log`）；可写绝对路径 |
-| `MYSQL_HOST_PORT` | `3307` | MySQL 宿主机映射端口（默认 `3307` 避开本机 3306） |
 | `POSTGRES_HOST_PORT` | `5433` | PostgreSQL 宿主机映射端口 |
 | `REDIS_HOST_PORT` | `6380` | Redis 宿主机映射端口 |
+| `MYSQL_HOST` | `host.docker.internal` | 默认模式后端访问宿主机 MySQL 的主机名（容器内使用；Linux 由 `extra_hosts` 映射 `host-gateway`） |
+| `MYSQL_PORT` | `3306` | 默认模式后端访问宿主机 MySQL 的端口 |
+| `MYSQL_DATABASE` | `uct8086_ai` | 业务库名（两种模式共用） |
+| `MYSQL_USER` | `root` | 默认模式连接宿主机 MySQL 的账号（按本机实际凭据修改；bundled 模式下 backend 改用 `BUNDLED_MYSQL_USER`） |
+| `MYSQL_PASSWORD` | `root.2026` | 默认模式连接宿主机 MySQL 的密码（按本机实际凭据修改） |
+| `MYSQL_HOST_PORT` | `3307` | 仅 bundled 模式：内置 MySQL 的宿主机映射端口（默认 `3307` 避开宿主机 `3306`） |
+| `BUNDLED_MYSQL_ROOT_PASSWORD` | `root.2026` | 仅 bundled 模式：内置 MySQL root 密码（仅首次初始化生效） |
+| `BUNDLED_MYSQL_USER` | `harness` | 仅 bundled 模式：内置 MySQL 应用账号（不能为 `root`） |
+| `BUNDLED_MYSQL_PASSWORD` | `harness.2026` | 仅 bundled 模式：内置 MySQL 应用账号密码 |
 | `TZ` | `Asia/Shanghai` | 容器/JVM 时区（同时影响 JDBC `serverTimezone`） |
-| `MYSQL_TZ` | `+08:00` | MySQL 服务端默认时区 |
+| `MYSQL_TZ` | `+08:00` | 仅 bundled 模式：内置 MySQL 服务端默认时区 |
 | `JAVA_OPTS` | `-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=25.0 -XX:+UseG1GC -Dfile.encoding=UTF-8` | JVM 内存/GC 参数，例如 `-Xms512m -Xmx2g` |
 | `SPRING_AI_OPENAI_API_KEY` | 空（必填） | DeepSeek API Key，仅通过环境变量注入 |
 | `SPRING_AI_OPENAI_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容接口地址 |
 | `SPRING_AI_MODEL` | `deepseek-v4-pro` | 对话模型 |
 | `OLLAMA_BASE_URL` | `http://host.docker.internal:11434` | 宿主机 Ollama 地址（Embedding；Linux 已配置 `host-gateway`） |
-| `MYSQL_ROOT_PASSWORD` | `root.2026` | MySQL root 密码（仅首次初始化生效） |
-| `MYSQL_DATABASE` | `uct8086_ai` | 业务库名 |
-| `MYSQL_USER` | `harness` | 应用数据库账号（不能为 `root`） |
-| `MYSQL_PASSWORD` | `harness.2026` | 应用数据库密码 |
 | `POSTGRES_USER` | `postgres` | pgvector/PostgreSQL 用户 |
 | `POSTGRES_PASSWORD` | `321432` | PostgreSQL 密码 |
 | `POSTGRES_DB` | `postgres` | PostgreSQL 数据库 |
@@ -107,9 +181,10 @@ docker compose ps
 说明：
 
 - 修改 `.env` 后重新执行 `deploy` 脚本或 `docker compose up -d` 即可让环境变量生效（Compose 会重建配置变化的容器）。
-- **MySQL / PostgreSQL 的账号密码、库名只在数据卷为空时由镜像初始化生效**；已有数据卷修改 `.env` 凭据不会自动变更数据库内账号，需手动改库或重置数据卷。生产部署务必修改默认密码，并同步修改 `.env`。
-- `.env` 中的 `MYSQL_USER` / `MYSQL_PASSWORD` 同时驱动后端连接串（`MYSQL_HOST=mysql`、`MYSQL_PORT=3306`）与 `mysql-migrate`。
-- 后端连接串已改为环境变量驱动（`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`PGVECTOR_HOST`、`PGVECTOR_PORT`、`PGVECTOR_DB`、`PGVECTOR_USER`、`PGVECTOR_PASSWORD`），未设置时仍回退本机默认值，兼容本机直接 `mvn spring-boot:run` 开发。
+- 默认模式下 `.env` 的 `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_DATABASE`/`MYSQL_USER`/`MYSQL_PASSWORD` 直接驱动 backend 连接宿主机 MySQL；请确保宿主机账号允许容器来源（如 `'%'`）。内置 MySQL override 会把 backend 的 `MYSQL_HOST` 固定为 `mysql`、`MYSQL_PORT` 固定为 `"3306"`，账号密码改用 `BUNDLED_MYSQL_USER`/`BUNDLED_MYSQL_PASSWORD`，`MYSQL_DATABASE` 仍共用。
+- **PostgreSQL 与内置 MySQL 的账号密码、库名只在数据卷为空时由镜像初始化生效**；已有数据卷修改 `.env` 凭据不会自动变更数据库内账号，需手动改库或重置数据卷。宿主机 MySQL 的账号/数据完全由宿主机实例管理。生产部署务必修改默认密码，并同步修改 `.env`。
+- 旧版 `.env` 中的 `MYSQL_ROOT_PASSWORD` 已改为 `BUNDLED_MYSQL_ROOT_PASSWORD`（仅 bundled 模式使用）；旧变量不会影响默认宿主机模式，但请按 `.env.example` 新模板核对。
+- 后端连接串已改为环境变量驱动（`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`PGVECTOR_HOST`、`PGVECTOR_PORT`、`PGVECTOR_DB`、`PGVECTOR_USER`、`PGVECTOR_PASSWORD`），未设置时仍回退本机默认值（`MYSQL_HOST` 未设置时为 `127.0.0.1`），兼容本机直接 `mvn spring-boot:run` 开发；Compose 默认注入 `MYSQL_HOST=host.docker.internal`、`MYSQL_PORT=3306`。
 - 应用日志目录由 `LOG_DIR` 控制：本地默认 `./logs`（相对启动工作目录），容器内由 Dockerfile/Compose 固定为 `/app/logs`，并通过 `LOG_HOST_DIR` 挂载到宿主机（默认 `./logs`）。日志格式/级别/滚动策略见 [configuration.md](./configuration.md)。
 - 如需更换 npm/maven 镜像源：前端可在构建时传 `--build-arg NPM_REGISTRY=...` / `PNPM_VERSION=...`；后端编辑 `docker/maven-settings.xml`。
 - 如需持久化 `.uct8086`（系统技能 / MCP 文件配置）到宿主机，可新建 `docker-compose.override.yml` 添加 bind mount；注意后端以非 root（uid 10001）运行，Linux 宿主机目录需 `chown -R 10001:10001` 对应目录。日志目录已默认挂载，无需再写 override；如手动执行 `docker compose up`（不经 deploy 脚本），请先执行 `mkdir -p logs && sudo chown -R 10001:10001 logs`（无 root 权限时可用 `chmod o+wx logs` 让容器用户可写）：
@@ -126,7 +201,12 @@ docker compose ps
 ### 查看状态与健康
 
 ```bash
+# 默认模式（宿主机 MySQL）
 docker compose ps
+docker inspect -f '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' \
+  java-harness-postgres java-harness-redis java-harness-backend java-harness-frontend
+# bundled 模式（追加 override；再检查 mysql / mysql-migrate）
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml ps
 docker inspect -f '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' \
   java-harness-mysql java-harness-mysql-migrate java-harness-postgres java-harness-redis java-harness-backend java-harness-frontend
 curl -fsS http://127.0.0.1:9081/actuator/health
@@ -152,8 +232,10 @@ Get-ChildItem .\logs
 # Docker 控制台日志（与文件内容一致，可用于不挂载宿主机目录的排障）
 docker compose logs -f backend         # 后端（含 Agent 调用/工具执行日志）
 docker compose logs -f frontend        # Nginx 访问/代理日志
-docker compose logs --tail=100 mysql-migrate   # 迁移结果
-docker compose logs -f mysql postgres redis
+docker compose logs -f postgres redis
+# 仅 bundled 模式：
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs --tail=100 mysql-migrate   # 迁移结果
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs -f mysql
 ```
 
 日志滚动与保留（`src/main/resources/logback-spring.xml`）：当前文件 `uct8086-ai.log` 达到 50MB 或跨天滚动为 `uct8086-ai.yyyy-MM-dd.i.log`（不压缩），最多保留 30 天、历史文件总大小上限 5GB。日志级别与输出格式在 `application.yml` 的 `logging.level` / `logging.pattern` 中配置。
@@ -173,10 +255,14 @@ docker compose start backend
 
 ```bash
 # 代码变更后重新构建并滚动重建（幂等，可反复执行）
-.\deploy.ps1                 # Windows PowerShell
-bash deploy.sh               # Linux / Git Bash
-# 仅重启某个服务
+.\deploy.ps1                 # Windows PowerShell（默认宿主 MySQL）
+bash deploy.sh               # Linux / Git Bash（默认宿主 MySQL）
+.\deploy.ps1 -BundledMysql   # 可选内置 MySQL（Windows PowerShell）
+bash deploy.sh --bundled-mysql   # 可选内置 MySQL（Linux / Git Bash）
+# 仅重启某个服务（默认模式）
 docker compose restart backend
+# 仅重启某个服务（bundled 模式）
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml restart backend
 # 仅更新基础镜像
 docker compose pull && docker compose up -d
 ```
@@ -184,83 +270,119 @@ docker compose pull && docker compose up -d
 ### 停止
 
 ```bash
-docker compose stop          # 仅停止容器，保留容器/网络/数据卷
-docker compose down          # 停止并删除容器/网络，保留数据卷（MySQL/PG/Redis 数据保留）
+docker compose stop          # 仅停止容器，保留容器/网络/数据卷（默认模式不触碰宿主机 MySQL）
+docker compose down          # 停止并删除默认模式的容器/网络，保留数据卷（PG/Redis 数据保留）
+# bundled 模式（注意带 override 文件）：
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml down   # 保留内置 mysql-data 数据卷
 ```
 
 ### 重置数据
 
 ```bash
-docker compose down -v       # 删除容器、网络以及 mysql-data / postgres-data / redis-data 数据卷
-docker compose up -d --build # 重新初始化：MySQL 首次启动执行 init.sql 建出完整 schema（含 state_json）
+# 默认模式：只删除 postgres-data / redis-data；宿主机 MySQL 数据不受影响
+docker compose down -v
+docker compose up -d --build
+
+# bundled 模式：额外删除内置 MySQL 的 mysql-data，重新初始化时执行 init.sql 建出完整 schema
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml down -v
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
 ```
 
-只重置某一个组件时可先 `docker compose down`，再删除对应数据卷（卷名可用 `docker volume ls | grep java-harness` 查看，例如 `java-harness_mysql-data`），然后重新启动。**此操作会清空数据库，请先备份。**
+只重置某一个组件时可先 `docker compose ... down`，再删除对应数据卷（卷名可用 `docker volume ls | grep java-harness` 查看，例如 `java-harness_postgres-data`、`java-harness_redis-data`；`java-harness_mysql-data` 仅 bundled 模式/旧版内置 MySQL 使用），然后重新启动。**此操作会清空容器数据卷，请先备份；宿主机 MySQL 的数据不会被 `down -v` 删除。**
 
-## 6. 已有数据库升级（`state_json` 迁移）
+## 6. 已有数据库升级（迁移脚本）
 
-背景：多轮会话改写功能为 `harness_session` 增加了 `state_json LONGTEXT NULL` 列。新库由 `docker/mysql/init/init.sql` 一次建出完整 schema（已包含 `state_json`）；旧库需要执行 `docker/mysql/init/migration_add_session_state.sql`（以及更早版本缺少的 `migration_add_internal.sql`、`migration_add_user_id.sql`）。
+迁移脚本位于 `docker/mysql/init/`。`init.sql` 为完整 schema（已包含 `state_json`、记忆 v2 列与历史表、技能 v2 列、知识库 v2 表与 trace 表），新库直接执行即可；已有旧库按缺失情况执行增量脚本：
 
-### 场景 A：本 Compose 管理的已有 `mysql-data` 数据卷（自动升级）
+- `migration_add_user_id.sql`（`harness_session`/`harness_message` 的 `user_id` 列与索引）
+- `migration_add_internal.sql`（`harness_session.internal` 列）
+- `migration_add_session_state.sql`（`harness_session.state_json` 列，必须在 `internal` 之后）
+- `migration_add_memory_v2.sql`（记忆 v2 列 + `harness_memory_history` 表）
+- `migration_add_skills_v2.sql`（技能 v2 列）
+- `migration_add_knowledge_v2.sql`（知识库三张表，`CREATE TABLE IF NOT EXISTS`，幂等）
+- `migration_add_trace_v1.sql`（`harness_trace_event` 表，`CREATE TABLE IF NOT EXISTS`，幂等）
 
-`docker compose up -d` 时，`mysql-migrate` 服务会在 `mysql` 健康后运行 `docker/mysql/migrate.sh`：
+注意：MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，`migration_add_user_id/internal/session_state/memory_v2/skills_v2` 中的 `ALTER` 只在确认缺列时执行一次，重复执行会报 `Duplicate column name`；`knowledge_v2` / `trace_v1` 为幂等建表。
 
-1. 查询 `information_schema.COLUMNS` 判断缺列；
-2. 按顺序执行缺失的迁移：`migration_add_user_id.sql` → `migration_add_internal.sql` → `migration_add_session_state.sql`（注意 `state_json` 建在 `internal` 之后）；
-3. 已存在则打印 `skip ... (column already exists)`，全部存在时不做任何 DDL，幂等；
-4. 校验 `harness_session.state_json` 最终存在，否则以非 0 退出，后端不会在 schema 不完整时启动。
+### 默认模式：宿主机 MySQL 手动升级（推荐路径）
+
+全新库（幂等，可重复执行）：
 
 ```bash
-docker compose up -d
-docker compose logs mysql-migrate
-# 期望看到 skip 或 applying 日志，以及 "schema is up to date (harness_session.state_json present)."
+mysql -h 127.0.0.1 -P 3306 -u root -p -e "CREATE DATABASE IF NOT EXISTS uct8086_ai DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/init.sql
+```
+
+已有旧库先备份，再按需依次执行增量脚本：
+
+```bash
+mysqldump -h 127.0.0.1 -P 3306 -u root -p --single-transaction --no-tablespaces uct8086_ai > backup_uct8086_ai.sql
+
+# 按旧库实际缺失情况按需执行（缺 user_id/internal/state_json 时）
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_user_id.sql
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_internal.sql
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_session_state.sql
+# 记忆/技能 v2 与知识库/trace 表
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_memory_v2.sql
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_skills_v2.sql
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_knowledge_v2.sql
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_trace_v1.sql
+
+# 验证关键列/表已存在
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai -e "SHOW COLUMNS FROM harness_session LIKE 'state_json'; SHOW TABLES LIKE 'harness_knowledge_%'; SHOW TABLES LIKE 'harness_trace_event';"
+```
+
+> SQL 执行到哪个库由连接参数与命令行指定的库名决定：请显式使用 `-h 127.0.0.1 -P 3306` 与 `uct8086_ai`，避免误连旧的容器 MySQL（`127.0.0.1:3307`）。执行前可用 `SELECT DATABASE();` 或 `SHOW VARIABLES LIKE 'port';` 确认目标实例。
+
+账号授权（允许容器经 `host.docker.internal` 访问）：
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harness.2026'; GRANT ALL PRIVILEGES ON uct8086_ai.* TO 'harness'@'%'; FLUSH PRIVILEGES;"
+```
+
+### 可选模式：本 Compose 内置 MySQL 数据卷（自动升级）
+
+使用 `-BundledMysql` / `--bundled-mysql` 或叠加 override 文件启动时，`mysql-migrate` 服务会在 `mysql` 健康后运行 `docker/mysql/migrate.sh`：
+
+1. 查询 `information_schema.COLUMNS` / `TABLES` 判断缺列、缺表；
+2. 按顺序执行缺失的迁移：`migration_add_user_id.sql` → `migration_add_internal.sql` → `migration_add_session_state.sql` → `migration_add_knowledge_v2.sql` → `migration_add_trace_v1.sql`（`state_json` 建在 `internal` 之后）；`migration_add_memory_v2.sql` / `migration_add_skills_v2.sql` 若旧卷缺失需手动执行；
+3. 已存在则打印 `skip ...`，全部存在时不做 DDL，幂等；
+4. 校验 `harness_session.state_json`、知识库三表与 `harness_trace_event` 最终存在，否则以非 0 退出，后端不会在 schema 不完整时启动。
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs mysql-migrate
+# 期望看到 skip 或 applying 日志，以及 "schema is up to date ..."
 ```
 
 `docker/mysql/init` 目录在 compose 中只把 `init.sql` 挂载为 `/docker-entrypoint-initdb.d/01-init.sql`，其余 `migration_*.sql` 由 `mysql-migrate` 按需执行，避免新库重复执行 `ALTER TABLE` 报 Duplicate column。
 
-### 场景 B：已有外部 / 宿主机 MySQL（手动升级）
-
-先备份：
-
-```bash
-mysqldump -h 127.0.0.1 -P 3306 -u root -p --single-transaction --no-tablespaces uct8086_ai > backup_uct8086_ai.sql
-```
-
-执行迁移（旧库若同时缺少 `internal` / `user_id`，请先依次执行对应迁移脚本）：
-
-```bash
-mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_session_state.sql
-# 验证列已存在
-mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai -e "SHOW COLUMNS FROM harness_session LIKE 'state_json';"
-```
-
-也可通过容器内的 MySQL 客户端执行（适用于已有 Compose 数据卷但想手工补执行）：
+也可通过内置 MySQL 容器客户端手动执行脚本（适用于旧数据卷补执行 memory_v2/skills_v2 等）：
 
 ```bash
 # Git Bash / Linux
-docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot uct8086_ai' \
+docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml exec -T mysql \
+  sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot uct8086_ai' \
   < docker/mysql/init/migration_add_session_state.sql
 ```
 
 ```powershell
 # Windows PowerShell
 Get-Content -Raw docker/mysql/init/migration_add_session_state.sql |
-  docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot uct8086_ai'
+  docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot uct8086_ai'
 ```
 
-注意：MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，手动迁移脚本只在确认缺列时执行一次；重复执行会报 `Duplicate column name`。`migrate.sh` 已做前置检查，可安全重复运行。
+### 场景 C：把旧外部/内置 MySQL 数据迁入（可选）
 
-### 场景 C：把旧外部库数据迁入 Compose 的 MySQL
-
-1. 旧库先备份并执行上述迁移（或迁移后再导入均可，导入后 `mysql-migrate` 会补齐缺列）；
-2. 启动容器 MySQL：`docker compose up -d mysql mysql-migrate`，等待健康；
-3. 导出旧库：`mysqldump -h <old-host> -P <old-port> -u <user> -p --single-transaction --no-tablespaces uct8086_ai > old_uct8086_ai.sql`；
-4. 导入容器库：
+1. 旧库先备份并按上述迁移（或迁移后再导入均可）；
+2. 导出旧库：`mysqldump -h <old-host> -P <old-port> -u <user> -p --single-transaction --no-tablespaces uct8086_ai > old_uct8086_ai.sql`；
+3. 导入宿主机 MySQL（默认模式）：`mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < old_uct8086_ai.sql`，然后启动默认模式；
+4. 或导入 bundled MySQL（映射 `127.0.0.1:3307`）：先 `docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d mysql` 等待健康，再执行
    ```bash
-   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot uct8086_ai' < old_uct8086_ai.sql
+   docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml exec -T mysql \
+     sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot uct8086_ai' < old_uct8086_ai.sql
    ```
-   （PowerShell 用 `Get-Content -Raw old_uct8086_ai.sql | docker compose exec -T ...`）
-5. 启动全栈：`docker compose up -d`，`mysql-migrate` 会校验/补齐 `state_json`。
+   然后启动全栈。
 
 ## 7. 镜像与关键实现说明
 
@@ -286,11 +408,18 @@ Get-Content -Raw docker/mysql/init/migration_add_session_state.sql |
 ## 8. 故障排查与已知局限
 
 - **Docker daemon 不可用**：脚本会提示 `Docker daemon is not reachable`；请先启动 Docker Desktop 或 `dockerd`。`docker compose config -q` 本身不依赖 daemon，可在无 daemon 时做静态校验。
-- **端口占用**：修改 `.env` 中 `FRONTEND_PORT` / `MYSQL_HOST_PORT` / `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` 等。默认宿主机端口已避开常见占用：前端 `8081`、MySQL `3307`、PostgreSQL `5433`、Redis `6380`、后端 `9081`（仅回环）；如宿主机无冲突可自行改回常用端口。
-- **后端一直不健康**：`docker compose logs backend` 查看；常见原因为未填写 `SPRING_AI_OPENAI_API_KEY`、MySQL 初始化失败或凭据与已有数据卷不一致。
+- **端口占用**：修改 `.env` 中 `FRONTEND_PORT` / `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT`（bundled 模式还有 `MYSQL_HOST_PORT`）等。默认宿主机端口已避开常见占用：前端 `8081`、PostgreSQL `5433`、Redis `6380`、后端 `9081`（仅回环）；宿主机 MySQL 默认保持 `3306`，bundled 内置 MySQL 默认 `127.0.0.1:3307`。
+- **默认模式后端连不上宿主机 MySQL / `Access denied` / 超时**：
+  - 确认 `.env` 的 `MYSQL_HOST`（默认 `host.docker.internal`）、`MYSQL_PORT`（默认 `3306`）、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD` 与宿主机 MySQL 实际一致。
+  - Linux 下 `host.docker.internal` 依赖 compose 的 `extra_hosts: host.docker.internal:host-gateway`；若解析或连通异常，可改为宿主机桥接网关 IP（`docker network inspect java-harness_harness-net` 的 Gateway，或 `ip addr show docker0` 所示地址）。
+  - 确认宿主机 MySQL 监听地址不是仅 `127.0.0.1`（`bind-address` 需允许容器来源，如 `0.0.0.0` 或桥接网卡地址），并检查宿主机防火墙放行 `3306`。
+  - `Access denied for user`：确认账号密码正确且账号 host 允许容器来源（如 `'harness'@'%'`；仅 `'harness'@'localhost'` 无法从容器连接）；用 `SELECT user,host FROM mysql.user;` 检查并按第 2 节授权。
+  - 排查命令：`docker compose logs backend | grep -i -E "mysql|jdbc|access denied"`；容器内解析检查 `docker compose exec backend getent hosts host.docker.internal`；也可临时用带 `--add-host=host.docker.internal:host-gateway` 的 `mysql:8.0` 容器复测连通性。
+- **SQL 执行到了哪个库 / 两套 MySQL 数据不一致**：默认模式只连宿主机 `3306`（`uct8086_ai` 所在的本地 MySQL）；`127.0.0.1:3307` 仅在 bundled 模式或旧版运行中的 `java-harness-mysql` 容器中存在。先通过 `docker compose ps`、`docker ps` 与 `.env` 确认当前实际端口映射和 `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_DATABASE`；手工执行 SQL 时显式带 `-h 127.0.0.1 -P 3306` 并在命令中指定 `uct8086_ai`，用 `SELECT DATABASE();` / `SHOW VARIABLES LIKE 'port';` 确认目标实例。旧运行中 stack 切换步骤见第 3 节末尾。
+- **后端一直不健康**：`docker compose logs backend` 查看；默认模式常见原因为未填写 `SPRING_AI_OPENAI_API_KEY`、宿主机 MySQL 未启动/未建库/未授权/凭据不符/端口或 host 不通；bundled 模式还需确认 `mysql` 健康且 `mysql-migrate` 成功退出（凭据与已有数据卷不一致也会失败）。
 - **宿主机 `./logs` 没有日志或容器报权限错误**：确认 `.env` 的 `LOG_HOST_DIR` 指向的目录存在且可写；后端以 uid/gid `10001` 运行，Linux 下执行 `sudo chown -R 10001:10001 logs`（或 `chmod o+wx logs`）后重启后端（`docker compose restart backend`）。若通过 `docker compose up` 手动启动且目录不存在，Docker 可能以 root 创建该目录，同样需要处理权限。也可用 `docker compose logs backend` / `docker compose exec backend ls -l /app/logs` 进一步确认。
 - **日志占用磁盘过多**：日志保留 30 天且历史总大小上限 5GB；可删除历史滚动文件 `logs/uct8086-ai.20*.log`，或按需调小 `src/main/resources/logback-spring.xml` 的 `maxHistory` / `totalSizeCap`。
-- **`mysql-migrate` 失败**：查看 `docker compose logs mysql-migrate`；确认 `harness_session` 表存在；若使用已有数据卷且数据卷内的 MySQL 账号与 `.env` 不一致，需要用 root 登录容器手动同步账号或重置数据卷。
+- **`mysql-migrate` 失败（仅 bundled 模式）**：查看 `docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs mysql-migrate`；确认 `harness_session` 表存在；若使用已有数据卷且数据卷内账号与 `.env` 的 `BUNDLED_MYSQL_*` 不一致，需用 root 登录容器手动同步账号或重置 `mysql-data`（默认宿主 MySQL 模式不运行 `mysql-migrate`，迁移脚本需按第 6 节手动执行）。
 - **Ollama**：未在 Compose 中启动；默认通过 `host.docker.internal:11434` 访问宿主机 Ollama。未运行 Ollama 时对话主流程可用，但知识库 RAG / 记忆向量检索不可用（相关异常捕获后降级）。
 - **前端 `dist` / `node_modules`**：已通过 `.dockerignore` 排除，镜像内始终重新构建。
 - **Windows 脚本**：`deploy.ps1` 仅使用 ASCII 输出以兼容 Windows PowerShell 5.1；`deploy.sh` 为 LF 行尾，可在 Git Bash / WSL / Linux 运行。

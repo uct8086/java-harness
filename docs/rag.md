@@ -324,9 +324,10 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
   ```
 
   两个脚本均仅包含 `CREATE TABLE IF NOT EXISTS`，可重复执行（幂等）；仍建议先备份。只需执行一次。
-- **Docker Compose**：`mysql-migrate` 每次启动执行 `docker/mysql/migrate.sh`，除原有列检查外，
+- **Docker Compose（可选内置 MySQL 模式）**：使用 `docker-compose.bundled-mysql.yml`（`deploy.ps1 -BundledMysql` / `deploy.sh --bundled-mysql`）时，`mysql-migrate` 每次启动执行 `docker/mysql/migrate.sh`，除原有列检查外，
   会通过 `table_exists` 检查三张知识库表与 `harness_trace_event`，缺表时自动执行
   `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`，执行后再次校验缺表则报错退出。
+  默认模式直连宿主机 MySQL，不运行 `mysql-migrate`，需手动执行上述脚本。
 - **PostgreSQL**：`knowledge_chunk_vec` 表由 `PgVectorConfig.knowledgeVectorStore` 启动时
   `initializeSchema(true)` 自动创建；无需手工 SQL。Memory 仍使用 `pgVectorStore`（`vector_store`），互不影响。
 - **历史数据**：旧 `vector_store` 中无 `type=knowledge` 的知识向量不自动迁移；升级后重新调用
@@ -346,7 +347,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | 工具没出现 | 确认 `uct8086.ai.rag.enabled=true` 且 `uct8086.ai.rag.tools-enabled=true`；启动日志 `knowledgeTools: true` |
 | consumed 去重异常 | Redis 不可用时工具仍正常返回（`[KNOWLEDGE-TOOL]` debug 日志），可通过 `consumed-dedup-enabled=false` 关闭 |
 | 向量维度不匹配 | 确认 `dimensions` 与 embedding 模型一致（bge-m3=1024）；变更维度需删除 `knowledge_chunk_vec` 表后重启由 `initializeSchema` 重建 |
-| 库表缺少 knowledge 表 | 新库执行 `init.sql`；旧库执行 `migration_add_knowledge_v2.sql` 或重启 Compose 的 `mysql-migrate` |
+| 库表缺少 knowledge 表 | 新库执行 `init.sql`；旧库执行 `migration_add_knowledge_v2.sql`（默认宿主机 MySQL 手动执行；可选内置 MySQL 模式也可重启 Compose 的 `mysql-migrate`） |
 
 ---
 

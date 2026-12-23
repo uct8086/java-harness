@@ -8,11 +8,14 @@ cd "$(dirname "$0")"
 
 NO_BUILD=0
 TIMEOUT_SECONDS=300
+BUNDLED_MYSQL=0
 
 usage() {
     cat <<'EOF'
-Usage: bash deploy.sh [--no-build] [--timeout SECONDS]
+Usage: bash deploy.sh [--no-build] [--bundled-mysql] [--timeout SECONDS]
   --no-build         Use existing images (skip building)
+  --bundled-mysql    Start bundled MySQL + mysql-migrate containers
+                     (docker-compose.bundled-mysql.yml) instead of host MySQL
   --timeout SECONDS  Timeout for health wait (default: 300)
   -h, --help         Show this help
 EOF
@@ -21,6 +24,7 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-build) NO_BUILD=1; shift ;;
+        --bundled-mysql) BUNDLED_MYSQL=1; shift ;;
         --timeout)
             [ $# -ge 2 ] || { echo "[deploy] ERROR: --timeout requires a value" >&2; exit 1; }
             TIMEOUT_SECONDS="$2"
@@ -93,6 +97,11 @@ frontend_port="${FRONTEND_PORT:-$(trim "$(get_env_value FRONTEND_PORT)")}"
 backend_port="${BACKEND_PORT:-$(trim "$(get_env_value BACKEND_PORT)")}"
 [ -n "$backend_port" ] || backend_port=9081
 
+mysql_host="${MYSQL_HOST:-$(trim "$(get_env_value MYSQL_HOST)")}"
+[ -n "$mysql_host" ] || mysql_host="host.docker.internal"
+mysql_port="${MYSQL_PORT:-$(trim "$(get_env_value MYSQL_PORT)")}"
+[ -n "$mysql_port" ] || mysql_port=3306
+
 log_host_dir="${LOG_HOST_DIR:-$(trim "$(get_env_value LOG_HOST_DIR)")}"
 [ -n "$log_host_dir" ] || log_host_dir="./logs"
 case "$log_host_dir" in
@@ -121,51 +130,70 @@ case "$(uname -s)" in
 esac
 log "Host log directory: $log_path"
 
-# ---------- 3. Validate compose config ----------
-log "Validating docker compose configuration..."
-docker compose config -q || fail "docker compose config failed."
-
-# ---------- 4. Build + start (idempotent) ----------
-if [ "$NO_BUILD" -eq 1 ]; then
-    log "Running: docker compose up -d"
-    docker compose up -d || fail "docker compose up failed."
+# ---------- 3. Compose files + mode ----------
+compose=(compose -f docker-compose.yml)
+if [ "$BUNDLED_MYSQL" -eq 1 ]; then
+    [ -f docker-compose.bundled-mysql.yml ] || fail "docker-compose.bundled-mysql.yml not found in $(pwd)"
+    compose+=(-f docker-compose.bundled-mysql.yml)
+    log "MySQL mode: bundled container (mysql:3306; host port 127.0.0.1:3307)"
 else
-    log "Running: docker compose up -d --build"
-    docker compose up -d --build || fail "docker compose up failed."
+    log "MySQL mode: host MySQL at ${mysql_host}:${mysql_port}"
 fi
 
-# ---------- 5. Wait for health ----------
+# ---------- 4. Validate compose config ----------
+log "Validating docker compose configuration..."
+docker "${compose[@]}" config -q || fail "docker compose config failed."
+
+# ---------- 5. Build + start (idempotent) ----------
+up_args=(up -d --remove-orphans)
+if [ "$NO_BUILD" -eq 1 ]; then
+    log "Running: docker ${compose[*]} ${up_args[*]}"
+    docker "${compose[@]}" "${up_args[@]}" || fail "docker compose up failed."
+else
+    up_args+=(--build)
+    log "Running: docker ${compose[*]} ${up_args[*]}"
+    docker "${compose[@]}" "${up_args[@]}" || fail "docker compose up failed."
+fi
+
+# ---------- 6. Wait for health ----------
 deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
 last_report=0
 log "Waiting for services to become healthy (timeout ${TIMEOUT_SECONDS}s)..."
+
+pairs=(
+    "postgres:java-harness-postgres"
+    "redis:java-harness-redis"
+    "backend:java-harness-backend"
+    "frontend:java-harness-frontend"
+)
+if [ "$BUNDLED_MYSQL" -eq 1 ]; then
+    pairs=("mysql:java-harness-mysql" "${pairs[@]}")
+fi
 
 while :; do
     all_ok=1
     status=""
 
-    migrate_state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' java-harness-mysql-migrate 2>/dev/null || true)"
-    case "$migrate_state" in
-        "exited 0")
-            status="${status}mysql-migrate=ok "
-            ;;
-        "exited "*)
-            echo "[deploy] ERROR: mysql-migrate failed (state: $migrate_state)" >&2
-            docker compose logs --tail=80 mysql-migrate || true
-            exit 1
-            ;;
-        *)
-            [ -n "$migrate_state" ] || migrate_state="missing"
-            all_ok=0
-            status="${status}mysql-migrate=${migrate_state} "
-            ;;
-    esac
+    if [ "$BUNDLED_MYSQL" -eq 1 ]; then
+        migrate_state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' java-harness-mysql-migrate 2>/dev/null || true)"
+        case "$migrate_state" in
+            "exited 0")
+                status="${status}mysql-migrate=ok "
+                ;;
+            "exited "*)
+                echo "[deploy] ERROR: mysql-migrate failed (state: $migrate_state)" >&2
+                docker "${compose[@]}" logs --tail=80 mysql-migrate || true
+                exit 1
+                ;;
+            *)
+                [ -n "$migrate_state" ] || migrate_state="missing"
+                all_ok=0
+                status="${status}mysql-migrate=${migrate_state} "
+                ;;
+        esac
+    fi
 
-    for pair in \
-        "mysql:java-harness-mysql" \
-        "postgres:java-harness-postgres" \
-        "redis:java-harness-redis" \
-        "backend:java-harness-backend" \
-        "frontend:java-harness-frontend"; do
+    for pair in "${pairs[@]}"; do
         svc="${pair%%:*}"
         cname="${pair##*:}"
         health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cname" 2>/dev/null || true)"
@@ -176,8 +204,8 @@ while :; do
                 ;;
             unhealthy)
                 echo "[deploy] ERROR: ${svc} is unhealthy." >&2
-                docker compose ps || true
-                docker compose logs --tail=80 "$svc" || true
+                docker "${compose[@]}" ps || true
+                docker "${compose[@]}" logs --tail=80 "$svc" || true
                 exit 1
                 ;;
             *)
@@ -195,8 +223,8 @@ while :; do
     now=$(date +%s)
     if [ "$now" -ge "$deadline" ]; then
         echo "[deploy] ERROR: Timed out waiting for services. Current status: ${status}" >&2
-        docker compose ps || true
-        docker compose logs --tail=80 backend || true
+        docker "${compose[@]}" ps || true
+        docker "${compose[@]}" logs --tail=80 backend || true
         exit 1
     fi
     if [ $((now - last_report)) -ge 15 ]; then
@@ -206,13 +234,21 @@ while :; do
     sleep 3
 done
 
-# ---------- 6. Summary ----------
+# ---------- 7. Summary ----------
+compose_cmd="docker compose"
+if [ "$BUNDLED_MYSQL" -eq 1 ]; then
+    compose_cmd="docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml"
+fi
 printf '\n%s\n' "Deployment completed successfully."
 printf '  Frontend (UI):   http://localhost:%s\n' "$frontend_port"
 printf '  Backend health:  http://127.0.0.1:%s/actuator/health\n' "$backend_port"
 printf '  Default login:   admin / admin123 (change it after first login)\n'
 printf '  Logs (host):     %s/uct8086-ai.log\n' "$log_path"
-printf '  Logs (docker):   docker compose logs -f backend\n'
-printf '  Stop:            docker compose down\n'
-printf '  Reset data:      docker compose down -v   (deletes MySQL/PostgreSQL/Redis volumes)\n'
+printf '  Logs (docker):   %s logs -f backend\n' "$compose_cmd"
+printf '  Stop:            %s down\n' "$compose_cmd"
+if [ "$BUNDLED_MYSQL" -eq 1 ]; then
+    printf '  Reset data:      %s down -v   (deletes bundled MySQL/PostgreSQL/Redis volumes)\n' "$compose_cmd"
+else
+    printf '  Reset data:      %s down -v   (deletes PostgreSQL/Redis volumes; host MySQL untouched)\n' "$compose_cmd"
+fi
 printf '  Docs:            docs/deployment.md\n'
