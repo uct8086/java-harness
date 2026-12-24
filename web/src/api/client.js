@@ -100,12 +100,53 @@ export const consolidateMemory = () =>
 export const searchMemory = (keyword) =>
   http.get('/memory/search', { params: { keyword } }).then(r => r.data)
 
-// ---------- Knowledge (Vector Store / pgvector) ----------
-export const ingestKnowledge = (content, metadata = {}) =>
-  http.post('/knowledge/ingest', { content, metadata }).then(r => r.data)
+// ---------- Knowledge (RAG v2: MySQL truth source + isolated vector table) ----------
+export const ingestKnowledgeDocument = (payload) =>
+  http.post('/knowledge/ingest', payload).then(r => r.data)
 
-export const searchKnowledge = (q, topK = 5) =>
-  http.get('/knowledge/search', { params: { q, topK } }).then(r => r.data)
+// Backwards-compatible legacy signature: ingestKnowledge(content, metadata).
+export const ingestKnowledge = (content, metadata = {}, extra = {}) =>
+  ingestKnowledgeDocument({ content, metadata, ...extra })
+
+export const searchKnowledge = (q, topK = 5, options = {}) => {
+  const params = { q, topK }
+  if (options?.collection) params.collection = options.collection
+  if (options?.documentId) params.documentId = options.documentId
+  return http.get('/knowledge/search', { params }).then(r => r.data)
+}
+
+export const listKnowledgeDocuments = (params = {}) =>
+  http.get('/knowledge/documents', { params }).then(r => r.data)
+
+export const getKnowledgeDocument = (id) =>
+  http.get(`/knowledge/documents/${encodeURIComponent(id)}`).then(r => r.data)
+
+export const deleteKnowledgeDocument = (id) =>
+  http.delete(`/knowledge/documents/${encodeURIComponent(id)}`).then(r => r.data)
+
+export const reindexKnowledgeDocument = (id) =>
+  http.post(`/knowledge/documents/${encodeURIComponent(id)}/reindex`).then(r => r.data)
+
+// ---------- Knowledge Wiki (LLM Wiki) ----------
+export const listWikiPages = (params = {}) =>
+  http.get('/knowledge/wiki', { params }).then(r => r.data)
+
+export const getWikiPage = (id) =>
+  http.get(`/knowledge/wiki/${encodeURIComponent(id)}`).then(r => r.data)
+
+export const buildWikiPage = (payload) =>
+  http.post('/knowledge/wiki/build', payload, { timeout: 180000 }).then(r => r.data)
+
+export const rebuildWikiPage = (id, payload = {}) =>
+  http.post(`/knowledge/wiki/${encodeURIComponent(id)}/rebuild`, payload ?? {}, { timeout: 180000 })
+    .then(r => r.data)
+
+export const deleteWikiPage = (id) =>
+  http.delete(`/knowledge/wiki/${encodeURIComponent(id)}`).then(r => r.data)
+
+// ---------- Legacy knowledge migration (public.vector_store -> knowledge base) ----------
+export const migrateLegacyKnowledge = (payload = {}) =>
+  http.post('/knowledge/migrate-legacy', payload ?? {}, { timeout: 600000 }).then(r => r.data)
 
 // ---------- MCP (Model Context Protocol) ----------
 export const listMcpServers = () =>

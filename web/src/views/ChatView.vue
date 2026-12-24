@@ -1,22 +1,38 @@
 <script setup>
-import { ref, onMounted, watch, nextTick } from 'vue'
-import { chat, chatWithContext, listSessions, createSession, getSessionMessages } from '@/api/client'
+import { ref, shallowRef, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { chatWithContext, listSessions, createSession, getSessionMessages } from '@/api/client'
 import { formatNumber, formatCost } from '@/utils/format'
+import { normalizeCitations, apiErrorMessage } from '@/utils/display'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import Markdown from '@/components/Markdown.vue'
+import CitationsPanel from '@/components/CitationsPanel.vue'
 
 const sessions = ref([])
-const sessionId = ref('')
-const prompt = ref('')
-const additionalContext = ref('')
-const showContext = ref(false)
-const loading = ref(false)
-const errorMsg = ref('')
-const messages = ref([])      // AgentMessage[] { role, content, toolCalls, toolCallId }
-const lastResult = ref(null)  // last AgentLoopResult (tool calls + token usage)
+const sessionId = shallowRef('')
+const prompt = shallowRef('')
+const additionalContext = shallowRef('')
+const showContext = shallowRef(false)
+const loading = shallowRef(false)
+const errorMsg = shallowRef('')
+const messages = ref([]) // AgentMessage[] { role, content, toolCalls, toolCallId }
+const lastResult = ref(null) // last AgentLoopResult (tool calls + token usage)
 const streamEl = ref(null)
 
+// Active SSE AbortController, aborted when the view unmounts.
+let activeController = null
+
+function scrollBottom() {
+  if (streamEl.value) streamEl.value.scrollTop = streamEl.value.scrollHeight
+}
+
 async function loadSessions() {
-  try { sessions.value = await listSessions() } catch (e) { /* optional */ }
+  try {
+    const list = await listSessions()
+    sessions.value = Array.isArray(list) ? list : []
+  } catch (e) {
+    /* optional: session list unavailable should not block chat */
+  }
   // 默认选中列表里的第一个会话（若存在）
   if (sessions.value.length && !sessionId.value) {
     sessionId.value = sessions.value[0].id
@@ -24,16 +40,26 @@ async function loadSessions() {
 }
 
 async function newSession() {
-  const s = await createSession('Web 会话 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }))
-  sessions.value.unshift(s)
-  sessionId.value = s.id
+  try {
+    const s = await createSession('Web 会话 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+    sessions.value.unshift(s)
+    sessionId.value = s.id
+    errorMsg.value = ''
+  } catch (e) {
+    errorMsg.value = apiErrorMessage(e, '新建会话失败')
+  }
 }
 
 async function loadMessages() {
-  if (!sessionId.value) { messages.value = []; return }
+  if (!sessionId.value) {
+    messages.value = []
+    return
+  }
   try {
-    messages.value = await getSessionMessages(sessionId.value)
-    await nextTick(); scrollBottom()
+    const list = await getSessionMessages(sessionId.value)
+    messages.value = Array.isArray(list) ? list : []
+    await nextTick()
+    scrollBottom()
   } catch (e) {
     messages.value = []
   }
@@ -59,9 +85,10 @@ async function send() {
   // NOTE: push a reactive object so mutating it later triggers view updates.
   // (Vue wraps array elements in a reactive proxy; mutating the pre-push raw
   // object would NOT trigger reactivity, so we must reference the proxy.)
-  messages.value.push({ role: 'ASSISTANT', content: '', toolCalls: [] })
+  messages.value.push({ role: 'ASSISTANT', content: '', toolCalls: [], citations: [] })
   const assistantMsg = messages.value[messages.value.length - 1]
-  await nextTick(); scrollBottom()
+  await nextTick()
+  scrollBottom()
   try {
     const ctx = showContext.value ? additionalContext.value.trim() : ''
     if (ctx) {
@@ -79,7 +106,7 @@ async function send() {
       : (e.response?.data?.message || e.message || '请求失败')
     // remove empty placeholder if failed or aborted
     if (!assistantMsg.content) {
-      messages.value = messages.value.filter(m => m !== assistantMsg)
+      messages.value = messages.value.filter((m) => m !== assistantMsg)
     }
   } finally {
     loading.value = false
@@ -90,40 +117,44 @@ async function sendStream(text, assistantMsg) {
   // Use AbortController so we can forcibly close the stream on the client side
   // (avoids the "Pending forever" symptom if the server fails to call emitter.complete()).
   const controller = new AbortController()
+  activeController = controller
   const timeoutId = setTimeout(() => {
     controller.abort()
   }, 30 * 60 * 1000) // 30 min hard timeout (aligned with server's SseEmitter 30 min)
-
-  const resp = await fetch('/api/chat/stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({ prompt: text, sessionId: sessionId.value }),
-    signal: controller.signal
-  })
-  if (!resp.ok) {
-    clearTimeout(timeoutId)
-    // Try to extract a human-readable message from the backend JSON error body
-    // (e.g. cost-limit-exceeded circuit breaker notice).
-    let msg = `HTTP ${resp.status}`
-    try {
-      const body = await resp.json()
-      if (body && body.message) msg = body.message
-    } catch (e) { /* non-JSON body, keep default */ }
-    const err = new Error(msg)
-    err.status = resp.status
-    throw err
-  }
-  const reader = resp.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let usage = ''
-  let finalInputTokens = 0
-  let finalOutputTokens = 0
-  let finalTotalTokens = 0
-  let finalCost = 0
+  let reader = null
 
   try {
+    const resp = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ prompt: text, sessionId: sessionId.value }),
+      signal: controller.signal
+    })
+    if (!resp.ok) {
+      // Try to extract a human-readable message from the backend JSON error body
+      // (e.g. cost-limit-exceeded circuit breaker notice).
+      let msg = `HTTP ${resp.status}`
+      try {
+        const body = await resp.json()
+        if (body && body.message) msg = body.message
+      } catch (e) {
+        /* non-JSON body, keep default */
+      }
+      const err = new Error(msg)
+      err.status = resp.status
+      throw err
+    }
+
+    reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let finalInputTokens = 0
+    let finalOutputTokens = 0
+    let finalTotalTokens = 0
+    let finalCost = 0
+    let finalCitations = []
+
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
@@ -141,89 +172,119 @@ async function sendStream(text, assistantMsg) {
         }
         // Backend sends JSON-encoded data (e.g. {"text":"..."}); parse it.
         let payload = data
-        try { payload = JSON.parse(data) } catch (e) { /* keep as string */ }
+        try {
+          payload = JSON.parse(data)
+        } catch (e) {
+          /* keep as string */
+        }
 
         if (eventName === 'token') {
           // payload is { text: "delta" } — append to the assistant bubble (typewriter effect)
-          const delta = (typeof payload === 'object' && payload && 'text' in payload)
-            ? payload.text
-            : String(payload)
+          const delta =
+            typeof payload === 'object' && payload && 'text' in payload
+              ? payload.text
+              : String(payload)
           assistantMsg.content += delta
-          await nextTick(); scrollBottom()
+          await nextTick()
+          scrollBottom()
         } else if (eventName === 'tool') {
           // payload is { name: "toolName" } — show a transient status
-          const toolName = (typeof payload === 'object' && payload && 'name' in payload)
-            ? payload.name
-            : String(payload)
+          const toolName =
+            typeof payload === 'object' && payload && 'name' in payload
+              ? payload.name
+              : String(payload)
           assistantMsg.toolCalls = [...(assistantMsg.toolCalls || []), { name: toolName }]
         } else if (eventName === 'session') {
           // payload is { sessionId: "..." } — remember the session id
           if (typeof payload === 'object' && payload && payload.sessionId) {
             sessionId.value = payload.sessionId
           }
+        } else if (eventName === 'clarification') {
+          // payload is { question, reason, options } — show the clarification question
+          if (typeof payload === 'object' && payload) {
+            assistantMsg.clarification = payload
+            if (!assistantMsg.content && payload.question) {
+              assistantMsg.content = payload.question
+            }
+            await nextTick()
+            scrollBottom()
+          }
         } else if (eventName === 'done') {
-          // payload is { sessionId, inputTokens, outputTokens, totalTokens, cost }
+          // payload is { sessionId, inputTokens, outputTokens, totalTokens, cost, citations }
           if (typeof payload === 'object' && payload) {
             finalInputTokens = payload.inputTokens || 0
             finalOutputTokens = payload.outputTokens || 0
-            finalTotalTokens = payload.totalTokens || (finalInputTokens + finalOutputTokens)
+            finalTotalTokens = payload.totalTokens || finalInputTokens + finalOutputTokens
             finalCost = payload.cost || 0
-            usage = `${finalInputTokens} in / ${finalOutputTokens} out tokens`
+            finalCitations = normalizeCitations(payload.citations)
+            assistantMsg.citations = finalCitations
             if (payload.sessionId) sessionId.value = payload.sessionId
-          } else {
-            usage = String(payload)
           }
         } else if (eventName === 'error') {
-          const msg = (typeof payload === 'object' && payload && 'message' in payload)
-            ? payload.message
-            : String(payload)
+          const msg =
+            typeof payload === 'object' && payload && 'message' in payload
+              ? payload.message
+              : String(payload)
           throw new Error(msg)
         }
       }
     }
+
+    // If the stream completed but no response event arrived, the placeholder stays empty.
+    // The caller (send) will detect this and remove the empty placeholder.
+    lastResult.value = {
+      success: true,
+      response: assistantMsg.content,
+      turns: 0,
+      toolCalls: assistantMsg.toolCalls || [],
+      // Match the backend AgentLoopResult field name so the template (tokenUsage) works.
+      tokenUsage: {
+        inputTokens: finalInputTokens,
+        outputTokens: finalOutputTokens,
+        totalTokens: finalTotalTokens,
+        cost: finalCost
+      },
+      citations: finalCitations
+    }
   } finally {
     clearTimeout(timeoutId)
-    try { reader.cancel() } catch (e) { /* already closed */ }
-  }
-
-  // If the stream completed but no response event arrived, the placeholder stays empty.
-  // The caller (send) will detect this and remove the empty placeholder.
-  lastResult.value = {
-    success: true,
-    response: assistantMsg.content,
-    turns: 0,
-    toolCalls: assistantMsg.toolCalls || [],
-    // Match the backend AgentLoopResult field name so the template (tokenUsage) works.
-    tokenUsage: {
-      inputTokens: finalInputTokens,
-      outputTokens: finalOutputTokens,
-      totalTokens: finalTotalTokens,
-      cost: finalCost
-    },
-    _streamUsage: usage
+    if (activeController === controller) activeController = null
+    if (reader) {
+      try {
+        await reader.cancel()
+      } catch (e) {
+        /* already closed */
+      }
+    }
   }
 }
 
 function finishAssistant(data) {
-  lastResult.value = data
+  const citations = normalizeCitations(data?.citations)
+  lastResult.value = { ...(data || {}), citations }
   const last = messages.value[messages.value.length - 1]
-  if (data.success) {
+  if (data?.success) {
     if (last && last.role === 'ASSISTANT') {
       last.content = data.response || ''
       last.toolCalls = data.toolCalls || []
+      last.citations = citations
     } else {
-      messages.value.push({ role: 'ASSISTANT', content: data.response || '', toolCalls: data.toolCalls || [] })
+      messages.value.push({
+        role: 'ASSISTANT',
+        content: data.response || '',
+        toolCalls: data.toolCalls || [],
+        citations
+      })
     }
   } else {
-    errorMsg.value = data.error || '模型返回失败'
-    if (last && last.role === 'ASSISTANT' && !last.content) {
-      messages.value.pop()
+    errorMsg.value = data?.error || '模型返回失败'
+    if (last && last.role === 'ASSISTANT') {
+      last.citations = citations
+      if (!last.content) {
+        messages.value.pop()
+      }
     }
   }
-}
-
-function scrollBottom() {
-  if (streamEl.value) streamEl.value.scrollTop = streamEl.value.scrollHeight
 }
 
 function onKey(e) {
@@ -234,166 +295,406 @@ function onKey(e) {
 }
 
 onMounted(loadSessions)
+
+onBeforeUnmount(() => {
+  if (activeController) {
+    activeController.abort()
+    activeController = null
+  }
+})
 </script>
 
 <template>
-  <div class="chat">
-    <header class="page-head">
-      <div>
-        <h1>对话</h1>
-        <p class="muted">按会话持久化的对话历史。</p>
-      </div>
-      <div class="row">
-        <select v-model="sessionId" class="grow">
-          <option value="">（选择会话）</option>
-          <option v-for="s in sessions" :key="s.id" :value="s.id">
-            {{ s.name || s.id.slice(0, 8) }}
-          </option>
-        </select>
-        <button class="btn" @click="newSession">＋ 新建</button>
-        <button class="btn" @click="loadMessages" :disabled="!sessionId">刷新</button>
-      </div>
-    </header>
+  <div class="page page-fill chat-page">
+    <PageHeader
+      compact
+      kicker="DIALOGUE / SESSION STREAM"
+      title="对话"
+      description="按会话持久化的对话历史 · SSE 流式输出 · 工具调用与参考来源"
+    >
+      <template #actions>
+        <div class="chat-toolbar">
+          <select v-model="sessionId" class="select session-select" aria-label="选择会话">
+            <option value="">（选择会话）</option>
+            <option v-for="s in sessions" :key="s.id" :value="s.id">
+              {{ s.name || s.id.slice(0, 8) }}
+            </option>
+          </select>
+          <button type="button" class="btn" @click="newSession">＋ 新建</button>
+          <button type="button" class="btn" :disabled="!sessionId" @click="loadMessages">↻ 刷新</button>
+        </div>
+      </template>
+    </PageHeader>
 
-    <div class="stream card" ref="streamEl">
-      <div v-if="!messages.length && !loading" class="empty">选择或新建一个会话开始对话</div>
+    <div ref="streamEl" class="stream card" aria-label="对话消息流">
+      <EmptyState
+        v-if="!messages.length && !loading"
+        icon="⌕"
+        title="选择或新建一个会话开始对话"
+        description="输入提示词后按 Ctrl/⌘ + Enter 发送；回复会流式输出，并附带工具调用与参考来源。"
+      />
 
       <template v-for="(m, i) in messages" :key="i">
-        <div v-if="m.role === 'USER'" class="bubble user">
+        <article v-if="m.role === 'USER'" class="bubble bubble-user">
+          <span class="bubble-role mono">YOU</span>
           <div class="bubble-body">{{ m.content }}</div>
-        </div>
+        </article>
 
-        <div v-else-if="m.role === 'ASSISTANT'" class="bubble assistant">
-          <div class="bubble-role">AI</div>
-          <Markdown v-if="m.content" :content="m.content" class="bubble-body" />
-          <div v-else class="muted small typing">思考中…</div>
-          <div v-if="m.toolCalls?.length" class="tool-chips">
-            <span v-for="(tc, j) in m.toolCalls" :key="j" class="badge badge-info mono">🔧 {{ tc.name }}</span>
+        <article v-else-if="m.role === 'ASSISTANT'" class="bubble bubble-assistant">
+          <span class="bubble-role mono">ASSISTANT</span>
+          <div class="bubble-surface">
+            <Markdown v-if="m.content" :content="m.content" />
+            <div v-else class="muted small typing">思考中…</div>
+            <div v-if="m.toolCalls?.length" class="tool-chips">
+              <span v-for="(tc, j) in m.toolCalls" :key="j" class="badge badge-info">
+                🔧 {{ tc.name }}
+              </span>
+            </div>
+            <CitationsPanel v-if="m.citations?.length" :citations="m.citations" />
           </div>
-        </div>
+        </article>
 
-        <div v-else-if="m.role === 'TOOL'" class="bubble tool">
+        <article v-else-if="m.role === 'TOOL'" class="bubble bubble-tool">
           <span class="badge">工具结果</span>
-          <pre>{{ m.content }}</pre>
-        </div>
+          <pre class="code-block">{{ m.content }}</pre>
+        </article>
 
-        <details v-else class="bubble system">
+        <details v-else class="bubble bubble-system">
           <summary class="muted small">系统消息</summary>
-          <pre>{{ m.content }}</pre>
+          <pre class="code-block">{{ m.content }}</pre>
         </details>
       </template>
     </div>
 
-    <div v-if="errorMsg" class="alert">{{ errorMsg }}</div>
+    <div v-if="errorMsg" class="notice notice-err" role="alert">{{ errorMsg }}</div>
 
     <details v-if="lastResult" class="card last-result" open>
       <summary>
         本轮详情：{{ lastResult.success ? '成功' : '失败' }} · 轮次 {{ lastResult.turns }} ·
         合计 {{ formatNumber(lastResult.tokenUsage?.totalTokens) }} tokens ·
-        {{ formatCost(lastResult.tokenUsage?.cost) }}
+        {{ formatCost(lastResult.tokenUsage?.cost) }} · 引用 {{ lastResult.citations?.length || 0 }}
       </summary>
-      <div v-if="lastResult.error" class="alert" style="margin:10px 0">{{ lastResult.error }}</div>
-      <details v-if="lastResult.toolCalls?.length" style="margin-top:10px">
+      <div v-if="lastResult.error" class="notice notice-err last-error">{{ lastResult.error }}</div>
+      <div v-if="lastResult.citations?.length" class="last-citations">
+        <div class="last-citations-title mono">REFERENCES · {{ lastResult.citations.length }}</div>
+        <ul class="last-citations-list">
+          <li v-for="(citation, i) in lastResult.citations" :key="i">
+            <span class="mono citation-index">[{{ citation.citationIndex ?? i + 1 }}]</span>
+            {{ citation.title || '未命名来源' }}
+            <span v-if="citation.wikiId" class="badge badge-info wiki-badge">wiki</span>
+          </li>
+        </ul>
+      </div>
+      <details v-if="lastResult.toolCalls?.length" class="last-tools">
         <summary>工具调用 ({{ lastResult.toolCalls.length }})</summary>
         <div v-for="(t, i) in lastResult.toolCalls" :key="i" class="tool-item">
           <div class="spread">
-            <span class="mono" style="font-weight:600">{{ t.toolName }}</span>
+            <span class="mono tool-name">{{ t.toolName }}</span>
             <span class="badge" :class="t.isError ? 'badge-danger' : 'badge-success'">
               {{ t.isError ? '错误' : '成功' }} · {{ t.durationMs }}ms
             </span>
           </div>
-          <pre class="tool-args">{{ t.arguments }}</pre>
-          <pre class="tool-result">{{ t.result }}</pre>
+          <pre class="code-block tool-args">{{ t.arguments }}</pre>
+          <pre class="code-block tool-result">{{ t.result }}</pre>
         </div>
       </details>
     </details>
 
-    <section class="card composer">
+    <section class="card composer" aria-label="输入区">
       <textarea
         v-model="prompt"
-        @keydown="onKey"
+        class="textarea composer-input"
         placeholder="输入提示词…（Ctrl/⌘ + Enter 发送）"
         rows="3"
+        @keydown="onKey"
       ></textarea>
-      <div class="spread" style="margin-top:8px;">
-        <button class="btn btn-link" @click="showContext = !showContext">
+      <div class="composer-bar">
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          :aria-expanded="showContext"
+          @click="showContext = !showContext"
+        >
           {{ showContext ? '▾' : '▸' }} 附加上下文
         </button>
-        <button class="btn btn-primary" :disabled="loading || !prompt.trim()" @click="send">
+        <span class="composer-hint mono">CTRL/⌘ + ENTER</span>
+        <span class="grow"></span>
+        <button type="button" class="btn btn-primary" :disabled="loading || !prompt.trim()" @click="send">
           {{ loading ? '运行中…' : '发送' }}
         </button>
       </div>
       <textarea
         v-if="showContext"
         v-model="additionalContext"
+        class="textarea composer-context"
         placeholder="附加上下文（可选）…"
         rows="3"
-        style="margin-top:8px;"
       ></textarea>
     </section>
   </div>
 </template>
 
 <style scoped>
-.chat {
-  height: 100%;
-  max-width: 920px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-height: 0;
+.chat-page {
+  max-width: 1020px;
+  gap: 11px;
 }
-.page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
-.page-head h1 { margin: 0 0 4px; font-size: 22px; }
-.page-head p { margin: 0; font-size: 13px; }
+
+.chat-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.session-select {
+  width: 220px;
+  max-width: 100%;
+}
 
 .stream {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 13px;
+  padding: 16px 18px;
+  background:
+    radial-gradient(rgba(20, 26, 46, .04) 0.6px, transparent 0.6px) 0 0 / 16px 16px,
+    var(--panel);
 }
 
-.bubble { display: flex; flex-direction: column; max-width: 88%; }
-.bubble.user { align-self: flex-end; align-items: flex-end; }
-.bubble.assistant { align-self: flex-start; }
-.bubble.tool { align-self: flex-start; max-width: 70%; }
-.bubble.system { align-self: center; max-width: 90%; }
+.stream .state-block {
+  margin-block: auto;
+}
+
+.bubble {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 90%;
+  min-width: 0;
+}
 
 .bubble-role {
-  font-size: 11px; font-weight: 700; color: var(--primary);
-  margin-bottom: 4px; letter-spacing: .5px;
+  font-size: 9px;
+  letter-spacing: .14em;
+  color: var(--text-muted);
+  padding-inline: 3px;
 }
-.bubble.user .bubble-body {
-  background: var(--primary); color: #fff;
-  padding: 10px 14px; border-radius: 14px 14px 4px 14px;
-  white-space: pre-wrap; word-break: break-word; font-size: 14.5px;
+
+.bubble-user {
+  align-self: flex-end;
+  align-items: flex-end;
 }
-.bubble.assistant .bubble-body {
-  background: var(--panel); border: 1px solid var(--border);
-  padding: 10px 14px; border-radius: 4px 14px 14px 14px;
+
+.bubble-user .bubble-role {
+  color: var(--accent);
 }
-.bubble.tool pre { margin-top: 6px; font-size: 12px; max-height: 160px; }
-.tool-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 
-.typing { animation: blink 1.2s ease-in-out infinite; }
-@keyframes blink { 0%, 100% { opacity: .4; } 50% { opacity: 1; } }
+.bubble-user .bubble-body {
+  max-width: 100%;
+  padding: 9px 13px;
+  border-radius: 13px 13px 4px 13px;
+  background: var(--primary);
+  color: #fbf8f0;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: 0 6px 16px rgba(14, 106, 99, .16);
+}
 
-.btn-link { background: none; border: none; color: var(--primary); padding: 4px; font-size: 13px; }
-.alert { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 14px; border-radius: 8px; font-size: 14px; }
+.bubble-assistant {
+  align-self: flex-start;
+  width: min(820px, 90%);
+}
 
-.last-result { padding: 14px 16px; }
-.last-result summary { cursor: pointer; font-weight: 600; font-size: 14px; }
-.tool-item { padding: 10px 0; border-bottom: 1px dashed var(--border); }
-.tool-item:last-child { border-bottom: none; }
-.tool-args { margin: 8px 0 6px; font-size: 12px; max-height: 120px; }
-.tool-result { margin: 0; font-size: 12px; max-height: 200px; }
+.bubble-surface {
+  width: 100%;
+  min-width: 0;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: 4px 13px 13px 13px;
+  background: var(--panel-soft);
+}
 
-.composer { padding: 14px; }
-.composer textarea { width: 100%; resize: vertical; }
-.small { font-size: 13px; }
+.bubble-tool {
+  align-self: flex-start;
+  max-width: 75%;
+}
+
+.bubble-tool .code-block {
+  margin-top: 6px;
+  max-height: 160px;
+}
+
+.bubble-system {
+  align-self: center;
+  width: 100%;
+  max-width: 92%;
+}
+
+.bubble-system summary {
+  cursor: pointer;
+  text-align: center;
+}
+
+.bubble-system .code-block {
+  margin-top: 6px;
+}
+
+.tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.typing {
+  animation: pulse-soft 1.2s ease-in-out infinite;
+}
+
+.last-result {
+  flex-shrink: 0;
+  padding: 11px 14px;
+  max-height: 34vh;
+  overflow-y: auto;
+}
+
+.last-result summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.last-error {
+  margin-top: 9px;
+}
+
+.last-citations {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.last-citations-title {
+  margin-bottom: 5px;
+  font-size: 9.5px;
+  letter-spacing: .12em;
+  color: var(--accent);
+}
+
+.last-citations-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+}
+
+.last-citations-list li {
+  overflow-wrap: anywhere;
+}
+
+.citation-index {
+  margin-right: 4px;
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.wiki-badge {
+  margin-left: 6px;
+}
+
+.last-tools {
+  margin-top: 10px;
+}
+
+.last-tools summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.tool-item {
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.tool-item:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.tool-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.tool-args {
+  margin: 7px 0 5px;
+  max-height: 120px;
+}
+
+.tool-result {
+  max-height: 200px;
+}
+
+.composer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.composer-input {
+  min-height: 72px;
+}
+
+.composer-context {
+  min-height: 64px;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.composer-hint {
+  font-size: 9px;
+  letter-spacing: .1em;
+  color: var(--text-faint);
+}
+
+@media (max-width: 640px) {
+  .session-select {
+    width: 100%;
+  }
+
+  .stream {
+    padding: 12px;
+  }
+
+  .bubble,
+  .bubble-assistant {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .bubble-tool {
+    max-width: 100%;
+  }
+}
 </style>

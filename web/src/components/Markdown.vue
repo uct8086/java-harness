@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch, nextTick, onBeforeUnmount } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
@@ -9,6 +9,7 @@ const props = defineProps({
 
 const root = ref(null)
 marked.setOptions({ gfm: true, breaks: true })
+const copyTimers = new Set()
 
 const html = computed(() => {
   if (!props.content) return ''
@@ -32,7 +33,11 @@ async function addCopyButtons() {
       const text = code ? code.innerText : pre.innerText
       navigator.clipboard.writeText(text).then(() => {
         btn.textContent = '已复制'
-        setTimeout(() => (btn.textContent = '复制'), 1500)
+        const timer = setTimeout(() => {
+          copyTimers.delete(timer)
+          btn.textContent = '复制'
+        }, 1500)
+        copyTimers.add(timer)
       }).catch(() => {})
     })
     pre.appendChild(btn)
@@ -40,6 +45,11 @@ async function addCopyButtons() {
 }
 
 watch(html, addCopyButtons, { immediate: true })
+
+onBeforeUnmount(() => {
+  for (const timer of copyTimers) clearTimeout(timer)
+  copyTimers.clear()
+})
 </script>
 
 <template>

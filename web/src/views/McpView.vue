@@ -1,294 +1,545 @@
 <script setup>
-import { ref, reactive, onMounted, computed } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
 import {
-  listMcpServers, listMcpTools,
-  addMcpServer, updateMcpServer, toggleMcpServer, deleteMcpServer,
+  listMcpServers,
+  listMcpTools,
+  addMcpServer,
+  updateMcpServer,
+  toggleMcpServer,
+  deleteMcpServer,
   refreshMcp
 } from '@/api/client'
+import { apiErrorMessage } from '@/utils/display'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import AppTabs from '@/components/ui/AppTabs.vue'
+import AppModal from '@/components/ui/AppModal.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+
+const MCP_TYPES = [
+  { value: 'streamable-http', label: 'Streamable HTTP' },
+  { value: 'sse', label: 'SSE（旧配置兼容）' }
+]
 
 const servers = ref([])
 const mcpTools = ref([])
-const loading = ref(false)
-const saving = ref(false)
-const error = ref('')
-const editing = ref(null)     // server being edited, or null for new
-const tab = ref('servers')    // 'servers' | 'tools'
+const loading = shallowRef(false)
+const error = shallowRef('')
+const notice = shallowRef('')
+const tab = shallowRef('servers')
+const refreshing = shallowRef(false)
+const togglingId = shallowRef('')
 
-const form = reactive({
-  name: '',
-  type: 'streamable-http',
-  url: ''
+const formOpen = shallowRef(false)
+const editingId = shallowRef(null)
+const saving = shallowRef(false)
+const formError = shallowRef('')
+const form = reactive({ name: '', type: 'streamable-http', url: '' })
+
+const deleteOpen = shallowRef(false)
+const deleteTarget = shallowRef(null)
+const deleting = shallowRef(false)
+
+const connectedCount = computed(() =>
+  servers.value.filter((s) => s.status === 'connected').length
+)
+
+const headerDescription = computed(
+  () => `Model Context Protocol — 管理外部工具服务器。${connectedCount.value}/${servers.value.length} 已连接。`
+)
+
+const tabItems = computed(() => [
+  { id: 'servers', label: `服务器 (${servers.value.length})` },
+  { id: 'tools', label: `活跃工具 (${mcpTools.value.length})` }
+])
+
+const formTitle = computed(() => (editingId.value ? '编辑服务器' : '添加服务器'))
+
+const deleteMessage = computed(() => {
+  const server = deleteTarget.value
+  return server ? `确定要删除 MCP 服务器「${server.name}」？删除后将自动刷新连接。` : ''
 })
-
-// ---- Load ----
 
 async function load() {
   loading.value = true
+  error.value = ''
   try {
     const [s, t] = await Promise.all([listMcpServers(), listMcpTools()])
-    servers.value = s
-    mcpTools.value = t
+    servers.value = Array.isArray(s) ? s : []
+    mcpTools.value = Array.isArray(t) ? t : []
+  } catch (e) {
+    error.value = apiErrorMessage(e, '加载 MCP 配置失败')
   } finally {
     loading.value = false
   }
 }
 
-// ---- Form helpers ----
-
 function openAdd() {
-  editing.value = null
+  editingId.value = null
   form.name = ''
   form.type = 'streamable-http'
   form.url = ''
-  error.value = ''
+  formError.value = ''
+  formOpen.value = true
 }
 
-function openEdit(s) {
-  editing.value = s.id
-  form.name = s.name
-  form.type = s.type || 'streamable-http'
-  form.url = s.url || ''
-  error.value = ''
+function openEdit(server) {
+  editingId.value = server.id
+  form.name = server.name || ''
+  form.type = server.type || 'streamable-http'
+  form.url = server.url || ''
+  formError.value = ''
+  formOpen.value = true
 }
 
-function cancelEdit() {
-  editing.value = null
-  error.value = ''
+function closeForm() {
+  if (saving.value) return
+  formOpen.value = false
 }
-
-// ---- Submit ----
 
 async function submit() {
-  error.value = ''
+  formError.value = ''
   if (!form.name.trim()) {
-    error.value = '名称不能为空'
+    formError.value = '名称不能为空'
     return
   }
-  if (form.type === 'streamable-http' && !form.url.trim()) {
-    error.value = 'Streamable HTTP 模式需要填写 URL'
+  if ((form.type === 'streamable-http' || form.type === 'sse') && !form.url.trim()) {
+    formError.value = form.type === 'sse' ? 'SSE 模式需要填写 URL' : 'Streamable HTTP 模式需要填写 URL'
     return
   }
-
+  const name = form.name.trim()
+  const type = form.type
+  const url = form.url.trim()
   saving.value = true
   try {
-    if (editing.value) {
-      await updateMcpServer(editing.value, {
-        name: form.name.trim(),
-        type: form.type,
-        url: form.url.trim()
-      })
+    if (editingId.value) {
+      await updateMcpServer(editingId.value, { name, type, url })
+      notice.value = `已更新 MCP 服务器「${name}」`
     } else {
-      await addMcpServer(
-        form.name.trim(),
-        form.type,
-        form.url.trim()
-      )
+      await addMcpServer(name, type, url)
+      notice.value = `已添加 MCP 服务器「${name}」`
     }
-    cancelEdit()
+    formOpen.value = false
     await load()
   } catch (e) {
-    error.value = e.response?.data?.message || e.message || '保存失败'
+    formError.value = apiErrorMessage(e, '保存失败')
   } finally {
     saving.value = false
   }
 }
 
-async function doToggle(s) {
+async function doToggle(server) {
+  if (togglingId.value) return
+  togglingId.value = server.id
+  error.value = ''
   try {
-    await toggleMcpServer(s.id)
+    await toggleMcpServer(server.id)
     await load()
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    error.value = apiErrorMessage(e, '切换启用状态失败')
+  } finally {
+    togglingId.value = ''
+  }
 }
 
-async function doDelete(s) {
-  if (!confirm(`确定要删除 MCP 服务器 "${s.name}"？`)) return
-  try {
-    await deleteMcpServer(s.id)
-    await load()
-  } catch (e) { /* ignore */ }
+function askDelete(server) {
+  deleteTarget.value = server
+  deleteOpen.value = true
 }
 
-const connectedCount = computed(() =>
-  servers.value.filter(s => s.status === 'connected').length
-)
+function cancelDelete() {
+  if (deleting.value) return
+  deleteOpen.value = false
+  deleteTarget.value = null
+}
+
+async function confirmDelete() {
+  const target = deleteTarget.value
+  if (!target || deleting.value) return
+  deleting.value = true
+  error.value = ''
+  try {
+    await deleteMcpServer(target.id)
+    notice.value = `已删除 MCP 服务器「${target.name}」`
+    await load()
+  } catch (e) {
+    error.value = apiErrorMessage(e, '删除失败')
+  } finally {
+    deleting.value = false
+    deleteOpen.value = false
+    deleteTarget.value = null
+  }
+}
 
 async function doRefresh() {
+  if (refreshing.value) return
   refreshing.value = true
+  error.value = ''
   try {
     await refreshMcp()
     await load()
+    notice.value = `已重新连接 MCP 服务器（${connectedCount.value} 已连接）`
   } catch (e) {
-    error.value = e.response?.data?.message || e.message || '重连失败'
+    error.value = apiErrorMessage(e, '重连失败')
   } finally {
     refreshing.value = false
   }
 }
 
-const refreshing = ref(false)
-
 onMounted(load)
 </script>
 
 <template>
-  <div class="view">
-    <header class="page-head">
-      <div>
-        <h1>MCP 管理</h1>
-        <p class="muted">
-          Model Context Protocol — 管理外部工具服务器。
-          {{ connectedCount }}/{{ servers.length }} 已连接。
-        </p>
-      </div>
-      <div class="row">
-        <button class="btn" @click="doRefresh" :disabled="refreshing">{{ refreshing ? '重连中…' : '重新连接' }}</button>
-        <button class="btn" @click="load" :disabled="loading">刷新列表</button>
-      </div>
-    </header>
+  <div class="page">
+    <PageHeader kicker="MCP / TOOL BRIDGE" title="MCP 管理" :description="headerDescription">
+      <template #actions>
+        <button type="button" class="btn" :disabled="refreshing" @click="doRefresh">
+          {{ refreshing ? '重连中…' : '⇄ 重新连接' }}
+        </button>
+        <button type="button" class="btn" :disabled="loading" @click="load">
+          {{ loading ? '刷新中…' : '↻ 刷新列表' }}
+        </button>
+        <button type="button" class="btn btn-primary" @click="openAdd">＋ 添加服务器</button>
+      </template>
+    </PageHeader>
 
-    <div class="tabs">
-      <button :class="{ active: tab === 'servers' }" @click="tab = 'servers'">服务器 ({{ servers.length }})</button>
-      <button :class="{ active: tab === 'tools' }" @click="tab = 'tools'">活跃工具 ({{ mcpTools.length }})</button>
+    <div v-if="notice" class="notice notice-ok" role="status" aria-live="polite">
+      <span>{{ notice }}</span>
+      <button type="button" class="notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
+    </div>
+    <div v-if="error" class="notice notice-err" role="alert">
+      <span>{{ error }}</span>
+      <button type="button" class="btn btn-sm btn-ghost" @click="load">重试</button>
     </div>
 
-    <!-- Servers Tab -->
-    <div v-if="tab === 'servers'" class="cols">
-      <!-- Server List -->
-      <section class="list">
-        <div v-if="loading && !servers.length" class="empty">加载中…</div>
-        <div v-else-if="!servers.length" class="empty">暂无 MCP 服务器配置</div>
-        <div
-          v-for="s in servers"
+    <AppTabs v-model="tab" :items="tabItems" aria-label="MCP 视图" />
+
+    <section
+      v-show="tab === 'servers'"
+      id="panel-servers"
+      role="tabpanel"
+      aria-labelledby="tab-servers"
+      class="mcp-panel"
+    >
+      <EmptyState v-if="loading && !servers.length" tone="loading" title="正在加载 MCP 服务器…" />
+      <EmptyState
+        v-else-if="!servers.length"
+        icon="∅"
+        title="暂无 MCP 服务器配置"
+        description="点击「添加服务器」配置第一个 Streamable HTTP MCP 端点。"
+      >
+        <template #action>
+          <button type="button" class="btn btn-primary" @click="openAdd">＋ 添加服务器</button>
+        </template>
+      </EmptyState>
+      <div v-else class="server-list">
+        <article
+          v-for="(s, i) in servers"
           :key="s.id"
-          class="card item"
-          :class="{ active: editing === s.id }"
+          class="server-card card stagger-item"
+          :style="{ '--i': i }"
         >
-          <div class="spread">
-            <div class="row" style="gap:8px;">
-              <span
-                class="dot"
-                :style="{ background: s.status === 'connected' ? '#22c55e' : s.status === 'error' ? '#ef4444' : '#94a3b8' }"
-                :title="s.status === 'connected' ? '已连接' : s.status === 'error' ? '连接失败' : '未连接'"
-              ></span>
-              <strong class="mono">{{ s.name }}</strong>
+          <div class="server-rail">
+            <span
+              class="status-dot"
+              :class="`status-${s.status || 'unknown'}`"
+              :title="s.status === 'connected' ? '已连接' : s.status === 'error' ? '连接失败' : s.status === 'connecting' ? '连接中' : '未连接'"
+            ></span>
+            <span class="server-index mono">{{ String(i + 1).padStart(2, '0') }}</span>
+          </div>
+          <div class="server-body">
+            <div class="server-top">
+              <h2 class="server-name mono" :title="s.name">{{ s.name }}</h2>
+              <div class="server-badges">
+                <span class="badge badge-info">{{ s.type }}</span>
+                <button
+                  type="button"
+                  class="badge badge-toggle"
+                  :class="s.enabled ? 'badge-success' : 'badge-warning'"
+                  :aria-pressed="s.enabled"
+                  :disabled="togglingId === s.id"
+                  :title="s.enabled ? '点击禁用' : '点击启用'"
+                  @click="doToggle(s)"
+                >
+                  {{ togglingId === s.id ? '切换中…' : (s.enabled ? '已启用' : '已禁用') }}
+                </button>
+              </div>
             </div>
-            <div class="row" style="gap:6px;">
-              <span class="badge" :class="s.type === 'streamable-http' ? 'badge-info' : 'badge-success'">
-                {{ s.type }}
-              </span>
-              <span class="badge" :class="s.enabled ? 'badge-success' : 'badge-warning'" style="cursor:pointer;"
-                    @click="doToggle(s)">
-                {{ s.enabled ? '启用' : '禁用' }}
-              </span>
+            <div class="server-url mono" :title="s.url">{{ s.url || '—' }}</div>
+            <div v-if="s.error" class="notice notice-err server-error" role="alert">{{ s.error }}</div>
+            <div class="server-actions">
+              <button type="button" class="btn btn-sm" @click="openEdit(s)">编辑</button>
+              <button type="button" class="btn btn-sm btn-danger" @click="askDelete(s)">删除</button>
             </div>
           </div>
-          <div class="muted small" style="margin-top:6px;">
-            {{ s.url }}
-          </div>
-          <div class="row" style="margin-top:8px; gap:6px;">
-            <button class="btn btn-sm" @click="openEdit(s)">编辑</button>
-            <button class="btn btn-sm btn-danger" @click="doDelete(s)">删除</button>
-          </div>
-          <div v-if="s.error" class="alert" style="margin-top:6px;">{{ s.error }}</div>
-        </div>
-      </section>
-
-      <!-- Add / Edit Form -->
-      <section class="card form">
-        <div class="spread">
-          <h2>{{ editing ? '编辑服务器' : '添加服务器' }}</h2>
-          <button v-if="editing" class="btn btn-sm" @click="cancelEdit">取消</button>
-        </div>
-
-        <div class="col">
-          <label>名称</label>
-          <input v-model="form.name" placeholder="e.g. filesystem, github" />
-
-          <label>Streamable HTTP URL</label>
-          <input v-model="form.url" placeholder="http://remote-server:8080/mcp" />
-
-          <div v-if="error" class="alert">{{ error }}</div>
-          <button class="btn btn-primary" :disabled="saving" @click="submit">
-            {{ saving ? '保存中…' : (editing ? '更新' : '添加') }}
-          </button>
-
-          <div class="muted small hint">
-            💡 添加/修改服务器后，点击「重新连接」即可生效，无需重启。
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <!-- Tools Tab -->
-    <div v-if="tab === 'tools'">
-      <div v-if="!mcpTools.length" class="empty">暂无活跃的 MCP 工具</div>
-      <div class="grid">
-        <div v-for="t in mcpTools" :key="t.name" class="card item">
-          <span class="mono" style="font-weight:600;">{{ t.name }}</span>
-          <p class="muted small" style="margin:6px 0 0;">{{ t.description }}</p>
-        </div>
+        </article>
       </div>
-    </div>
+    </section>
 
-    <!-- Status bar -->
-    <div class="status-bar muted small">
+    <section
+      v-show="tab === 'tools'"
+      id="panel-tools"
+      role="tabpanel"
+      aria-labelledby="tab-tools"
+      class="mcp-panel"
+    >
+      <EmptyState v-if="loading && !mcpTools.length" tone="loading" title="正在加载活跃工具…" />
+      <EmptyState
+        v-else-if="!mcpTools.length"
+        icon="∅"
+        title="暂无活跃的 MCP 工具"
+        description="添加服务器并点击「重新连接」后，工具会出现在这里。"
+      />
+      <div v-else class="tool-grid">
+        <article
+          v-for="(t, i) in mcpTools"
+          :key="t.name"
+          class="mcp-tool card stagger-item"
+          :style="{ '--i': i }"
+        >
+          <span class="mcp-tool-index mono">{{ String(i + 1).padStart(2, '0') }}</span>
+          <div class="mcp-tool-body">
+            <h2 class="mcp-tool-name mono">{{ t.name }}</h2>
+            <p class="mcp-tool-desc">{{ t.description || '（无描述）' }}</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <div class="status-bar mono">
       <span>配置保存在 <code>.uct8086/mcp-servers/{userId}.json</code></span>
-      <span>·</span>
-      <span>配置变更点击<strong>「重新连接」</strong>即刻生效</span>
-      <span>·</span>
+      <span aria-hidden="true">·</span>
+      <span>配置变更点击「重新连接」即刻生效</span>
+      <span aria-hidden="true">·</span>
       <span>{{ mcpTools.length }} 个工具可用</span>
     </div>
+
+    <AppModal
+      :open="formOpen"
+      :title="formTitle"
+      eyebrow="MCP / SERVER CONFIG"
+      size="md"
+      :persistent="saving"
+      @close="closeForm"
+    >
+      <form id="mcp-form" class="col" @submit.prevent="submit">
+        <div class="field">
+          <label class="label" for="mcp-name">名称 name <span class="required">必填</span></label>
+          <input
+            id="mcp-name"
+            v-model="form.name"
+            class="input mono"
+            placeholder="e.g. filesystem, github"
+            :disabled="saving"
+          />
+        </div>
+        <div class="field">
+          <label class="label" for="mcp-type">类型 type</label>
+          <select id="mcp-type" v-model="form.type" class="select" :disabled="saving">
+            <option v-for="opt in MCP_TYPES" :key="opt.value" :value="opt.value">
+              {{ opt.value }} · {{ opt.label }}
+            </option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="label" for="mcp-url">服务器 URL <span class="required">必填</span></label>
+          <input
+            id="mcp-url"
+            v-model="form.url"
+            class="input mono"
+            placeholder="http://remote-server:8080/mcp"
+            :disabled="saving"
+          />
+        </div>
+        <div v-if="formError" class="notice notice-err" role="alert">{{ formError }}</div>
+        <p class="field-hint">添加/修改服务器后，点击「重新连接」即可生效，无需重启。</p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn" :disabled="saving" @click="closeForm">取消</button>
+        <button type="submit" form="mcp-form" class="btn btn-primary" :disabled="saving">
+          {{ saving ? '保存中…' : (editingId ? '更新' : '添加') }}
+        </button>
+      </template>
+    </AppModal>
+
+    <ConfirmDialog
+      :open="deleteOpen"
+      title="删除 MCP 服务器"
+      :message="deleteMessage"
+      confirm-text="删除"
+      danger
+      :loading="deleting"
+      @confirm="confirmDelete"
+      @cancel="cancelDelete"
+    />
   </div>
 </template>
 
 <style scoped>
-.view { display: flex; flex-direction: column; gap: 16px; }
-.page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
-.page-head h1 { margin: 0 0 4px; font-size: 22px; }
-.page-head p { margin: 0; font-size: 13px; }
-
-.tabs { display: flex; gap: 0; border-bottom: 1px solid var(--border); }
-.tabs button {
-  padding: 8px 20px; border: none; background: none; color: var(--text-muted);
-  font-size: 14px; cursor: pointer; border-bottom: 2px solid transparent; transition: .15s;
+.mcp-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
-.tabs button:hover { color: var(--text); }
-.tabs button.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
 
-.cols { display: grid; grid-template-columns: 1fr 360px; gap: 16px; }
-@media (max-width: 880px) { .cols { grid-template-columns: 1fr; } }
-
-.list { display: flex; flex-direction: column; gap: 10px; }
-.item { padding: 14px; }
-.item.active { border-color: var(--primary); background: var(--primary-soft); }
-
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
-
-.form { padding: 18px; align-self: start; }
-.form h2 { margin: 0; font-size: 16px; }
-.form label { font-size: 13px; font-weight: 600; color: var(--text-muted); display: block; margin-top: 12px; }
-.form input { width: 100%; margin-top: 4px; }
-
-.hint { margin-top: 12px; line-height: 1.5; }
-
-.radio-label {
-  display: flex; align-items: center; gap: 6px; padding: 8px 14px;
-  border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 13px;
+.server-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
-.radio-label:hover { background: var(--panel-soft); }
-.radio-label.active { border-color: var(--primary); background: var(--primary-soft); }
-.radio-label input { width: auto; margin: 0; }
 
-.dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+.server-card {
+  display: flex;
+  gap: 12px;
+  padding: 13px 14px;
+  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+}
 
-.btn-sm { padding: 4px 10px; font-size: 12px; }
-.btn-danger { color: #dc2626; border-color: #fecaca; background: #fef2f2; }
-.btn-danger:hover { background: #fee2e2; }
+.server-card:hover {
+  border-color: var(--primary-line);
+  box-shadow: var(--shadow);
+  transform: translateY(-1px);
+}
 
-.alert { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin-top: 12px; }
+.server-rail {
+  flex-shrink: 0;
+  width: 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  box-shadow: 0 0 0 3px rgba(20, 26, 46, .06);
+}
+
+.status-connected {
+  background: var(--success);
+  box-shadow: 0 0 0 3px rgba(28, 122, 69, .16);
+}
+
+.status-error {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px rgba(163, 43, 32, .15);
+}
+
+.status-connecting {
+  background: var(--warning);
+  box-shadow: 0 0 0 3px rgba(161, 98, 7, .16);
+}
+
+.server-index {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.server-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.server-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.server-name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.server-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.server-url {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.server-error {
+  margin: 0;
+}
+
+.server-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 11px;
+}
+
+.mcp-tool {
+  display: flex;
+  gap: 10px;
+  padding: 12px 13px;
+}
+
+.mcp-tool-index {
+  color: var(--accent);
+  font-size: 10px;
+  padding-top: 2px;
+}
+
+.mcp-tool-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mcp-tool-name {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.mcp-tool-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
 
 .status-bar {
-  display: flex; gap: 10px; align-items: center; padding: 10px 14px;
-  background: var(--panel-soft); border-radius: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+  padding: 9px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: rgba(248, 243, 232, .6);
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
-.status-bar code { font-size: 12px; }
+
+.status-bar code {
+  font-size: 10.5px;
+  color: var(--accent);
+}
 </style>
