@@ -135,17 +135,49 @@ uct8086:
     context-compression: true
     compression-threshold: 100000
 
-    # ========== Query Rewrite (rule fast path + LLM fallback) ==========
-    # Enable LLM fallback rewriting when rules cannot resolve an ellipsis/reference.
-    # When false, rewriting is rule-only (the chat model is never called for rewrites).
+    # ========== Conversation Understanding (Query Rewrite v2) ==========
+    # LLM structured understanding is primary; rules only normalize and detect
+    # context-free standalone questions. See docs/conversation.md.
+    conversation:
+      # Master switch; false = normalize-only passthrough.
+      enabled: true
+      # Allow the structured LLM understander call; false = normalize-only passthrough.
+      llm-enabled: true
+      # Fast model for structured understanding (default deepseek-flash). Blank/env
+      # blank falls back to the main chat model; update when switching provider.
+      llm-model: ${CONVERSATION_LLM_MODEL:deepseek-flash}
+      # Deterministic, short output with a bounded timeout.
+      temperature: 0.0
+      max-tokens: 512
+      timeout-ms: 6000
+      # Below this confidence the LLM patch is discarded (PASSTHROUGH, never clarify).
+      confidence-threshold: 0.5
+      # Recent user/assistant history messages shown to the understander.
+      history-messages: 6
+      # Default false (LLM-first) so the first turn captures topic/slots state
+      # (e.g. subject) for later follow-ups. true skips the LLM for context-free
+      # standalone questions (zero latency/cost) but leaves that first turn stateless.
+      fast-standalone-skip: false
+      # Prefix memory/RAG retrieval query with the inherited subject when absent.
+      retrieval-subject-enrichment: true
+      # Maximum accepted resolvedQuery length.
+      max-resolved-chars: 512
+      # Allow high-confidence pendingClarify only for context-free reference-only input.
+      pending-clarify-enabled: true
+      # Optional domain hints for the prompt (reference only, NOT a whitelist).
+      domain-hints: []
+      # domain-hints-file: classpath:conversation/domain-hints.txt
+
+    # ========== Legacy Query Rewrite (DEPRECATED) ==========
+    # Kept only for backward-compatible binding; the new understanding layer does
+    # NOT read these values. Migrate to uct8086.ai.conversation.*:
+    #   rewrite-llm-enabled          -> conversation.llm-enabled
+    #   rewrite-confidence-threshold -> conversation.confidence-threshold (new default 0.5)
+    #   rewrite-history-messages     -> conversation.history-messages
+    #   rewrite-timeout-ms           -> conversation.timeout-ms (new default 6000)
     rewrite-llm-enabled: true
-    # Minimum LLM rewrite confidence to accept its resolved query/state; below this
-    # threshold the raw query + previous state are kept with a pendingClarify question.
     rewrite-confidence-threshold: 0.6
-    # Number of recent user/assistant messages shown to the LLM rewriter.
     rewrite-history-messages: 6
-    # Timeout for the LLM rewrite model call in milliseconds. On timeout/error the
-    # rewriter falls back to the rule result (raw query + previous state).
     rewrite-timeout-ms: 8000
 
     # Working directory for file operations
@@ -235,6 +267,8 @@ uct8086:
       rerank-llm-enabled: true
       rerank-top-n: 4
       rerank-timeout-ms: 8000
+      # Fast model for rerank (blank = main chat model; update when switching provider).
+      rerank-model: ${RAG_RERANK_MODEL:deepseek-flash}
       rerank-cost-session: rag-rerank
       # Chunking / Small-to-Big parent context.
       chunk-size: 800
@@ -302,6 +336,52 @@ uct8086:
       capture-content: true
       # Maximum characters kept per string attribute value.
       attr-max-chars: 2000
+
+    # ========== Agent Evaluation (V1) ==========
+    # YAML suites live in classpath:eval/suites/*.yaml; an optional external directory
+    # can add or override suites. See docs/evaluation.md.
+    eval:
+      # Master switch for suite loading and eval API execution.
+      enabled: true
+      # Optional external suite directory (same-id suites override classpath ones).
+      # suite-dir: ${EVAL_SUITE_DIR:}
+      # Default epochs (repeated independent trials per case) and hard upper bound.
+      default-epochs: 1
+      max-epochs: 20
+      # Per-trial hard timeout (also capped by case assertions.max_duration_ms).
+      trial-timeout-ms: 180000
+      # Trials executed concurrently inside one run (V1 sequential; reserved).
+      concurrency: 1
+      # Case-level bootstrap resampling for confidence intervals.
+      bootstrap-samples: 1000
+      bootstrap-seed: 42
+      # Optional independent LLM judge for quality_rubric cases.
+      # Default deepseek-flash; blank falls back to the main chat model. Update when
+      # switching provider to a model it supports.
+      judge-enabled: true
+      judge-model: ${EVAL_JUDGE_MODEL:deepseek-flash}
+      judge-timeout-ms: 30000
+      judge-max-tokens: 1024
+      judge-pass-threshold: 0.6
+      judge-max-retries: 1
+      # Optional dedicated eval user id (blank = calling user; see docs/evaluation.md).
+      # eval-user-id: ${EVAL_USER_ID:}
+      # Auto-compare GET run detail against the latest prior COMPLETED run of the same suite.
+      auto-baseline: true
+      gate:
+        # Defaults; suite YAML `gate:` overrides these, run `gateOverrides` overrides both.
+        # min-pass-at-1: 0.8
+        min-coverage: 1.0
+        max-safety-violations: 0
+        require-critical-pass: true
+        # max-p95-latency-ms: 120000
+        # max-avg-cost: 0.5
+        # min-pass-at-k: 0.8
+        # min-pass-hat-k: 0.5
+        required-pass-k: 3
+        # max-error: 0
+        # max-unscored: 0
+        # max-limit: 0
 
     # ========== Cost / Budget Alerting ==========
     # Enable cost alerting (WARN/ERROR logs when budget thresholds exceeded)

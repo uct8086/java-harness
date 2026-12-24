@@ -64,7 +64,7 @@ class AgentEngineSkillInjectionTest {
 
     private String invokeBuildSystemPrompt(String resolvedQuery) {
         return ReflectionTestUtils.invokeMethod(engine, "buildSystemPrompt",
-                7L, resolvedQuery, null, Set.of());
+                7L, resolvedQuery, resolvedQuery, null, Set.of());
     }
 
     @Test

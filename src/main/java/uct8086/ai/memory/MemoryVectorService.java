@@ -47,6 +47,9 @@ public class MemoryVectorService {
     public static final String METADATA_SCOPE_TYPE = "scopeType";
     public static final String METADATA_SCOPE_ID = "scopeId";
 
+    /** Upper bound for the number of documents fetched from pgvector per search. */
+    static final int MAX_FETCH_TOP_K = 100;
+
     private final MemoryMapper memoryMapper;
 
     @Autowired(required = false)
@@ -124,7 +127,8 @@ public class MemoryVectorService {
         }
         try {
             // Fetch more than needed, then filter by type + userId + status/scope in code.
-            int fetchTopK = Math.max(topK * 5, 20);
+            // Bound the pgvector query to avoid oversized fetches for large candidateK values.
+            int fetchTopK = Math.min(MAX_FETCH_TOP_K, Math.max(topK * 5, 20));
             List<Document> docs = vectorStore.similaritySearch(
                     SearchRequest.builder().query(query).topK(fetchTopK).build());
             long total = docs.size();

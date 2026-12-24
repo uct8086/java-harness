@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -290,18 +291,20 @@ class MemoryServiceTest {
     }
 
     @Test
-    void searchUsesVectorWhenAvailableWithoutKeywordFallback() {
+    void searchUsesVectorAndAlwaysQueriesKeywordTokens() {
         properties.getMemory().setVectorSearchEnabled(true);
         MemoryEntry hit = new MemoryEntry("m1", "general", "Prefers Java",
                 Instant.now(), Instant.now());
         when(vectorService.isAvailable()).thenReturn(true);
         when(vectorService.search(eq(7L), eq("java"), anyInt())).thenReturn(List.of(hit));
+        when(memoryMapper.searchByTokens(eq(7L), anyList(), anyInt())).thenReturn(List.of());
 
         MemorySearchResult result = service.search(7L, "java", 1);
 
         assertThat(result.strategy()).isEqualTo("vector");
         assertThat(result.entries()).containsExactly(hit);
         assertThat(result.totalCandidates()).isEqualTo(1);
+        verify(memoryMapper).searchByTokens(eq(7L), eq(List.of("java")), anyInt());
         verify(memoryMapper, never()).searchByUserId(anyLong(), anyString());
         verify(memoryMapper).incrementAccess(eq(7L), eq("m1"), any(LocalDateTime.class));
     }
@@ -315,7 +318,8 @@ class MemoryServiceTest {
                 "preference", 5, true, "active");
         MemoryEntity otherKind = entity("other", 7L, "general", "Java notes",
                 "fact", 4, false, "active");
-        when(memoryMapper.searchByUserId(7L, "Java")).thenReturn(List.of(low, otherKind, high));
+        when(memoryMapper.searchByTokens(eq(7L), eq(List.of("java")), anyInt()))
+                .thenReturn(List.of(low, otherKind, high));
 
         MemorySearchResult result = service.search(7L, "Java",
                 new MemorySearchOptions(5, "preference", "preference"));
@@ -335,7 +339,8 @@ class MemoryServiceTest {
                 .thenThrow(new RuntimeException("pgvector down"));
         MemoryEntity entity = entity("m1", 7L, "fact", "Uses Java 21",
                 "fact", 4, false, "active");
-        when(memoryMapper.searchByUserId(7L, "Java")).thenReturn(List.of(entity));
+        when(memoryMapper.searchByTokens(eq(7L), eq(List.of("java")), anyInt()))
+                .thenReturn(List.of(entity));
 
         MemorySearchResult result = service.search(7L, "Java", 5);
 
@@ -352,7 +357,8 @@ class MemoryServiceTest {
                 "fact", 3, false, "active");
         MemoryEntity high = entity("high", 7L, "general", "Fact high",
                 "fact", 5, true, "active");
-        when(memoryMapper.searchByUserId(7L, "Fact")).thenReturn(List.of(low, mid, high));
+        when(memoryMapper.searchByTokens(eq(7L), eq(List.of("fact")), anyInt()))
+                .thenReturn(List.of(low, mid, high));
 
         MemorySearchResult result = service.search(7L, "Fact", 2);
 
@@ -368,7 +374,9 @@ class MemoryServiceTest {
         when(vectorService.search(eq(7L), eq("Java"), anyInt())).thenReturn(List.of(vectorHit));
         MemoryEntity keywordEntity = entity("m2", 7L, "preference", "Keyword match",
                 "preference", 5, true, "active");
-        when(memoryMapper.searchByUserId(7L, "Java")).thenReturn(List.of(keywordEntity));
+        keywordEntity.setContent("Java keyword match");
+        when(memoryMapper.searchByTokens(eq(7L), eq(List.of("java")), anyInt()))
+                .thenReturn(List.of(keywordEntity));
 
         MemorySearchResult result = service.search(7L, "Java", 2);
 
@@ -379,11 +387,153 @@ class MemoryServiceTest {
     }
 
     @Test
+    void searchRanksHighlyRelevantNewMemoryAboveHighPriorityUnrelatedMemories() {
+        properties.getMemory().setVectorSearchEnabled(true);
+        MemoryEntity starbucks = entity("d8c65879-3d94-453d-b51e-4a05303b8674", 7L, "profile",
+                "截止2027年1月18号之前，我都还是星巴克中国任职。星巴克中国年假是12.5天，根据职级和年限增长。",
+                "fact", 3, false, "active");
+        List<MemoryEntity> oldHighPriority = new java.util.ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            oldHighPriority.add(entity("old-" + i, 7L, "general",
+                    "旧的高优先级总结记忆 #" + i, "fact", 5, true, "active"));
+        }
+        List<MemoryEntry> vectorOrder = new java.util.ArrayList<>();
+        for (MemoryEntity old : oldHighPriority) {
+            vectorOrder.add(old.toEntry());
+        }
+        vectorOrder.add(starbucks.toEntry());
+
+        when(vectorService.isAvailable()).thenReturn(true);
+        when(vectorService.search(eq(7L), anyString(), anyInt())).thenReturn(vectorOrder);
+        when(memoryMapper.searchByTokens(eq(7L), anyList(), anyInt())).thenReturn(List.of(starbucks));
+
+        MemorySearchResult result = service.search(7L, "我目前在星巴克，星巴克年假有几天？", 8);
+
+        assertThat(result.strategy()).isEqualTo("hybrid");
+        assertThat(result.entries()).extracting(MemoryEntry::id)
+                .contains(starbucks.getId());
+        assertThat(result.entries().get(0).id()).isEqualTo(starbucks.getId());
+        assertThat(result.totalCandidates()).isEqualTo(9);
+    }
+
+    @Test
+    void extractQueryTokensBuildsBoundedLatinTokensAndCjkBigrams() {
+        List<String> tokens = MemoryService.extractQueryTokens("我目前在星巴克，星巴克年假有几天？");
+        assertThat(tokens).contains("星巴", "巴克", "年假").hasSizeLessThanOrEqualTo(16);
+        assertThat(tokens).doesNotContain("我目前在星巴克，星巴克年假有几天？");
+        assertThat(MemoryService.extractQueryTokens("Java 21, ... ---"))
+                .containsExactly("java", "21");
+        assertThat(MemoryService.extractQueryTokens("一二三四五六七八九十一二三四五六七八九十"))
+                .hasSizeLessThanOrEqualTo(16);
+        assertThat(MemoryService.extractQueryTokens("  ")).isEmpty();
+        assertThat(MemoryService.extractQueryTokens(null)).isEmpty();
+        assertThat(MemoryService.sanitizeAndEscapeLikeToken("a_b")).isEqualTo("a\\_b");
+        assertThat(MemoryService.sanitizeAndEscapeLikeToken("a'; DROP TABLE x;--"))
+                .doesNotContain("'", ";", " ");
+    }
+
+    @Test
+    void extractQueryTokensFiltersGenericStopwordsWithoutChangingQuery() {
+        List<String> tokens = MemoryService.extractQueryTokens("公司病假有几天？");
+        assertThat(tokens).contains("病假");
+        assertThat(tokens).doesNotContain("公司", "有几", "几天");
+
+        List<String> mixed = MemoryService.extractQueryTokens(
+                "What is the 公司 目前 现在 请问 一下 怎么 什么 多少 这个 那个 是否 还是 可以 我想 我在 的 病假？");
+        assertThat(mixed).contains("病假");
+        assertThat(mixed).doesNotContain(
+                "what", "is", "the", "公司", "目前", "现在", "请问", "一下", "怎么", "什么", "多少",
+                "这个", "那个", "是否", "还是", "可以", "我想", "我在", "的");
+    }
+
+    @Test
+    void searchDoesNotRecallGenericCompanyMemoryViaStopwordKeyword() {
+        when(vectorService.isAvailable()).thenReturn(false);
+        MemoryEntity generic = entity("generic-company", 7L, "general",
+                "用户在某公司 Data 部门工作，负责数据平台建设。", "fact", 4, true, "active");
+        MemoryEntity starbucks = entity("starbucks-sick", 7L, "profile",
+                "截止 2027-1-18 之前仍在星巴克中国任职，带薪病假 6 天。", "fact", 3, false, "active");
+        when(memoryMapper.searchByTokens(eq(7L), anyList(), anyInt()))
+                .thenReturn(List.of(generic, starbucks));
+
+        MemorySearchResult result = service.search(7L, "公司病假有几天？", 5);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> tokensCaptor = ArgumentCaptor.forClass(List.class);
+        verify(memoryMapper).searchByTokens(eq(7L), tokensCaptor.capture(), anyInt());
+        assertThat(tokensCaptor.getValue())
+                .contains("病假")
+                .doesNotContain("公司", "有几", "几天");
+        // Java-side matching drops the generic memory: no effective token matches, only "公司" would.
+        assertThat(result.entries()).extracting(MemoryEntry::id).containsExactly("starbucks-sick");
+        assertThat(result.entries()).extracting(MemoryEntry::id).doesNotContain("generic-company");
+        assertThat(result.strategy()).isEqualTo("keyword");
+    }
+
+    @Test
+    void searchRanksStarbucksSickLeaveAboveVectorRecalledGenericCompanyMemory() {
+        when(vectorService.isAvailable()).thenReturn(true);
+        MemoryEntity generic = entity("generic-company", 7L, "general",
+                "用户在某公司 Data 部门工作，负责数据平台建设。", "fact", 5, true, "active");
+        MemoryEntity starbucks = entity("starbucks-sick", 7L, "profile",
+                "截止 2027-1-18 之前仍在星巴克中国任职，带薪病假 6 天。", "fact", 3, false, "active");
+        when(vectorService.search(eq(7L), eq("公司病假有几天？"), anyInt()))
+                .thenReturn(List.of(generic.toEntry(), starbucks.toEntry()));
+        when(memoryMapper.searchByTokens(eq(7L), anyList(), anyInt()))
+                .thenReturn(List.of(generic, starbucks));
+
+        MemorySearchResult result = service.search(7L, "公司病假有几天？", 5);
+
+        assertThat(result.entries()).extracting(MemoryEntry::id)
+                .containsExactly("starbucks-sick", "generic-company");
+        assertThat(result.strategy()).isEqualTo("hybrid");
+    }
+
+    @Test
     void searchReturnsEmptyForBlankQuery() {
         MemorySearchResult result = service.search(7L, "   ", 5);
         assertThat(result.isEmpty()).isTrue();
         assertThat(result.strategy()).isEqualTo("none");
         verifyNoInteractions(memoryMapper, vectorService);
+    }
+
+    @Test
+    void keywordRecallRanksStarbucksLoveLeaveMemoryFirstForRetrievalQuery() {
+        when(vectorService.isAvailable()).thenReturn(false);
+        MemoryEntity generic = entity("generic-company", 7L, "general",
+                "用户在某公司 Data 部门工作，负责数据平台建设。", "fact", 5, true, "active");
+        MemoryEntity starbucks = entity("d8c65879-3d94-453d-b51e-4a05303b8674", 7L, "profile",
+                "截止 2027-1-18 之前仍在星巴克中国任职；星巴克中国有爱心假期，每年 3 天。",
+                "fact", 3, false, "active");
+        when(memoryMapper.searchByTokens(eq(7L), anyList(), anyInt()))
+                .thenReturn(List.of(generic, starbucks));
+
+        MemorySearchResult result = service.search(7L, "星巴克 爱心假呢？", 5);
+
+        assertThat(result.strategy()).isEqualTo("keyword");
+        assertThat(result.entries()).extracting(MemoryEntry::id)
+                .containsExactly("d8c65879-3d94-453d-b51e-4a05303b8674");
+        assertThat(result.entries().get(0).content()).contains("爱心假期");
+    }
+
+    @Test
+    void vectorAndKeywordRecallRankStarbucksLoveLeaveFirstEvenWhenVectorReturnsItLast() {
+        when(vectorService.isAvailable()).thenReturn(true);
+        MemoryEntity generic = entity("generic-company", 7L, "general",
+                "用户在某公司 Data 部门工作，负责数据平台建设。", "fact", 5, true, "active");
+        MemoryEntity starbucks = entity("d8c65879-3d94-453d-b51e-4a05303b8674", 7L, "profile",
+                "截止 2027-1-18 之前仍在星巴克中国任职；星巴克中国有爱心假期，每年 3 天。",
+                "fact", 3, false, "active");
+        when(vectorService.search(eq(7L), eq("星巴克 爱心假呢？"), anyInt()))
+                .thenReturn(List.of(generic.toEntry(), starbucks.toEntry()));
+        when(memoryMapper.searchByTokens(eq(7L), anyList(), anyInt()))
+                .thenReturn(List.of(generic, starbucks));
+
+        MemorySearchResult result = service.search(7L, "星巴克 爱心假呢？", 5);
+
+        assertThat(result.strategy()).isEqualTo("hybrid");
+        assertThat(result.entries().get(0).id()).isEqualTo("d8c65879-3d94-453d-b51e-4a05303b8674");
+        assertThat(result.entries().get(0).content()).contains("爱心假期");
     }
 
     @Test

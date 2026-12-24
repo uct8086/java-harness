@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "description": "Phase 2 real-LLM golden evaluation foundation for conversation understanding. Not executed by unit tests; scenarios describe expected behavior for periodic real-model evaluation. Default config is LLM-first (fast-standalone-skip=false) so first-turn questions capture state.",
+  "scenarios": [
+    {
+      "id": "standalone-context-free-llm-first",
+      "turns": [
+        {
+          "query": "北京天气怎么样？",
+          "expect": {
+            "source": "LLM",
+            "resolvedContains": ["天气"],
+            "noClarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "standalone-fast-path-when-explicitly-enabled",
+      "config": {"fastStandaloneSkip": true},
+      "turns": [
+        {
+          "query": "北京天气怎么样？",
+          "expect": {
+            "source": "FAST_STANDALONE",
+            "resolvedContains": ["北京天气怎么样"],
+            "noClarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "ellipsis-and-subject-inheritance",
+      "turns": [
+        {
+          "query": "星巴克年假有几天？",
+          "expect": {
+            "source": "LLM",
+            "resolvedContains": ["星巴克", "年假"],
+            "slots": {"subject": "星巴克"}
+          }
+        },
+        {
+          "query": "爱心假呢？",
+          "expect": {
+            "source": "LLM",
+            "resolvedContains": ["星巴克", "爱心假"],
+            "slots": {"subject": "星巴克"},
+            "noClarify": true
+          }
+        },
+        {
+          "query": "怎么申请？",
+          "expect": {
+            "source": "LLM",
+            "resolvedContains": ["星巴克", "爱心假", "申请"],
+            "slots": {"subject": "星巴克"},
+            "noClarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "topic-switch-clears-old-slots",
+      "previousState": {
+        "schemaVersion": 1,
+        "topic": "leave",
+        "intent": "query_days",
+        "slots": {"subject": "星巴克", "asked": "年假"},
+        "topicStack": [],
+        "pendingClarify": null
+      },
+      "turns": [
+        {
+          "query": "报销标准呢？",
+          "expect": {
+            "source": "LLM",
+            "resolvedContains": ["星巴克", "报销标准"],
+            "slots": {"subject": "星巴克"},
+            "topicStackContains": ["leave"],
+            "noClarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "llm-failure-passthrough-with-subject-enrichment",
+      "previousState": {
+        "schemaVersion": 1,
+        "topic": "leave",
+        "intent": "query_days",
+        "slots": {"subject": "星巴克", "asked": "年假"},
+        "topicStack": [],
+        "pendingClarify": null
+      },
+      "turns": [
+        {
+          "query": "爱心假呢？",
+          "simulateLlmFailure": "llm_timeout",
+          "expect": {
+            "source": "PASSTHROUGH",
+            "resolvedContains": ["爱心假"],
+            "retrievalQuery": "星巴克 爱心假呢",
+            "slots": {"subject": "星巴克"},
+            "noClarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "llm-failure-passthrough-history-fallback-no-state",
+      "previousState": {
+        "schemaVersion": 1,
+        "topic": null,
+        "intent": null,
+        "slots": {},
+        "topicStack": [],
+        "pendingClarify": null
+      },
+      "recentHistory": [
+        {"role": "user", "content": "星巴克年假有几天？"},
+        {"role": "assistant", "content": "星巴克中国年假是 12.5 天。"}
+      ],
+      "turns": [
+        {
+          "query": "怎么申请？",
+          "simulateLlmFailure": "llm_timeout",
+          "expect": {
+            "source": "PASSTHROUGH",
+            "resolvedContains": ["怎么申请"],
+            "retrievalQuery": "星巴克年假有几天？ 怎么申请",
+            "noClarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "genuine-ambiguity",
+      "turns": [
+        {
+          "query": "它呢？",
+          "expect": {
+            "source": "LLM",
+            "clarify": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "unknown-domain-terminology",
+      "previousState": {
+        "schemaVersion": 1,
+        "topic": "leave",
+        "intent": "query_days",
+        "slots": {"subject": "星巴克"},
+        "topicStack": [],
+        "pendingClarify": null
+      },
+      "turns": [
+        {
+          "query": "星际假呢？",
+          "expect": {
+            "source": "LLM",
+            "resolvedContains": ["星巴克", "星际假"],
+            "slots": {"subject": "星巴克"},
+            "noClarify": true
+          }
+        }
+      ]
+    }
+  ]
+}

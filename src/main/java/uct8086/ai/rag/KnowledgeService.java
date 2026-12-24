@@ -30,7 +30,8 @@ import java.util.regex.Pattern;
  * vector hydration and sparse SQL; vector recall (topK=recallTopK, threshold) and sparse
  * recall (MySQL FULLTEXT ngram, falling back to LIKE keywords) are fused with RRF when
  * hybrid is enabled; results are hydrated from MySQL (truth source), optionally reranked
- * by {@link RagReranker} (degrades to fused order), truncated to topK, and optionally
+ * by {@link RagReranker} (a valid empty selection means no relevant evidence and returns
+ * an empty result; disabled/timeout/invalid output degrades to fused order), truncated to topK, and optionally
  * expanded with Small-to-Big parent context.
  */
 @Service
@@ -269,8 +270,14 @@ public class KnowledgeService {
             hits.add(toHit(candidate, document));
         }
 
-        // Optional LLM rerank (falls back to fused order on any failure).
+        // Optional LLM rerank:
+        //   - valid selection -> reorder hits;
+        //   - valid empty selection ({"selected":[]}) -> no relevant evidence, return empty
+        //     hits without falling back to the fused order;
+        //   - disabled/timeout/exception/invalid output -> degraded, keep fused order.
         boolean reranked = false;
+        boolean rerankNoRelevant = false;
+        boolean rerankDegraded = false;
         List<String> rerankSelected = List.of();
         boolean rerankAttempted = false;
         String rerankError = null;
@@ -283,31 +290,47 @@ public class KnowledgeService {
             rerankAttempted = true;
             try {
                 Optional<List<String>> rerankOrder = reranker.rerank(userId, trimmedQuery, hits);
-                if (rerankOrder != null && rerankOrder.isPresent() && !rerankOrder.get().isEmpty()) {
+                if (rerankOrder == null || rerankOrder.isEmpty()) {
+                    rerankDegraded = true;
+                } else if (rerankOrder.get().isEmpty()) {
+                    rerankNoRelevant = true;
+                    reranked = true;
+                    rerankSelected = List.of();
+                    hits = List.of();
+                    log.info("[KNOWLEDGE-SEARCH] userId={} query='{}' no_relevant after rerank "
+                                    + "(valid empty selection), returning empty hits",
+                            userId, truncate(trimmedQuery, 50));
+                } else {
                     rerankSelected = List.copyOf(rerankOrder.get());
                     hits = applyRerankOrder(hits, rerankOrder.get());
                     reranked = true;
                 }
             } catch (Exception e) {
                 rerankError = e.getMessage();
+                rerankDegraded = true;
                 log.warn("[KNOWLEDGE-SEARCH] rerank failed, using fused order: {}", e.getMessage());
             }
         }
         if (rerankAttempted) {
             long rerankDuration = System.currentTimeMillis() - rerankStart;
+            String rerankOutcome = rerankDegraded ? "rerank_degraded"
+                    : (rerankNoRelevant ? "no_relevant" : "selected");
             if (traceRecorder != null) {
                 Map<String, Object> attrs = new LinkedHashMap<>();
                 attrs.put("candidateCount", rerankCandidateCount);
                 attrs.put("selectedIds", rerankSelected);
                 attrs.put("reranked", reranked);
+                attrs.put("noRelevant", rerankNoRelevant);
+                attrs.put("degraded", rerankDegraded);
+                attrs.put("outcome", rerankOutcome);
                 attrs.put("durationMs", rerankDuration);
                 if (rerankError != null) {
                     attrs.put("error", rerankError);
                 }
-                traceRecorder.record("rerank", "llm", reranked ? "ok" : "degraded",
+                traceRecorder.record("rerank", "llm", rerankDegraded ? "degraded" : "ok",
                         rerankDuration, attrs);
             }
-            if (!reranked && chatMetrics != null) {
+            if (rerankDegraded && chatMetrics != null) {
                 chatMetrics.recordRagRerankFallback();
             }
         }
@@ -322,11 +345,13 @@ public class KnowledgeService {
             hits = expandParents(hits, chunkById);
         }
 
-        String strategy = strategy(vectorHits, sparseHits);
+        String strategy = hits.isEmpty() ? "none" : strategy(vectorHits, sparseHits);
         log.info("[KNOWLEDGE-SEARCH] userId={} query='{}' strategy={} vectorHits={} sparseHits={} "
-                        + "candidates={} returned={} reranked={}",
+                        + "candidates={} returned={} reranked={} rerankOutcome={}",
                 userId, truncate(trimmedQuery, 50), strategy, vectorHits, sparseHits,
-                totalCandidates, hits.size(), reranked);
+                totalCandidates, hits.size(), reranked,
+                !rerankAttempted ? "not_attempted"
+                        : (rerankDegraded ? "rerank_degraded" : (rerankNoRelevant ? "no_relevant" : "selected")));
         KnowledgeSearchResult result = new KnowledgeSearchResult(hits, strategy, totalCandidates,
                 vectorHits, sparseHits, reranked, rerankSelected);
         recordSearchMetrics(result.isEmpty(), searchStart);

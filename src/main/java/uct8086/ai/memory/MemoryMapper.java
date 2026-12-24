@@ -39,6 +39,35 @@ public interface MemoryMapper extends BaseMapper<MemoryEntity> {
     List<MemoryEntity> searchByUserId(@Param("userId") Long userId, @Param("keyword") String keyword);
 
     /**
+     * Token-recall query: active rows for the given user matching ANY of the supplied
+     * tokens in content/category/kind (case-insensitive substring match).
+     *
+     * <p>Callers must pass already-sanitized tokens (character whitelist) with LIKE
+     * wildcards ({@code %}, {@code _}, {@code \}) escaped, and a bounded {@code limit} to
+     * keep the predicate and result set small.
+     */
+    @Select("""
+            <script>
+            SELECT * FROM harness_memory
+            WHERE user_id = #{userId}
+              AND status = 'active'
+              AND deleted_at IS NULL
+              AND (
+                <foreach collection="tokens" item="t" separator=" OR ">
+                  LOWER(content) LIKE CONCAT('%', LOWER(#{t}), '%')
+                  OR LOWER(category) LIKE CONCAT('%', LOWER(#{t}), '%')
+                  OR LOWER(COALESCE(kind, '')) LIKE CONCAT('%', LOWER(#{t}), '%')
+                </foreach>
+              )
+            ORDER BY created_at ASC
+            LIMIT #{limit}
+            </script>
+            """)
+    List<MemoryEntity> searchByTokens(@Param("userId") Long userId,
+                                      @Param("tokens") List<String> tokens,
+                                      @Param("limit") int limit);
+
+    /**
      * Active rows ordered by injection priority (verified first, then importance, then recency).
      */
     @Select("""

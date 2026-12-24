@@ -36,7 +36,10 @@
         │            失败或为空 → LIKE + 分词关键词回退（英文词 + 中文 bigram）
         ├─ RRF 融合（hybrid-enabled，rrf-k=60）→ chunkId 去重 → 按分数排序
         ├─ 回查 MySQL 文档真相源（二次权限/状态防御过滤）
-        ├─ 可选 LLM 精排 RagReranker（rerank-top-n、超时、候选 id 严格校验、失败降级）
+        ├─ 可选 LLM 精排 RagReranker（rerank-top-n、超时、候选 id 严格校验）
+        │    ├─ 有效选择 → 按 LLM 顺序重排
+        │    ├─ 有效空结果 {"selected":[]} → no_relevant，返回空（不回落 fused）
+        │    └─ 禁用/超时/异常/非法输出/无有效 id → rerank_degraded，回落 fused 顺序
         │    CostTracker.record(userId, "rag-rerank", usage)
         ├─ topK 截断（max-top-k=20）
         └─ 父块扩展（parent-chunk-enabled）→ KnowledgeHit / KnowledgeSearchResult
@@ -65,6 +68,26 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 `[KNOWLEDGE-INGEST]`、`[KNOWLEDGE-INDEX]`、`[KNOWLEDGE-SEARCH]`、`[KNOWLEDGE-DELETE]`、
 `[KNOWLEDGE-REINDEX]`、`[KNOWLEDGE-TOOL]`。日志 pattern 在原有格式中增加 `[%X{traceId:-}]`
 （请求 traceId，未设置时为 `-`），并同时写入 MySQL `harness_trace_event`（见第 10 节「可观测与 Trace」）。
+
+### 1.1 Rerank 空结果语义（有效空 vs 降级）
+
+`RagReranker.rerank(...)` 返回 `Optional<List<String>>`，区分三种结果：
+
+| 返回 | 语义 | `KnowledgeService` 行为 |
+|---|---|---|
+| `Optional.of([ids...])` | 有效选择 | 按 LLM 顺序重排，其余候选按融合顺序补足 |
+| `Optional.of(List.of())` | **有效空**（`no_relevant`）：JSON 结构合法且 `selected`/`results`/`chunks`/`hits`（或纯数组）为空数组，表示没有候选片段能回答问题 | **不回退 fused 顺序**，本次检索返回空结果（`hits=[]`、`strategy=none`、`reranked=true`、`rerankSelected=[]`），日志 `no_relevant after rerank`；`RagContextBuilder` 自然得到空 → `route=none` 不注入 |
+| `Optional.empty()` | **降级**（`rerank_degraded`）：配置禁用、LLM 超时/异常、非法 JSON、找不到数组、数组非空但所有 id 都不在候选集 | 保持原降级行为，回落 RRF 融合顺序 |
+
+- 提示词明确要求：候选片段能提供部分相关线索时尽量选出最相关的（最多 N 个），只有完全不相关/无法帮助回答时才返回空数组，不要轻易返回空；仍只输出严格 JSON。
+- 精排调用显式设置 `OpenAiChatOptions.model`（解析优先级：`uct8086.ai.rag.rerank-model`
+  → `uct8086.ai.model` → ChatModel 默认选项 → `spring.ai.openai.chat.options.model` /
+  `SPRING_AI_MODEL`），默认快速模型 `deepseek-flash`，避免 Spring AI 库默认
+  `gpt-5-mini` 覆盖主模型；无法解析模型时不发送请求，直接按降级（`Optional.empty()`）
+  回退融合顺序。默认 `rerank-timeout-ms=8000` 保持不变；flash 应快速返回有效选择或
+  有效空（`no_relevant`），超时仍按既有降级处理。
+- Trace：`rerank` 事件 `status=ok`（有效选择/有效空）或 `degraded`（降级），attributes 新增 `outcome`（`selected`/`no_relevant`/`rerank_degraded`）、`noRelevant`、`degraded`，并保留 `selectedIds`、`reranked`、`candidateCount`、`durationMs`、`error`。
+- 指标：只有 `rerank_degraded` 计入 `harness_rag_rerank_fallback_total`；`no_relevant` 不视为降级。
 
 ---
 
@@ -162,6 +185,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `rerank-llm-enabled` | `true` | 是否允许发起精排 LLM 调用 |
 | `rerank-top-n` | `4` | 精排优先选出的候选数（其余按融合顺序补足 topK） |
 | `rerank-timeout-ms` | `8000` | 精排超时（毫秒），超时降级融合顺序 |
+| `rerank-model` | `deepseek-flash` | 精排快速模型（`${RAG_RERANK_MODEL:deepseek-flash}`）；空 = 回退主模型；切换 provider 时需配置该 provider 支持的模型 |
 | `rerank-cost-session` | `rag-rerank` | 精排记账伪会话 |
 | `chunk-size` | `800` | 子块字符大小 |
 | `chunk-overlap` | `120` | 相邻子块重叠字符数 |
@@ -432,7 +456,8 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
 | ingest 返回 `success=false, status=failed`，error 提示向量索引失败 | MySQL 文档/分块已保存；检查 pgvector/Ollama 可用性后调用 `POST /api/knowledge/documents/{id}/reindex` |
 | 搜索无结果 | 检查 `status=active`、`visibility`/owner、`collection` 过滤；查看日志 `[KNOWLEDGE-SEARCH]` 的 vectorHits/sparseHits；若 FULLTEXT 报错会看到 `[KNOWLEDGE-SEARCH] FULLTEXT recall failed, falling back to LIKE` |
 | 向量检索不可用 | `knowledgeVectorStore` Bean 缺失或 PG 不可用：向量召回返回空并降级稀疏召回（FULLTEXT/LIKE）；ingest 会标记 failed，应用不崩溃（但 PG 启动失败仍会阻断启动，与现有 `pgVectorStore` 行为一致） |
-| 精排很慢/失败 | 查看 `[RAG-RERANK]` 日志；超时/非法 JSON/编造 chunkId 均自动降级为 RRF 融合顺序，可通过 `rerank-enabled=false` 或 `rerank-timeout-ms` 调整 |
+| 精排很慢/失败 | 查看 `[RAG-RERANK]` 日志（已带 `model=`）；超时/异常/非法 JSON/所有 chunkId 无效均自动降级为 RRF 融合顺序（trace `rerank` outcome=`rerank_degraded`），可通过 `rerank-enabled=false` 或 `rerank-timeout-ms` 调整；默认 `rerank-model=deepseek-flash`（快速模型），若 provider 不支持该模型（或出现 `400 ... passed gpt-5-mini` 说明未解析到模型），请覆盖 `RAG_RERANK_MODEL` 或设空回退主模型 |
+| 精排后无结果（不注入） | `{"selected":[]}` 是**有效空**（outcome=`no_relevant`，日志 `no_relevant after rerank`）：表示候选均不相关，`KnowledgeService` 返回空、`RagContextBuilder` route=none 不注入，属于预期行为而非故障；若希望更宽松可调整提示词或关闭精排（`rerank-enabled=false` 走融合顺序） |
 | 注入内容太长/太短 | 调整 `inject-max-chars`（默认 4000）与 `inject-top-k`（默认 4）；日志 `[RAG-ROUTE]` 输出 route/strategy/injected/chars/tokens |
 | 工具没出现 | 确认 `uct8086.ai.rag.enabled=true` 且 `uct8086.ai.rag.tools-enabled=true`；启动日志 `knowledgeTools: true` |
 | consumed 去重异常 | Redis 不可用时工具仍正常返回（`[KNOWLEDGE-TOOL]` debug 日志），可通过 `consumed-dedup-enabled=false` 关闭 |
@@ -610,7 +635,7 @@ warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]
 |---|---|---|
 | `request.start` | `AgentEngine` 同步/流式请求开始 | `rawQuery`、`scope`、`sessionId` |
 | `request.complete` | 同步/流式结束（成功/异常/澄清/取消） | `rawQuery`、`resolvedQuery`、`scope`、`sessionId`、`turns`、`toolCallCount`、`inputTokens`、`outputTokens`、`cost`、`answerPreview`、`status`、`error`（`clarification=true`/`clarifyReason` 可选）、`durationMs` |
-| `query_rewrite` | 多轮改写返回后 | `rawQuery`、`resolvedQuery`、`rewritten`、`needsClarify`、`elapsedMs` |
+| `query_rewrite` | 多轮理解/改写返回后 | `rawQuery`、`resolvedQuery`、`retrievalQuery`、`rewritten`、`needsClarify`、`source`（`LLM`/`FAST_STANDALONE`/`PASSTHROUGH`）、`model`、`confidence`、`degraded`、`errorReason`、`slots`、`elapsedMs` |
 | `skill_route` | `SkillRouter` 路由/降级/跳过 | `mode`、`skillCount`、`selectedSkills`、`chars`、`reason`/`error` |
 | `memory_retrieve` | `MemoryContextBuilder` 构建/降级/跳过 | `candidateCount`、`injectedIds`、`chars`、`estimatedTokens`、`reason`/`error` |
 | `rag_route` | `RagContextBuilder` 路由决策 | `route`（`wiki`/`classic`/`none`）、`reason`（`wiki_hit`/`not_synthesis`/`no_wiki_hit`/`wiki_error`/`no_hits`/`disabled` 等）、`wikiFirst`、`wikiIds`（wiki 时）、`query` |
@@ -618,7 +643,7 @@ warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]
 | `vector_recall` | `KnowledgeService` 向量召回 | `topK`、`threshold`、`vectorHits`、`candidateIds`、`durationMs`、`reason`/`error` |
 | `sparse_recall` | `KnowledgeService` 稀疏召回（FULLTEXT/LIKE） | `topK`、`sparseHits`、`candidateIds`、`source`（`fulltext`/`like`/`none`/`skipped`）、`durationMs`、`error` |
 | `fusion` | RRF 融合排序 | `vectorHits`、`sparseHits`、`fusedCount`、`rrfK`、`hybridEnabled`、`strategy`、`candidateIds`、`durationMs` |
-| `rerank` | LLM 精排尝试 | `candidateCount`、`selectedIds`、`reranked`、`durationMs`、`error` |
+| `rerank` | LLM 精排尝试 | `candidateCount`、`selectedIds`、`reranked`、`outcome`（`selected`/`no_relevant`/`rerank_degraded`）、`noRelevant`、`degraded`、`durationMs`、`error` |
 | `context_build` | 注入块构建 | `citationCount`、`injectedChunkIds`、`chars`、`estimatedTokens`、`durationMs` |
 | `llm_call` | Agent 主模型调用（同步/流式） | `model`（非空，来自 Spring AI 配置/覆盖或 fallback `unknown`）、`mode`（`sync`/`stream`）、`inputTokens`、`outputTokens`、`cost`、`durationMs`、`status`、`error` |
 | `knowledge_ingest` | ingest 成功/重复/失败/校验失败 | `documentId`、`title`、`collection`、`visibility`、`chars`、`chunks`、`contentHash`、`dedupe`、`status`、`error`、`durationMs` |
@@ -707,4 +732,4 @@ LIMIT 200;
 - `observability/TraceFilterTest`（`X-Trace-Id` 读取/生成/回写、请求后清理）。
 - 主链路测试断言 stage 事件：`KnowledgeIngestServiceTest`（`knowledge_ingest`/`knowledge_delete`/`knowledge_reindex`）、`KnowledgeServiceTest`（`vector_recall`/`sparse_recall`/`fusion`/`rerank`）、`RagContextBuilderTest`（`rag_route`/`rag_retrieve`/`context_build`）、`KnowledgeToolsTest`（`knowledge_tool.search`/`knowledge_tool.read`）、`AgentEngineRagTest`（`request.start`/`query_rewrite`/`skill_route`/`memory_retrieve`/`llm_call`/`request.complete`）、`HarnessControllerTraceTest`（trace 查询 API 权限/过滤/校验）。
 - Trace 上下文/统计保证：`TraceContextToolCallbackTest` 与 `AgentEngineToolTraceTest`（工具在另一线程/脏上下文执行时继承父 trace/MDC、工具内 `TraceRecorder` 事件同 trace/user/session、执行后恢复/清理与异常清理、工具调用计数）、`AgentEngineStreamStatsTest`（流式 `turns`/`toolCallCount` 写入 `request.complete` 与 `ChatMetrics`，错误路径保留计数）、`AgentEngineTraceModelTest`（`llm_call.attributes.model` 同步/流式/错误路径非空且等于配置值）。
-- 查询改写：`HybridQueryRewriterTest`（空 state/无历史/无依赖信号的独立完整问题跳过 LLM 快路径与依赖信号判断）、`LlmBasedRewriterTest`（LLM 超时/异常/非法 JSON 降级为规则结果）、`HarnessPropertiesTest`（`rewrite-timeout-ms` 默认值与绑定）。
+- 对话理解 / 查询改写：`QueryNormalizerTest`、`UnderstandingValidatorTest`、`ConversationStateMergerTest`、`LlmConversationUnderstanderTest`（mock ChatModel：合法/围栏/非法 JSON/超时/异常/字段缺失）、`ConversationUnderstandingServiceTest`（FAST_STANDALONE/多轮主体继承/PASSTHROUGH 补 subject/低置信/澄清守卫/未知领域词）、`QueryRewriteServiceTest`、`AgentEngineConversationTest`（retrievalQuery 接 Memory/RAG、prompt 用 resolvedQuery、trace attrs）、`HarnessPropertiesTest`（`conversation.*` 默认值与绑定；旧 `rewrite-*` 兼容绑定），详见 [conversation.md](./conversation.md)。

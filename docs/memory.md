@@ -18,8 +18,8 @@
   Agent loop           │ AgentEngine.buildSystemPrompt               │
   (system prompt) ───► │   └─ appendMemories                         │
                        │        └─ MemoryContextBuilder.build(...)   │
-                       │             ├─ MemoryService.listActive     │  pinned: verified / importance>=4
-                       │             ├─ MemoryService.search         │  hybrid: pgvector → keyword fallback
+                       │             ├─ MemoryService.search         │  relevance-first: 向量 + 关键词 token 合并
+                       │             ├─ MemoryService.listActive     │  pinned 补充: verified / importance>=4
                        │             └─ 硬字符预算 + 安全声明 + (未验证) 标记
                        └─────────────────────────────────────────────┘
 
@@ -135,7 +135,12 @@
 - `restore(userId, id, ...)`：恢复 active、清 `deleted_at/valid_to`、history `restore`、重建向量；返回恢复后的条目。
 - `supersede(userId, oldId, newEntry, ...)`：旧行 `superseded` + `valid_to`，新行 `supersedes_id=oldId`，分别写 history，更新向量（删旧、建新）；不静默覆盖冲突。
 - `mergeDuplicate(userId, keeperId, duplicateId, ...)`：供维护任务使用，重复行 `superseded` + history `merge` + 删向量。
-- `search(userId, query, options)`：`MemorySearchOptions(topK, category, kind)` → 先向量检索（若启用且 pgvector 可用），不足 topK 时用 MySQL 关键词检索补足；过滤 active/scope/category/kind；按 `verified desc → importance desc → updatedAt desc → createdAt desc` 排序并截断 topK；返回 `MemorySearchResult(entries, strategy, totalCandidates)`，`strategy ∈ vector|keyword|hybrid|none`；对命中条目 best-effort `incrementAccess`。
+- `search(userId, query, options)`：`MemorySearchOptions(topK, category, kind)`，**相关性优先**：
+  - **关键词抽取**（`extractQueryTokens`）：英文/数字按 `[a-z0-9_.-]` 取长度≥2 且含字母/数字的 token（纯标点丢弃、长度截断 32）；中文按连续 CJK 串生成重叠 **2-gram**（去重；单字 CJK 保留该字）；**提取阶段过滤泛词/口语停用词**（`QUERY_STOPWORDS`，如 `公司`、`目前`、`现在`、`请问`、`一下`、`怎么`、`什么`、`多少`、`有几`、`几天`、`这个`、`那个`、`是否`、`还是`、`可以`、`我想`、`我在`、`的` 及英文常见停用词 `the/is/what/how/many...`），停用词不参与关键词召回与加分，也不从 query 中删字（`resolvedQuery` 不变）；`Data`/`部门` 等一般词保留但不额外加权；按出现顺序最多保留 16 个有效 token，避免用 `LIKE '%整句%'` 匹配中文。
+  - **向量召回**：若启用且 pgvector 可用，`candidateK = min(100, max(topK*3, topK+8))`，`MemoryVectorService` 内部 `fetchTopK` 上限 100；
+  - **关键词召回**：**始终合并**（不再只在 `vectorHits < topK` 时查询），调用 `MemoryMapper.searchByTokens(userId, tokens, limit)`：`status='active' AND deleted_at IS NULL AND user_id=#{userId}`，`LOWER(content/category/kind) LIKE CONCAT('%', LOWER(#{t}), '%')` 任一匹配，`LIMIT min(200, max(topK*8, 50))`；token 先经字符白名单过滤（仅字母/数字/CJK/`._-`），并对 `_`/`%`/`\` 做 LIKE 通配符转义；Java 侧统计每个条目命中的 token 数。
+  - **综合分排序**：`score = keywordScore * 0.5 + vectorRankScore + priorityBoost`，其中 `keywordScore` = 命中有效 token 数（停用词已过滤），`vectorRankScore = 1/(60 + vectorRank)`（无向量 rank 为 0），`priorityBoost = verified(+0.15) + importance*0.03 + user_stated(+0.05) + recency(0~0.05，30 天半衰)`；按 `score desc` 排序，同分才用 `verified desc → importance desc → updatedAt desc → createdAt desc → id`（`priorityComparator`）兜底；截断 topK。像「公司病假有几天？」只靠 `病假` 等有效 token 加分，不会因为「公司」命中「用户在某公司 Data 部门工作…」这类泛化记忆。
+  - 返回 `MemorySearchResult(entries, strategy, totalCandidates)`，`strategy ∈ vector|keyword|hybrid|none`（向量与关键词都贡献即 hybrid）；对命中条目 best-effort `incrementAccess`；`[MEMORY-SEARCH]` INFO 日志输出 strategy/tokens/vectorHits/keywordHits/candidates/returned，DEBUG 输出 returned ids/score。
 - `searchKeyword` / `listActive` / `getHistory` 供旧 API/上下文构建/历史 API 使用。
 - 旧 `MemoryStore`/`MySqlMemoryStore` 保留兼容；`delete/clear` 现在会同步删除向量；`getAll/getByCategory/search` 只返回 active 行。
 
@@ -143,16 +148,16 @@
 
 - `index(userId, entry)`：Document id = memory id（更新即覆盖），metadata 含 `type=memory/userId/memoryId/category/kind/status/scopeType/scopeId`；pgvector 不可用/异常仅 warn。
 - `delete(userId, memoryId)`：调用 `VectorStore.delete(List.of(memoryId))`，失败降级不抛错。
-- `search(userId, query, topK)`：代码层过滤 `type=memory`、`userId`、`status=active`（缺省按旧文档兼容）、user scope，再**从 MySQL 回查完整 `MemoryEntry`**（修复之前 `createdAt/updatedAt` 恒为 null；孤儿向量/已删除/跨用户行被丢弃）；MySQL 未配置时回退 metadata。
+- `search(userId, query, topK)`：代码层过滤 `type=memory`、`userId`、`status=active`（缺省按旧文档兼容）、user scope，再**从 MySQL 回查完整 `MemoryEntry`**（修复之前 `createdAt/updatedAt` 恒为 null；孤儿向量/已删除/跨用户行被丢弃）；MySQL 未配置时回退 metadata；pgvector 单次抓取量 `fetchTopK = min(100, max(topK*5, 20))` 有上限保护。
 
 ### 4.5 `MemoryContextBuilder`（注入块）
 
 `build(userId, query[, maxChars]) → MemoryContext(text, injectedIds, estimatedTokens, totalCandidates)`：
 
-1. **pinned**：`listActive` 中 `verified` 或 `importance >= 4` 的条目，按 verified → importance → updatedAt 排序，最多 `min(3, injectTopK)` 条；
-2. **relevant**：`MemoryService.search(userId, query, topK=injectTopK)` 的相关条目；
-3. **去重**：按 id，pinned 优先；
-4. **预算**：硬上限 `inject-max-chars`，按优先级追加；放不下的高优先级条目可截断内容（`…`）后停止，低优先级条目不注入；
+1. **relevant**：`MemoryService.search(userId, query, topK=injectTopK)` 的相关条目（相关性优先排序）先入候选；
+2. **pinned**：`listActive` 中 `verified` 或 `importance >= 4` 的条目，按 verified → importance → updatedAt 排序，最多 `min(3, injectTopK)` 条，作为补充追加；
+3. **总数上限 / 顺序与去重**：**相关记忆优先**（search 返回顺序先进入候选），pinned 作为补充排在后面，按 id 去重；**总注入条数不超过 `min(可用, injectTopK)`（默认 8，即 relevant + pinned 合计 ≤ `injectTopK`）**：相关结果已够 `injectTopK` 条时不再追加 pinned，相关较少时由 pinned 补足（pinned 仍最多 `MAX_PINNED=3` 条），不会挤掉高相关记忆、也不会注 11 条无关记忆稀释 prompt；
+4. **预算**：硬上限 `inject-max-chars`，按最终候选顺序（相关 → pinned）追加；放不下的条目可截断内容（`…`）后停止，后续低优先级条目不注入；
 5. **可选索引**：若有候选未注入且预算允许，追加 `- 记忆索引: category/kind xN, ...`；
 6. **安全包裹**：固定输出
 
@@ -164,7 +169,7 @@
 ```
 
 - 含疑似秘密的遗留行（写安全过滤之前的旧数据）会被跳过；`estimatedTokens = max(1, chars/2)`（与 AgentEngine 现有估算一致）。
-- `AgentEngine.buildSystemPrompt` 的 `appendMemories` 改为调用它；保留 `[MEMORY-INJECT]` 日志；RAG 注入逻辑不变。
+- `AgentEngine.buildSystemPrompt` 的 `appendMemories` 改为调用它；保留 `[MEMORY-INJECT]` 日志（输出注入条数、候选数、`(relevant=, pinned=)` 加载数量与注入 ids，便于核对总注入 ≤ `injectTopK`）；RAG 注入逻辑不变。
 
 ### 4.6 记忆工具（`MemorySaveTool` / `MemorySearchTool` / `MemoryForgetTool`）
 
@@ -202,7 +207,7 @@
 | `enabled` | `true` | 记忆总开关（注入/整理/维护） |
 | `tools-enabled` | `true` | 是否注册 memory_save/search/forget 工具 |
 | `inject-max-chars` | `3500` | 注入 system prompt 的记忆块硬字符预算 |
-| `inject-top-k` | `8` | 上下文构建请求的相关记忆条数 |
+| `inject-top-k` | `8` | 上下文注入的**总条数上限**（relevant + pinned 合计；相关优先，pinned 最多 3 条只做补充） |
 | `search-top-k` | `5` | `memory_search`/`MemoryService.search` 默认 topK |
 | `tool-search-max-top-k` | `20` | 模型传入 `topK` 的上限 |
 | `default-importance` | `3` | 未提供 importance 时的默认值 |
@@ -255,8 +260,8 @@ v1 暂未接入 Micrometer 指标（设计标注可选），也暂未提供注�
 | 测试类 | 覆盖点 |
 |---|---|
 | `MemorySanitizerTest` | 规范化/空白折叠、SHA-256 稳定性、常见密钥/高熵串判定、正常文本放行、空/秘密拒绝 |
-| `MemoryServiceTest` | 新增规范化+history+向量、显式 id 更新、hash 去重合并、秘密拒绝、跨用户拒绝、forget 软删+history+删向量、restore、supersede、mergeDuplicate、向量→关键词回落与混合检索、过滤/排序/topK、access 计数、history 映射 |
-| `MemoryContextBuilderTest` | 空记忆/禁用、pinned+relevant 合并去重、安全声明、未验证标记、硬预算截断与优先级、verified 排序、遗留秘密跳过、预算不足以放安全声明 |
+| `MemoryServiceTest` | 新增规范化+history+向量、显式 id 更新、hash 去重合并、秘密拒绝、跨用户拒绝、forget 软删+history+删向量、restore、supersede、mergeDuplicate、向量+关键词始终合并与混合检索、**相关性优先排序（低 importance 新记忆不被高 priority 无关记忆挤出 topK）**、**泛词停用词过滤（`公司病假有几天？` 不含 `公司/有几/几天`；仅含「某公司 Data 部门」的记忆不会因 `公司` 命中关键词）**、**星巴克病假记忆排在向量召回的泛化旧记忆之前**、中文 bigram/英文 token 抽取与 LIKE 转义、过滤/排序/topK、access 计数、history 映射 |
+| `MemoryContextBuilderTest` | 空记忆/禁用、pinned+relevant 合并去重、**相关记忆先于 pinned 注入**、**预算紧张时相关优先于 pinned**、**总注入 ≤ injectTopK（relevant=8 时不追加 pinned；relevant 少时 pinned 补足但合计不超过上限）**、**pinned 仍最多 3 条**、安全声明、未验证标记、硬预算截断与优先级、verified 排序、遗留秘密跳过、预算不足以放安全声明 |
 | `MemoryConsolidationServiceTest` | 锁拿不到跳过、< min 消息跳过、正常 JSON 解析+保存参数+水位线推进+锁释放、非法 JSON/LLM 异常降级、批内规范化去重计数、秘密拒绝、transcript 截断且水位线停在最后纳入消息、Redis 锁异常降级、usage 经 CostTracker 记录 |
 | `MemoryToolsTest` | userId 从 session 上下文解析并忽略模型传参、secret 拒绝、参数/kind 校验、importance 截断、topic→category 回退、search topK 上限/默认值/输出格式、forget 按 id/按 fact（唯一/精确/歧义）、无会话错误 |
 | `MemoryVectorServiceTest` | 索引 metadata、向量结果按 type/user/status/scope 过滤并回查 MySQL、跨用户/已删除/孤儿丢弃、空白/不可用降级、删除容错、异常降级 |
@@ -270,7 +275,7 @@ mvn -q -DskipTests compile
 mvn -q test
 ```
 
-（在隔离 worktree `C:\Workspace\java-harness\java-memory-analysis` 下已执行并通过：72 个测试，0 failures / 0 errors。）
+（主工作区全量 `mvn -q test` 已执行并通过：437 个测试，0 failures / 0 errors。）
 
 ## 9. 与设计依据的对应关系
 
@@ -292,7 +297,7 @@ mvn -q test
 - `scope_type=session/project/agent` 的读写策略与跨 scope 提升审批；当前 v1 固定 user scope。
 - 独立 `topic` 列或 topic wiki 摘要页（当前 `memory_save` 的 `topic` 参数回退映射到 `category`）。
 - 合规硬删除/purge、历史中的敏感内容清理与 tombstone。
-- MySQL FULLTEXT(ngram) 检索（当前为 LIKE + 向量混合）；按数据量再评估 embedding 列/rerank。
+- MySQL FULLTEXT(ngram) 检索（当前为 token LIKE + 向量混合）；按数据量再评估 embedding 列/rerank。
 - Prometheus 指标（注入 tokens、检索延迟、命中率、consolidation cost）与评测集（有/无记忆对照）。
 - 前端历史/恢复 UI；管理端批量清理 API。
 - 定期校验/重建 pgvector 索引（`MemoryVectorService` 删除依赖 Document id 与 memory id 一致；若向量库不可用，删除会降级并留下可被回查过滤的孤儿向量）。

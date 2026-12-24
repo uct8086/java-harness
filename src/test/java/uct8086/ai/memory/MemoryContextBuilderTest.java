@@ -94,7 +94,7 @@ class MemoryContextBuilderTest {
         MemoryEntry low = entry("low", "general", "fact", 1, false, "L".repeat(200));
         when(memoryService.listActive(7L)).thenReturn(List.of(low, high));
         when(memoryService.search(eq(7L), eq("query"), any(MemorySearchOptions.class)))
-                .thenReturn(new MemorySearchResult(List.of(low, high), "keyword", 2));
+                .thenReturn(new MemorySearchResult(List.of(high, low), "keyword", 2));
 
         MemoryContext context = builder.build(7L, "query", 150);
 
@@ -103,6 +103,36 @@ class MemoryContextBuilderTest {
         assertThat(context.text()).contains("Always answer in Chinese.");
         assertThat(context.text()).doesNotContain("LLLL");
         assertThat(context.totalCandidates()).isEqualTo(2);
+    }
+
+    @Test
+    void injectsRelevantMemoriesBeforePinnedAndStillIncludesPinnedAsSupplement() {
+        MemoryEntry pinned = entry("pinned", "preference", "rule", 5, true, "Always answer in Chinese.");
+        MemoryEntry relevant = entry("relevant", "profile", "fact", 3, false, "星巴克年假是12.5天。");
+        when(memoryService.listActive(7L)).thenReturn(List.of(pinned));
+        when(memoryService.search(eq(7L), eq("星巴克年假"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(List.of(relevant), "hybrid", 1));
+
+        MemoryContext context = builder.build(7L, "星巴克年假", 3500);
+
+        assertThat(context.injectedIds()).containsExactly("relevant", "pinned");
+        assertThat(context.text().indexOf("星巴克年假是12.5天。"))
+                .isLessThan(context.text().indexOf("Always answer in Chinese."));
+    }
+
+    @Test
+    void tightBudgetPrefersRelevantMemoryOverPinned() {
+        MemoryEntry pinned = entry("pinned", "preference", "rule", 5, true, "P".repeat(120));
+        MemoryEntry relevant = entry("relevant", "profile", "fact", 2, false, "Star fact.");
+        when(memoryService.listActive(7L)).thenReturn(List.of(pinned));
+        when(memoryService.search(eq(7L), eq("q"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(List.of(relevant), "keyword", 1));
+
+        MemoryContext context = builder.build(7L, "q", 160);
+
+        assertThat(context.injectedIds()).containsExactly("relevant");
+        assertThat(context.text()).contains("Star fact.");
+        assertThat(context.text()).doesNotContain("PPPP");
     }
 
     @Test
@@ -147,5 +177,76 @@ class MemoryContextBuilderTest {
         MemoryContext context = builder.build(7L, "q", 10);
 
         assertThat(context.isEmpty()).isTrue();
+    }
+
+    @Test
+    void relevantMemoriesFillingInjectTopKSkipPinnedSupplement() {
+        List<MemoryEntry> relevant = new java.util.ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            relevant.add(entry("rel-" + i, "profile", "fact", 2, false,
+                    "Relevant memory number " + i));
+        }
+        MemoryEntry pinned = entry("pinned", "preference", "rule", 5, true,
+                "Always answer in Chinese.");
+        when(memoryService.listActive(7L)).thenReturn(List.of(pinned));
+        when(memoryService.search(eq(7L), eq("q"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(relevant, "hybrid", 8));
+
+        MemoryContext context = builder.build(7L, "q", 3500);
+
+        assertThat(context.injectedIds()).hasSize(8)
+                .containsExactly("rel-0", "rel-1", "rel-2", "rel-3",
+                        "rel-4", "rel-5", "rel-6", "rel-7")
+                .doesNotContain("pinned");
+        assertThat(context.injectedIds().size())
+                .isLessThanOrEqualTo(properties.getMemory().getInjectTopK());
+        assertThat(context.text()).doesNotContain("Always answer in Chinese.");
+        assertThat(context.totalCandidates()).isEqualTo(8);
+    }
+
+    @Test
+    void pinnedSupplementsRelevantButTotalStaysWithinInjectTopK() {
+        MemoryEntry rel1 = entry("rel-1", "profile", "fact", 2, false, "Star leave fact.");
+        MemoryEntry rel2 = entry("rel-2", "profile", "fact", 2, false, "Star sick fact.");
+        MemoryEntry pin1 = entry("pin-1", "preference", "rule", 5, true, "Pinned rule one.");
+        MemoryEntry pin2 = entry("pin-2", "general", "fact", 5, false, "Pinned fact two.");
+        MemoryEntry pin3 = entry("pin-3", "general", "fact", 4, false, "Pinned fact three.");
+        when(memoryService.listActive(7L)).thenReturn(List.of(pin3, pin2, pin1));
+        when(memoryService.search(eq(7L), eq("q"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(List.of(rel1, rel2), "keyword", 2));
+        properties.getMemory().setInjectTopK(4);
+
+        MemoryContext context = builder.build(7L, "q", 3500);
+
+        // 2 relevant + at most 2 pinned to stay within injectTopK=4, relevant first.
+        assertThat(context.injectedIds()).hasSize(4);
+        assertThat(context.injectedIds().subList(0, 2)).containsExactly("rel-1", "rel-2");
+        assertThat(context.injectedIds().subList(2, 4)).containsExactly("pin-1", "pin-2");
+        assertThat(context.injectedIds()).doesNotContain("pin-3");
+        assertThat(context.text().indexOf("Star leave fact."))
+                .isLessThan(context.text().indexOf("Pinned rule one."));
+    }
+
+    @Test
+    void pinnedCapRemainsThreeWhenRelevantIsSmall() {
+        MemoryEntry rel1 = entry("rel-1", "profile", "fact", 2, false, "Star leave fact.");
+        MemoryEntry rel2 = entry("rel-2", "profile", "fact", 2, false, "Star sick fact.");
+        List<MemoryEntry> pinned = List.of(
+                entry("pin-1", "preference", "rule", 5, true, "Pinned one."),
+                entry("pin-2", "general", "fact", 5, false, "Pinned two."),
+                entry("pin-3", "general", "fact", 4, false, "Pinned three."),
+                entry("pin-4", "general", "fact", 4, false, "Pinned four."));
+        when(memoryService.listActive(7L)).thenReturn(pinned);
+        when(memoryService.search(eq(7L), eq("q"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(List.of(rel1, rel2), "keyword", 2));
+
+        MemoryContext context = builder.build(7L, "q", 3500);
+
+        // 2 relevant + at most MAX_PINNED=3 pinned (4 available).
+        assertThat(context.injectedIds()).hasSize(5);
+        assertThat(context.injectedIds().subList(0, 2)).containsExactly("rel-1", "rel-2");
+        assertThat(context.injectedIds().subList(2, 5)).allMatch(id -> id.startsWith("pin-"));
+        assertThat(context.injectedIds().size())
+                .isLessThanOrEqualTo(properties.getMemory().getInjectTopK());
     }
 }

@@ -219,4 +219,25 @@ class RagContextBuilderTest {
         verify(traceRecorder).record(eq("rag_retrieve"), any(), eq("error"), anyLong(), anyMap());
         verify(traceRecorder, never()).record(eq("context_build"), any(), any(), anyLong(), anyMap());
     }
+
+    @Test
+    void emptyResultAfterRerankRoutesNoneAndDoesNotInject() {
+        when(knowledgeService.search(eq(7L), eq("星巴克年假"), any(KnowledgeSearchOptions.class)))
+                .thenReturn(new KnowledgeSearchResult(List.of(), "none", 2, 1, 1, true, List.of()));
+
+        RagContext context = builder.build(7L, "星巴克年假");
+
+        assertThat(context.isEmpty()).isTrue();
+        assertThat(context.text()).isEmpty();
+        assertThat(context.route()).isEqualTo("none");
+        verify(traceRecorder).record(eq("rag_route"), any(), eq("ok"), anyLong(), anyMap());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<java.util.Map<String, Object>> captor =
+                ArgumentCaptor.forClass(java.util.Map.class);
+        verify(traceRecorder).record(eq("rag_retrieve"), any(), eq("skipped"), anyLong(),
+                captor.capture());
+        assertThat(captor.getValue())
+                .containsEntry("rerankSelected", List.of())
+                .containsEntry("injectedChunkIds", List.of());
+    }
 }

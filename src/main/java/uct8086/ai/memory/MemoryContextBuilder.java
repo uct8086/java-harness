@@ -14,14 +14,19 @@ import java.util.Map;
 /**
  * Builds the budget-bounded, safety-wrapped memory block injected into the system prompt.
  *
- * <p>Composition (v1):
+ * <p>Composition (relevance-first):
  * <ol>
- *   <li>pinned candidates: verified or high-importance active memories (small, always-present index);</li>
- *   <li>query-relevant candidates from {@link MemoryService#search} (hybrid vector/keyword);</li>
+ *   <li>query-relevant candidates from {@link MemoryService#search} (relevance-first hybrid
+ *       vector + keyword ranking) come first so they get the budget;</li>
+ *   <li>pinned candidates (verified or high-importance active memories, at most 3) are added
+ *       afterwards as a supplement and never displace higher-relevance entries;</li>
+ *   <li>the total number of injected entries never exceeds {@code inject-top-k} (default 8):
+ *       relevant entries come first, pinned entries only fill remaining slots (no pinned entry
+ *       is appended once relevant results already reach the limit);</li>
  *   <li>an optional compact category/kind index when there are more candidates than fit.</li>
  * </ol>
  * Hard budget: output text never exceeds {@code maxChars}. Priority order:
- * verified + high importance &gt; relevant &gt; recent. Secrets in legacy rows are skipped.
+ * relevant &gt; pinned (verified + high importance) &gt; recent. Secrets in legacy rows are skipped.
  */
 @Component
 public class MemoryContextBuilder {
@@ -64,18 +69,26 @@ public class MemoryContextBuilder {
             return MemoryContext.empty();
         }
 
-        List<MemoryEntry> pinned = loadPinned(userId);
         List<MemoryEntry> relevant = loadRelevant(userId, query);
+        List<MemoryEntry> pinned = loadPinned(userId);
+        int injectTopK = Math.max(1, properties.getMemory().getInjectTopK());
 
-        // Deduplicate by id, pinned first, then relevant; priority-aware candidate map.
+        // Relevant memories first (so pinned entries never consume their budget), then pinned
+        // ones as a supplement; deduplicate by id and cap the total at injectTopK.
         Map<String, MemoryEntry> candidates = new LinkedHashMap<>();
-        for (MemoryEntry entry : pinned) {
-            if (isUsable(entry)) {
+        for (MemoryEntry entry : relevant) {
+            if (candidates.size() >= injectTopK) {
+                break;
+            }
+            if (isUsable(entry) && !candidates.containsKey(entry.id())) {
                 candidates.putIfAbsent(entry.id(), entry);
             }
         }
-        for (MemoryEntry entry : relevant) {
-            if (isUsable(entry)) {
+        for (MemoryEntry entry : pinned) {
+            if (candidates.size() >= injectTopK) {
+                break;
+            }
+            if (isUsable(entry) && !candidates.containsKey(entry.id())) {
                 candidates.putIfAbsent(entry.id(), entry);
             }
         }
@@ -136,8 +149,10 @@ public class MemoryContextBuilder {
             text = text.substring(0, budget);
         }
         int estimatedTokens = text.isEmpty() ? 0 : Math.max(1, text.length() / 2);
-        log.info("[MEMORY-INJECT] userId={} 注入 {} 条记忆 / 候选 {} 条, {} chars, 估算 {} tokens",
-                userId, injectedIds.size(), totalCandidates, text.length(), estimatedTokens);
+        log.info("[MEMORY-INJECT] userId={} 注入 {} 条记忆 / 候选 {} 条 (relevant={}, pinned={}), "
+                        + "ids={}, {} chars, 估算 {} tokens",
+                userId, injectedIds.size(), totalCandidates, relevant.size(), pinned.size(),
+                injectedIds, text.length(), estimatedTokens);
         return new MemoryContext(text, injectedIds, estimatedTokens, totalCandidates);
     }
 

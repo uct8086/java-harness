@@ -7,15 +7,21 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import uct8086.ai.core.config.HarnessProperties;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Orchestration facade for long-term memory writes/reads.
@@ -27,7 +33,8 @@ import java.util.UUID;
  *   <li>write append-only {@code harness_memory_history} rows for every mutation,</li>
  *   <li>soft-delete / restore / supersede / merge instead of silent overwrite,</li>
  *   <li>keep the optional pgvector index in sync (failures degrade gracefully),</li>
- *   <li>hybrid retrieval (vector first, MySQL keyword fallback) hydrated from MySQL.</li>
+ *   <li>relevance-first hybrid retrieval (vector recall always merged with MySQL token
+ *       keyword recall) hydrated from MySQL.</li>
  * </ul>
  *
  * <p>Legacy {@link MemoryStore} methods remain available for old callers; new code should use
@@ -45,6 +52,52 @@ public class MemoryService {
     public static final String ACTOR_ADMIN = "admin";
 
     private static final int MAX_SEARCH_TOP_K = 100;
+    private static final int MAX_QUERY_TOKENS = 16;
+    private static final int MAX_TOKEN_LENGTH = 32;
+    private static final int MAX_KEYWORD_CANDIDATES = 200;
+
+    /** Relevance-first scoring weights; priority terms are deliberately small boosts. */
+    static final double KEYWORD_SCORE_WEIGHT = 0.5;
+    static final double VECTOR_RRF_K = 60.0;
+    static final double VERIFIED_BOOST = 0.15;
+    static final double IMPORTANCE_BOOST = 0.03;
+    static final double USER_STATED_BOOST = 0.05;
+    static final double RECENCY_BOOST_MAX = 0.05;
+    private static final double RECENCY_HALF_LIFE_DAYS = 30.0;
+
+    private static final Pattern QUERY_TOKEN_RUN =
+            Pattern.compile("[a-z0-9_.-]+|[\\u4e00-\\u9fff]+");
+
+    /**
+     * Generic/conversational stopwords filtered out during query token extraction.
+     * They must never contribute keyword relevance (e.g. {@code 公司} would otherwise
+     * recall any memory that merely mentions a company), while the raw query itself
+     * is left untouched.
+     */
+    static final Set<String> QUERY_STOPWORDS = Set.of(
+            // Chinese single-character function words
+            "的", "了", "吗", "呢", "啊", "呀", "吧", "哦", "嗯", "是", "在", "有", "和", "与", "或",
+            "就", "都", "也", "还", "又", "很", "太", "更", "最", "不", "没", "无", "我", "你", "您",
+            "他", "她", "它", "这", "那", "哪", "几",
+            // Chinese conversational / question / generic words & bigrams
+            "公司", "目前", "现在", "请问", "一下", "一些", "一点", "怎么", "什么", "多少", "有几",
+            "几天", "几个", "几点", "多久", "这个", "那个", "这些", "那些", "这种", "那种", "这里",
+            "那里", "这样", "那样", "是否", "是不是", "还是", "可以", "能否", "能不能", "可不可以",
+            "有没有", "我想", "我在", "我们", "你们", "他们", "咱们", "我的", "你的", "他的", "哪些",
+            "哪个", "哪里", "哪儿", "谁", "如何", "怎样", "为什么", "帮我", "帮忙", "麻烦", "谢谢",
+            "你好", "您好", "的话", "关于", "以及", "或者", "但是", "因为", "所以", "如果", "然后",
+            "还有", "另外", "其实", "就是", "只是", "不过", "而且", "并且",
+            // English common stopwords
+            "a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "am", "do", "does",
+            "did", "have", "has", "had", "i", "me", "my", "we", "our", "you", "your", "he", "she",
+            "it", "its", "they", "them", "their", "this", "that", "these", "those", "of", "in", "on",
+            "at", "to", "for", "from", "with", "by", "about", "as", "and", "or", "but", "if", "then",
+            "so", "not", "no", "yes", "what", "which", "who", "whom", "whose", "how", "when", "where",
+            "why", "whether", "many", "much", "can",
+            "could", "should", "would", "will", "shall", "may", "might", "must", "please", "hi",
+            "hello", "thanks", "thank", "just", "very", "some", "any", "all", "more", "most", "other",
+            "into", "over", "under", "again", "also", "too", "only", "own", "same", "than", "there",
+            "here", "up", "down", "out", "off");
 
     private final MemoryMapper memoryMapper;
     private final MemoryHistoryMapper historyMapper;
@@ -330,9 +383,15 @@ public class MemoryService {
     }
 
     /**
-     * Hybrid memory search: vector retrieval first (when enabled and pgvector available),
-     * MySQL keyword fallback to fill the topK, priority sorting
-     * (verified > importance > recency) and best-effort access tracking.
+     * Relevance-first hybrid memory search: vector recall (when enabled and pgvector available)
+     * is always merged with MySQL token keyword recall (English/number tokens + CJK bigrams),
+     * candidates are scored by keyword matches + vector RRF rank + a small priority boost,
+     * sorted by score, truncated to topK and best-effort access-tracked.
+     *
+     * <p>Priority (verified/importance/source/recency) only acts as a small boost and a
+     * tie-breaker via {@link #priorityComparator()}; it never outranks strong relevance, so a
+     * recent low-importance user-stated memory that matches the query is not pushed out by
+     * older high-importance unrelated entries.
      */
     public MemorySearchResult search(Long userId, String query, MemorySearchOptions options) {
         if (userId == null || query == null || query.isBlank()) {
@@ -343,21 +402,22 @@ public class MemoryService {
         int topK = opts.topK() > 0 ? Math.min(opts.topK(), MAX_SEARCH_TOP_K)
                 : properties.getMemory().getSearchTopK();
         String q = query.trim();
-        Map<String, MemoryEntry> merged = new LinkedHashMap<>();
+        List<String> tokens = extractQueryTokens(q);
+        Map<String, Candidate> candidates = new LinkedHashMap<>();
         int vectorHits = 0;
         int keywordHits = 0;
 
         if (properties.getMemory().isVectorSearchEnabled() && memoryVectorService.isAvailable()) {
             try {
-                int candidateK = Math.max(topK * 2, topK + 2);
+                int candidateK = Math.min(MAX_SEARCH_TOP_K, Math.max(topK * 3, topK + 8));
                 List<MemoryEntry> vectorEntries = memoryVectorService.search(userId, q, candidateK);
                 if (vectorEntries != null) {
                     for (MemoryEntry entry : vectorEntries) {
-                        if (!matchesOptions(userId, entry, opts) || merged.containsKey(entry.id())) {
+                        if (!matchesOptions(userId, entry, opts) || candidates.containsKey(entry.id())) {
                             continue;
                         }
-                        merged.put(entry.id(), entry);
                         vectorHits++;
+                        candidates.put(entry.id(), new Candidate(entry, vectorHits, 0));
                     }
                 }
             } catch (Exception e) {
@@ -365,34 +425,61 @@ public class MemoryService {
             }
         }
 
-        if (merged.size() < topK) {
+        // Keyword recall is always merged with vector recall, regardless of how many vector
+        // hits we already have; otherwise a highly relevant low-priority memory can be pushed
+        // out of topK by old high-importance entries.
+        if (!tokens.isEmpty()) {
             try {
-                List<MemoryEntity> keywordEntities = memoryMapper.searchByUserId(userId, q);
+                int keywordLimit = Math.min(MAX_KEYWORD_CANDIDATES, Math.max(topK * 8, 50));
+                List<String> likeTokens = tokens.stream()
+                        .map(MemoryService::sanitizeAndEscapeLikeToken)
+                        .filter(token -> !token.isEmpty())
+                        .toList();
+                List<MemoryEntity> keywordEntities = likeTokens.isEmpty() ? null
+                        : memoryMapper.searchByTokens(userId, likeTokens, keywordLimit);
                 if (keywordEntities != null) {
                     for (MemoryEntity entity : keywordEntities) {
                         MemoryEntry entry = entity.toEntry();
-                        if (!matchesOptions(userId, entry, opts) || merged.containsKey(entry.id())) {
+                        if (!matchesOptions(userId, entry, opts)) {
                             continue;
                         }
-                        merged.put(entry.id(), entry);
+                        int matched = countTokenMatches(entry, tokens);
+                        if (matched <= 0) {
+                            continue;
+                        }
                         keywordHits++;
+                        Candidate existing = candidates.get(entry.id());
+                        if (existing != null) {
+                            existing.keywordMatches = matched;
+                        } else {
+                            candidates.put(entry.id(), new Candidate(entry, 0, matched));
+                        }
                     }
                 }
             } catch (Exception e) {
-                log.warn("[MEMORY-SEARCH] keyword fallback failed for user {}: {}", userId, e.getMessage());
+                log.warn("[MEMORY-SEARCH] keyword recall failed for user {}: {}", userId, e.getMessage());
             }
         }
 
-        List<MemoryEntry> candidates = new ArrayList<>(merged.values());
-        candidates.sort(priorityComparator());
-        if (candidates.size() > topK) {
-            candidates = new ArrayList<>(candidates.subList(0, topK));
+        Instant now = Instant.now();
+        List<Candidate> ranked = new ArrayList<>(candidates.values());
+        for (Candidate candidate : ranked) {
+            candidate.score = score(candidate, now);
+        }
+        ranked.sort(Comparator
+                .comparingDouble((Candidate c) -> c.score).reversed()
+                .thenComparing((Candidate c) -> c.entry, priorityComparator()));
+        if (ranked.size() > topK) {
+            ranked = new ArrayList<>(ranked.subList(0, topK));
+        }
+        List<MemoryEntry> results = new ArrayList<>(ranked.size());
+        for (Candidate candidate : ranked) {
+            results.add(candidate.entry);
         }
 
         // Best-effort access tracking; never block a search because of an audit update failure.
-        Instant now = Instant.now();
         LocalDateTime nowLdt = toLocal(now);
-        for (MemoryEntry entry : candidates) {
+        for (MemoryEntry entry : results) {
             try {
                 memoryMapper.incrementAccess(userId, entry.id(), nowLdt);
             } catch (Exception e) {
@@ -410,9 +497,17 @@ public class MemoryService {
         } else {
             strategy = "none";
         }
-        log.info("[MEMORY-SEARCH] userId={} query='{}' strategy={} candidates={} returned={}",
-                userId, truncate(q, 50), strategy, merged.size(), candidates.size());
-        return new MemorySearchResult(candidates, strategy, merged.size());
+        log.info("[MEMORY-SEARCH] userId={} query='{}' strategy={} tokens={} vectorHits={} keywordHits={} "
+                        + "candidates={} returned={}",
+                userId, truncate(q, 50), strategy, tokens.size(), vectorHits, keywordHits,
+                candidates.size(), results.size());
+        if (log.isDebugEnabled()) {
+            log.debug("[MEMORY-SEARCH] userId={} returned ids/scores={}", userId,
+                    ranked.stream()
+                            .map(c -> c.entry.id() + ":" + String.format(Locale.ROOT, "%.3f", c.score))
+                            .toList());
+        }
+        return new MemorySearchResult(results, strategy, candidates.size());
     }
 
     public MemorySearchResult search(Long userId, String query, int topK) {
@@ -581,6 +676,142 @@ public class MemoryService {
         return true;
     }
 
+    /**
+     * Extract bounded query tokens for keyword recall:
+     * <ul>
+     *   <li>Latin/digit runs: {@code [a-z0-9_.-]} with length &gt;= 2 containing at least one
+     *       alphanumeric character (pure punctuation is dropped);</li>
+     *   <li>CJK runs: overlapping 2-grams (deduplicated, a single CJK char is kept as-is);</li>
+     *   <li>{@link #QUERY_STOPWORDS generic/conversational stopwords} are filtered out at
+     *       extraction time and never contribute keyword relevance (the query itself is
+     *       not modified);</li>
+     *   <li>at most {@value #MAX_QUERY_TOKENS} unique tokens in appearance order.</li>
+     * </ul>
+     * Returning tokens instead of the whole query avoids useless {@code LIKE '%整句%'}
+     * predicates that never match Chinese memories.
+     */
+    static List<String> extractQueryTokens(String query) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        LinkedHashSet<String> tokens = new LinkedHashSet<>();
+        Matcher matcher = QUERY_TOKEN_RUN.matcher(query.toLowerCase(Locale.ROOT));
+        while (matcher.find() && tokens.size() < MAX_QUERY_TOKENS) {
+            String run = matcher.group();
+            char first = run.charAt(0);
+            boolean cjk = first >= '\u4e00' && first <= '\u9fff';
+            if (cjk) {
+                if (run.length() == 1) {
+                    if (!isQueryStopword(run)) {
+                        tokens.add(run);
+                    }
+                } else {
+                    for (int i = 0; i + 2 <= run.length() && tokens.size() < MAX_QUERY_TOKENS; i++) {
+                        String token = run.substring(i, i + 2);
+                        if (!isQueryStopword(token)) {
+                            tokens.add(token);
+                        }
+                    }
+                }
+            } else if (run.length() >= 2 && containsAlphanumeric(run)) {
+                String token = run.length() > MAX_TOKEN_LENGTH
+                        ? run.substring(0, MAX_TOKEN_LENGTH) : run;
+                if (!isQueryStopword(token)) {
+                    tokens.add(token);
+                }
+            }
+        }
+        return tokens.stream().limit(MAX_QUERY_TOKENS).toList();
+    }
+
+    private static boolean isQueryStopword(String token) {
+        return token != null && QUERY_STOPWORDS.contains(token.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Character whitelist + LIKE wildcard escaping for a keyword token: only Latin letters,
+     * digits, {@code . _ -} and CJK chars survive; {@code _} (and defensively {@code %}/{@code \})
+     * is escaped so a token can never broaden the SQL LIKE pattern or inject syntax.
+     */
+    static String sanitizeAndEscapeLikeToken(String token) {
+        if (token == null || token.isEmpty()) {
+            return "";
+        }
+        StringBuilder safe = new StringBuilder(token.length());
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '.' || c == '-' || c == '_' || (c >= '\u4e00' && c <= '\u9fff')) {
+                safe.append(c);
+            }
+        }
+        if (safe.isEmpty()) {
+            return "";
+        }
+        return safe.toString()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+    }
+
+    private static boolean containsAlphanumeric(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int countTokenMatches(MemoryEntry entry, List<String> tokens) {
+        if (entry == null || tokens == null || tokens.isEmpty()) {
+            return 0;
+        }
+        String content = entry.content() == null ? "" : entry.content().toLowerCase(Locale.ROOT);
+        String category = entry.category() == null ? "" : entry.category().toLowerCase(Locale.ROOT);
+        String kind = entry.kind() == null ? "" : entry.kind().toLowerCase(Locale.ROOT);
+        int matched = 0;
+        for (String token : tokens) {
+            if (token == null || token.isEmpty()) {
+                continue;
+            }
+            if (content.contains(token) || category.contains(token) || kind.contains(token)) {
+                matched++;
+            }
+        }
+        return matched;
+    }
+
+    /**
+     * Composite relevance score:
+     * {@code keywordMatches * K1 + vectorRankScore (1/(rrfK + rank)) + priorityBoost},
+     * where priorityBoost = verified(+0.15) + importance*0.03 + user_stated(+0.05)
+     * + tiny recency term (max +0.05).
+     */
+    private static double score(Candidate candidate, Instant now) {
+        MemoryEntry entry = candidate.entry;
+        double score = candidate.keywordMatches * KEYWORD_SCORE_WEIGHT;
+        if (candidate.vectorRank > 0) {
+            score += 1.0 / (VECTOR_RRF_K + candidate.vectorRank);
+        }
+        if (Boolean.TRUE.equals(entry.verified())) {
+            score += VERIFIED_BOOST;
+        }
+        int importance = entry.importance() == null ? 0 : entry.importance();
+        score += importance * IMPORTANCE_BOOST;
+        String sourceType = MemorySourceType.normalize(entry.sourceType(), MemorySourceType.USER_STATED);
+        if (MemorySourceType.USER_STATED.value().equalsIgnoreCase(sourceType)) {
+            score += USER_STATED_BOOST;
+        }
+        Instant ts = entry.updatedAt() != null ? entry.updatedAt() : entry.createdAt();
+        if (ts != null) {
+            double ageDays = Math.max(0.0, Duration.between(ts, now).toMillis() / 86_400_000.0);
+            score += RECENCY_BOOST_MAX * Math.exp(-ageDays / RECENCY_HALF_LIFE_DAYS);
+        }
+        return score;
+    }
+
     private static Comparator<MemoryEntry> priorityComparator() {
         return Comparator
                 .comparing((MemoryEntry e) -> Boolean.TRUE.equals(e.verified()), Comparator.reverseOrder())
@@ -588,6 +819,19 @@ public class MemoryService {
                 .thenComparing(e -> e.updatedAt() == null ? Instant.EPOCH : e.updatedAt(), Comparator.reverseOrder())
                 .thenComparing(e -> e.createdAt() == null ? Instant.EPOCH : e.createdAt(), Comparator.reverseOrder())
                 .thenComparing(e -> e.id() == null ? "" : e.id());
+    }
+
+    private static final class Candidate {
+        final MemoryEntry entry;
+        final int vectorRank;
+        int keywordMatches;
+        double score;
+
+        Candidate(MemoryEntry entry, int vectorRank, int keywordMatches) {
+            this.entry = entry;
+            this.vectorRank = vectorRank;
+            this.keywordMatches = keywordMatches;
+        }
     }
 
     private static MemoryEntity chooseBest(List<MemoryEntity> entities) {

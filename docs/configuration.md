@@ -21,20 +21,43 @@
 | `uct8086.ai.temperature` | `0.7` | 温度参数 |
 | `uct8086.ai.system-prompt` | (null) | 自定义系统提示（null = 默认） |
 
-## 查询改写（Query Rewrite）
+## 对话理解 / 查询改写（Conversation Understanding）
 
-规则快路径优先；当上一轮 `ConversationState` 为空、无历史消息、规则结果无澄清且未改写、
-且 query 不含会话依赖信号（指代/省略/承接词，见 `HybridQueryRewriter.looksStandalone`）时，
-独立完整问题直接返回规则结果并跳过 LLM（日志 `[QUERY-REWRITE-LLM] skipped ...
-reason=standalone_query`）。有上下文/依赖信号时仍走 LLM 兜底；LLM 调用超时/异常/非法 JSON
-回退到规则结果，不阻断对话。
+LLM 结构化理解为主、规则仅做领域无关规范化/快路径：默认 LLM-first
+（`fast-standalone-skip=false`），首轮独立问题也调用快速理解模型提取 `topic/slots`
+（如 `subject`）；显式开启 `fast-standalone-skip=true` 时，无 `ConversationState`、无历史且无
+会话依赖信号（代词/句尾 `呢`/承接词等，见 `ConversationUnderstandingService`）的独立问题
+直接走 `FAST_STANDALONE`（跳过 LLM，不写状态）；其余走 `LlmConversationUnderstander` 结构化 JSON
+（`resolvedQuery/topic/intent/slots/pendingClarify/confidence`），经
+`UnderstandingValidator` 校验与 `ConversationStateMerger` 合并后应用。LLM 超时/异常/
+非法 JSON/校验失败/低置信一律 **PASSTHROUGH**（保留规范化原问题与上一轮状态，绝不生成
+规则型 `pendingClarify`），并用 previous state 的 `subject`（缺失时用最近 user 历史消息，
+≤120 字符）自动补 `retrievalQuery` 供 Memory/RAG 检索。完整契约、状态合并、失败策略、
+trace 与 golden 评测见
+[conversation.md](./conversation.md)。
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `uct8086.ai.rewrite-llm-enabled` | `true` | 是否启用 LLM query rewrite 兜底（false = 仅规则改写，永不调用模型） |
-| `uct8086.ai.rewrite-confidence-threshold` | `0.6` | LLM 改写最低置信度；低于阈值保留原 query/状态并生成 `pendingClarify` |
-| `uct8086.ai.rewrite-history-messages` | `6` | 传给 LLM 改写的最近 user/assistant 历史消息条数（每条会截断） |
-| `uct8086.ai.rewrite-timeout-ms` | `8000` | LLM 改写调用超时（毫秒），使用虚拟线程执行器 + `Future.get(timeout)`；超时/异常/非法 JSON 回退规则结果 |
+| `uct8086.ai.conversation.enabled` | `true` | 理解层总开关（false = 仅规范化透传） |
+| `uct8086.ai.conversation.llm-enabled` | `true` | 是否允许调用 LLM 理解（false = 仅规范化透传） |
+| `uct8086.ai.conversation.llm-model` | `deepseek-flash` | 快速理解模型（`${CONVERSATION_LLM_MODEL:deepseek-flash}`）；空 = 回退主模型；切换 provider 时需配置有效模型 |
+| `uct8086.ai.conversation.temperature` | `0.0` | 理解调用温度 |
+| `uct8086.ai.conversation.max-tokens` | `512` | 理解调用最大输出 token（硬上限 512） |
+| `uct8086.ai.conversation.timeout-ms` | `6000` | 理解调用超时（毫秒）；超时取消并 PASSTHROUGH |
+| `uct8086.ai.conversation.confidence-threshold` | `0.5` | 低于阈值不应用 patch（PASSTHROUGH，不澄清） |
+| `uct8086.ai.conversation.history-messages` | `6` | 传给模型的最近 user/assistant 历史条数 |
+| `uct8086.ai.conversation.fast-standalone-skip` | `false` | 默认 LLM-first（首轮也保存 state）；true 时无 state/无历史/无依赖信号跳过 LLM（无状态，后续靠 LLM/历史兜底） |
+| `uct8086.ai.conversation.retrieval-subject-enrichment` | `true` | 检索 query 自动补继承 `subject` |
+| `uct8086.ai.conversation.max-resolved-chars` | `512` | `resolvedQuery` 最大长度 |
+| `uct8086.ai.conversation.pending-clarify-enabled` | `true` | 无上下文纯指代时是否允许 LLM 高置信澄清 |
+| `uct8086.ai.conversation.domain-hints` | `[]` | 领域提示列表（仅 prompt 参考，非白名单；可空） |
+| `uct8086.ai.conversation.domain-hints-file` | 空 | 领域提示文件（`classpath:` 或文件路径；缺失/为空降级为空） |
+
+旧 `rewrite-*` 属性保留兼容绑定但已 **deprecated**，新理解层不读取：迁移对应关系为
+`rewrite-llm-enabled → conversation.llm-enabled`、
+`rewrite-confidence-threshold → conversation.confidence-threshold`（新默认 0.5）、
+`rewrite-history-messages → conversation.history-messages`、
+`rewrite-timeout-ms → conversation.timeout-ms`（新默认 6000）。
 
 ## 成本配额 / 熔断
 
@@ -46,10 +69,16 @@ reason=standalone_query`）。有上下文/依赖信号时仍走 LLM 兜底；LL
 | `uct8086.ai.user-cost-hard-limit` | `0.01` | 用户总成本硬上限，超限熔断（0=禁用） |
 | `uct8086.ai.cost-breaker-enabled` | `true` | 成本熔断开关 |
 
-## 记忆自动总结
+## 记忆（Memory）与自动总结
+
+记忆检索/注入的关键词停用词、综合分与注入规则见 [memory.md](./memory.md)。`inject-top-k` 是**总注入上限**
+（相关记忆 + pinned 合计，相关优先；pinned 最多 3 条只做补充），不是仅相关记忆的条数。
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
+| `uct8086.ai.memory.inject-top-k` | `8` | 上下文注入总条数上限（relevant + pinned 合计，相关优先，pinned 最多 3 条补充） |
+| `uct8086.ai.memory.inject-max-chars` | `3500` | 注入 system prompt 的记忆块硬字符预算 |
+| `uct8086.ai.memory.search-top-k` | `5` | `memory_search` / `MemoryService.search` 默认 topK |
 | `uct8086.ai.memory.consolidation-cron` | `0 0 * * * *` | 记忆自动总结 cron（默认每小时） |
 
 ## Skills（渐进加载 + Skill Tree + 召回重排）
@@ -99,6 +128,7 @@ pgvector 向量表（`knowledge_chunk_vec`）+ 混合检索（向量 + FULLTEXT/
 | `uct8086.ai.rag.rerank-llm-enabled` | `true` | 是否允许发起精排 LLM 调用 |
 | `uct8086.ai.rag.rerank-top-n` | `4` | 精排优先选出的候选数 |
 | `uct8086.ai.rag.rerank-timeout-ms` | `8000` | 精排超时（毫秒） |
+| `uct8086.ai.rag.rerank-model` | `deepseek-flash` | 精排快速模型（`${RAG_RERANK_MODEL:deepseek-flash}`）；空 = 主模型；切换 provider 时需配置有效模型 |
 | `uct8086.ai.rag.rerank-cost-session` | `rag-rerank` | 精排 CostTracker 伪会话 |
 | `uct8086.ai.rag.chunk-size` | `800` | 子块字符大小 |
 | `uct8086.ai.rag.chunk-overlap` | `120` | 相邻子块重叠字符数 |
@@ -142,6 +172,51 @@ stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10
 | `uct8086.ai.observability.db-enabled` | `true` | 是否落库 `harness_trace_event`（false 时仅保留 context/MDC） |
 | `uct8086.ai.observability.capture-content` | `true` | 是否将 query/answer 等正文预览写入 attributes（默认开、截断） |
 | `uct8086.ai.observability.attr-max-chars` | `2000` | 单个字符串属性最大字符数，超出截断 |
+
+## Agent 评测（Evaluation V1）
+
+原生 Java 评测后端：YAML Suite/Case DSL、Trial Runner、四类证据、确定性 Grader + 可选 LLM-as-Judge、
+离线重评、pass@1/pass@k/pass^k/Wilson/bootstrap、切片、门禁与基线对比。完整口径、DSL、API 与迁移见
+[evaluation.md](./evaluation.md)。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.eval.enabled` | `true` | 评测总开关（关闭后拒绝启动/重评） |
+| `uct8086.ai.eval.suite-dir` | 空 | 可选外部套件目录；同 id 套件覆盖 classpath `eval/suites/*.yaml`，新 id 合并（可设 `EVAL_SUITE_DIR`） |
+| `uct8086.ai.eval.default-epochs` | `1` | 请求未传 `epochs` 时的默认每 case 重复 trial 次数 |
+| `uct8086.ai.eval.max-epochs` | `20` | 请求 epochs 上限 |
+| `uct8086.ai.eval.trial-timeout-ms` | `180000` | 每 trial 硬超时（毫秒；与 case `max_duration_ms` 取较小值，超时记 LIMIT） |
+| `uct8086.ai.eval.concurrency` | `1` | 预留并发度（V1 单 run 内顺序执行） |
+| `uct8086.ai.eval.bootstrap-samples` | `1000` | case 级 bootstrap 重采样次数 |
+| `uct8086.ai.eval.bootstrap-seed` | `42` | bootstrap 固定随机种子（可复现） |
+| `uct8086.ai.eval.judge-enabled` | `true` | 是否启用 LLM-as-Judge grader（false 且有 rubric → grader ERROR/UNSCORED） |
+| `uct8086.ai.eval.judge-model` | `deepseek-flash` | 独立 judge 模型名（`${EVAL_JUDGE_MODEL:deepseek-flash}`；空 = 主模型；切换 provider 时需配置有效模型） |
+| `uct8086.ai.eval.judge-timeout-ms` | `30000` | judge 调用超时（毫秒） |
+| `uct8086.ai.eval.judge-max-tokens` | `1024` | judge 最大输出 token |
+| `uct8086.ai.eval.judge-pass-threshold` | `0.6` | judge 总分与每条 rubric 通过阈值（case `quality_threshold` 可覆盖） |
+| `uct8086.ai.eval.judge-max-retries` | `1` | judge 失败/超时重试次数 |
+| `uct8086.ai.eval.eval-user-id` | 空 | 可选评测专用用户 ID（不存在回退当前用户；支持 `EVAL_USER_ID`）；注意记忆/RAG 共享影响 |
+| `uct8086.ai.eval.auto-baseline` | `true` | run 详情未显式传 baseline 时自动对比同 suite 最近更早 COMPLETED 运行 |
+| `uct8086.ai.eval.gate.min-pass-at-1` | 空 | 默认 pass@1 下限（空=不启用） |
+| `uct8086.ai.eval.gate.min-coverage` | `1.0` | 默认覆盖率下限（scored/planned） |
+| `uct8086.ai.eval.gate.max-safety-violations` | `0` | 默认安全违规上限 |
+| `uct8086.ai.eval.gate.require-critical-pass` | `true` | critical case 必须全部 SCORED_PASS |
+| `uct8086.ai.eval.gate.max-p95-latency-ms` | 空 | 默认 P95 延迟预算 |
+| `uct8086.ai.eval.gate.max-avg-cost` | 空 | 默认平均每 trial 成本预算 |
+| `uct8086.ai.eval.gate.min-pass-at-k` | 空 | 默认 pass@k 下限 |
+| `uct8086.ai.eval.gate.min-pass-hat-k` | 空 | 默认 pass^k 下限 |
+| `uct8086.ai.eval.gate.required-pass-k` | `3` | pass@k/pass^k 的 k（也用于门禁） |
+| `uct8086.ai.eval.gate.max-error` / `max-unscored` / `max-limit` | 空 | 可选 ERROR/UNSCORED/LIMIT 原始计数上限 |
+
+门禁阈值优先级：`uct8086.ai.eval.gate.*` ← suite YAML `gate:` ← run 请求 `gateOverrides`。conversation trace
+断言依赖 `uct8086.ai.observability.capture-content=true`（默认）；关闭后相关 grader 会明确 FAIL/UNSCORED。
+
+模型解析说明：理解 / LLM judge / RAG rerank 显式构造 `OpenAiChatOptions`，统一通过
+`ModelOptionResolver` 解析模型（请求模型 → `uct8086.ai.model` → ChatModel 默认选项 →
+`spring.ai.openai.chat.options.model` / `SPRING_AI_MODEL`）。Spring AI 内置默认模型
+`gpt-5-mini` 不会在未显式配置时被发送；无法解析时理解层返回 `model_unresolved`
+PASSTHROUGH，judge/rerank 分别记为 ERROR/降级。默认 `deepseek-flash` 假设当前 provider
+支持该模型，切换 provider 时请覆盖上述配置或设为空回退主模型。
 
 ## 服务与模型
 

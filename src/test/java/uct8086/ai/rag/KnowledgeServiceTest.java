@@ -286,6 +286,64 @@ class KnowledgeServiceTest {
     }
 
     @Test
+    void rerankValidEmptyReturnsNoHitsWithoutFallingBackToFusedOrder() {
+        when(vectorService.isAvailable()).thenReturn(true);
+        when(vectorService.searchByQuery(eq("q"), anyInt(), anyDouble())).thenReturn(List.of(
+                vectorHit("c1", "d1", 0.9), vectorHit("c2", "d2", 0.8)));
+        when(repository.findVisibleChunksByIds(eq(7L), anyCollection(), isNull(), isNull()))
+                .thenReturn(List.of(chunk("c1", "d1"), chunk("c2", "d2")));
+        when(repository.searchFulltext(eq(7L), eq("q"), isNull(), isNull(), anyInt())).thenReturn(List.of());
+        when(repository.searchByLike(eq(7L), anyList(), isNull(), isNull(), anyInt())).thenReturn(List.of());
+        when(repository.findVisibleDocumentsByIds(eq(7L), anyCollection()))
+                .thenReturn(List.of(doc("d1"), doc("d2")));
+        when(reranker.rerank(eq(7L), eq("q"), anyList())).thenReturn(Optional.of(List.of()));
+
+        KnowledgeSearchResult result = service.search(7L, "q", KnowledgeSearchOptions.of(5));
+
+        assertThat(result.isEmpty()).isTrue();
+        assertThat(result.hits()).isEmpty();
+        assertThat(result.strategy()).isEqualTo("none");
+        assertThat(result.reranked()).isTrue();
+        assertThat(result.rerankSelected()).isEmpty();
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> attrsCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(traceRecorder).record(eq("rerank"), eq("llm"), eq("ok"), anyLong(), attrsCaptor.capture());
+        assertThat(attrsCaptor.getValue())
+                .containsEntry("outcome", "no_relevant")
+                .containsEntry("noRelevant", true)
+                .containsEntry("degraded", false)
+                .containsEntry("selectedIds", List.of())
+                .containsEntry("reranked", true);
+    }
+
+    @Test
+    void rerankDegradedFallsBackToFusedOrderAndRecordsDistinctOutcome() {
+        when(vectorService.isAvailable()).thenReturn(true);
+        when(vectorService.searchByQuery(eq("q"), anyInt(), anyDouble())).thenReturn(List.of(
+                vectorHit("c1", "d1", 0.9), vectorHit("c2", "d2", 0.8)));
+        when(repository.findVisibleChunksByIds(eq(7L), anyCollection(), isNull(), isNull()))
+                .thenReturn(List.of(chunk("c1", "d1"), chunk("c2", "d2")));
+        when(repository.searchFulltext(eq(7L), eq("q"), isNull(), isNull(), anyInt())).thenReturn(List.of());
+        when(repository.searchByLike(eq(7L), anyList(), isNull(), isNull(), anyInt())).thenReturn(List.of());
+        when(repository.findVisibleDocumentsByIds(eq(7L), anyCollection()))
+                .thenReturn(List.of(doc("d1"), doc("d2")));
+        when(reranker.rerank(eq(7L), eq("q"), anyList())).thenReturn(Optional.empty());
+
+        KnowledgeSearchResult result = service.search(7L, "q", KnowledgeSearchOptions.of(5));
+
+        assertThat(result.reranked()).isFalse();
+        assertThat(result.hits()).extracting(KnowledgeHit::chunkId).containsExactly("c1", "c2");
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> attrsCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(traceRecorder).record(eq("rerank"), eq("llm"), eq("degraded"), anyLong(), attrsCaptor.capture());
+        assertThat(attrsCaptor.getValue())
+                .containsEntry("outcome", "rerank_degraded")
+                .containsEntry("noRelevant", false)
+                .containsEntry("degraded", true)
+                .containsEntry("reranked", false);
+    }
+
+    @Test
     void rerankFailureDegradesToFusedOrderAndConfigDisablesRerank() {
         when(vectorService.isAvailable()).thenReturn(true);
         when(vectorService.searchByQuery(eq("q"), anyInt(), anyDouble())).thenReturn(List.of(

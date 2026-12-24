@@ -8,10 +8,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import org.slf4j.Logger;
@@ -25,6 +30,7 @@ import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import org.springframework.ai.model.tool.ToolCallingManager;
 import org.springframework.ai.openai.OpenAiChatOptions;
@@ -178,37 +184,69 @@ public class AgentEngine {
      * {@code done} event with zero usage. The model is never called and no {@code error}
      * event is emitted.
      */
-    private void emitClarificationStream(Long userId, String sessionId, String userPrompt,
-                                         QueryRewriteResult rewriteResult, SseEmitter emitter) {
-        PendingClarify pending = rewriteResult.state().pendingClarify();
-        String question = pending.question();
-        String reason = pending.reason();
-        sessionManager.addMessage(userId, sessionId, AgentMessage.user(userPrompt));
-        sessionManager.addMessage(userId, sessionId, AgentMessage.assistant(question));
-        log.info("[CLARIFY-SHORT-CIRCUIT] session={} reason={} question='{}' (stream)",
-                sessionId, reason, question);
+    private void completeClarificationStream(ActiveRun run, QueryRewriteResult rewriteResult) {
+        if (!run.claimFinalized()) {
+            return;
+        }
+        TraceContext prevCtx = TraceContextHolder.get();
+        TraceContextHolder.start(run.traceContext);
         try {
-            emitter.send(SseEmitter.event().name("session")
-                    .data(Map.of("sessionId", sessionId)));
+            PendingClarify pending = rewriteResult.state().pendingClarify();
+            String question = pending.question();
+            String reason = pending.reason();
+            SessionManager.ConversationSession session = run.session;
+            String sid = session != null ? session.id() : run.sessionId;
+            sessionManager.addMessage(run.userId, sid, AgentMessage.user(run.userPrompt));
+            sessionManager.addMessage(run.userId, sid, AgentMessage.assistant(question));
+            log.info("[CLARIFY-SHORT-CIRCUIT] session={} reason={} question='{}' (stream)",
+                    sid, reason, question);
+            boolean ok = run.sendEventRaw("session", Map.of("sessionId", sid));
             Map<String, Object> clarification = new LinkedHashMap<>();
             clarification.put("question", question);
             clarification.put("reason", reason);
             clarification.put("options", List.of());
-            emitter.send(SseEmitter.event().name("clarification").data(clarification));
+            ok = ok && run.sendEventRaw("clarification", clarification);
             Map<String, Object> done = new LinkedHashMap<>();
-            done.put("sessionId", sessionId);
+            done.put("sessionId", sid);
             done.put("inputTokens", 0L);
             done.put("outputTokens", 0L);
             done.put("totalTokens", 0L);
             done.put("cost", 0.0);
             done.put("citations", List.of());
-            emitter.send(SseEmitter.event().name("done").data(done));
-            emitter.complete();
-        } catch (IllegalStateException alreadyCompleted) {
-            log.warn("Stream emitter already completed when sending clarification for session {}", sessionId);
+            ok = ok && run.sendEventRaw("done", done);
+            if (ok) {
+                run.completeEmitterQuietly();
+            } else {
+                run.completeWithErrorQuietly(new IllegalStateException(
+                        "clarification stream delivery failed"));
+            }
+            Map<String, Object> extra = new LinkedHashMap<>();
+            extra.put("clarification", true);
+            if (rewriteResult.state() != null && rewriteResult.state().pendingClarify() != null) {
+                extra.put("clarifyReason", reason);
+            }
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordRequestComplete(run.traceContext, run.userId, run.userPrompt,
+                        rewriteResult.resolvedQuery(), AgentScope.MAIN, sid, 0, 0, 0, 0, 0.0,
+                        "", ok ? "ok" : "error",
+                        ok ? null : "clarification delivery failed", run.requestStart, extra);
+            }
         } catch (Exception e) {
-            log.error("Stream clarification delivery failed for session {}", sessionId, e);
-            emitter.completeWithError(e);
+            log.error("Stream clarification delivery failed for session {}",
+                    run.session != null ? run.session.id() : run.sessionId, e);
+            try {
+                if (run.traceCompleted.compareAndSet(false, true)) {
+                    recordRequestComplete(run.traceContext, run.userId, run.userPrompt,
+                            rewriteResult.resolvedQuery(), AgentScope.MAIN,
+                            run.session != null ? run.session.id() : run.sessionId, 0, 0, 0, 0, 0.0,
+                            "", "error", e.getMessage(), run.requestStart, null);
+                }
+            } finally {
+                run.completeWithErrorQuietly(e);
+            }
+        } finally {
+            removeActiveRun(run);
+            restoreTraceContext(prevCtx);
         }
     }
 
@@ -216,8 +254,13 @@ public class AgentEngine {
      * Build the base system prompt, then inject a budget-bounded skill directory
      * (progressive disclosure: names/triggers/exclusions/tree only, never full
      * contents) via {@link SkillRouter}, plus relevant memories.
+     *
+     * <p>Skills route on the resolved query; memory retrieval uses the retrieval query
+     * (subject-enriched when the understander fell back), falling back to the resolved
+     * query when the retrieval query is blank.
      */
-    private String buildSystemPrompt(Long userId, String userPrompt, String additionalContext, Set<String> excludedTools) {
+    private String buildSystemPrompt(Long userId, String resolvedQuery, String retrievalQuery,
+                                     String additionalContext, Set<String> excludedTools) {
         String base = (additionalContext != null)
                 ? promptAssembler.buildSystemPrompt(additionalContext, excludedTools)
                 : (properties.getSystemPrompt() != null
@@ -225,8 +268,10 @@ public class AgentEngine {
                         : promptAssembler.buildSystemPrompt(null, excludedTools));
 
         StringBuilder sb = new StringBuilder(base);
-        appendSkills(sb, userId, userPrompt);
-        appendMemories(sb, userId, userPrompt);
+        appendSkills(sb, userId, resolvedQuery != null ? resolvedQuery : retrievalQuery);
+        String memoryQuery = retrievalQuery != null && !retrievalQuery.isBlank()
+                ? retrievalQuery : resolvedQuery;
+        appendMemories(sb, userId, memoryQuery);
 
         log.info("[PROMPT-BUILD] userId={} 注入后systemPrompt长度={}", userId, sb.length());
         return sb.toString();
@@ -501,10 +546,38 @@ public class AgentEngine {
         Map<String, Object> attrs = new LinkedHashMap<>();
         attrs.put("rawQuery", rawQuery);
         attrs.put("resolvedQuery", result == null ? null : result.resolvedQuery());
+        attrs.put("retrievalQuery", result == null ? null : result.retrievalQuery());
         attrs.put("rewritten", result != null && result.rewritten());
         attrs.put("needsClarify", result != null && result.needsClarification());
+        attrs.put("source", result == null || result.source() == null ? null : result.source().name());
+        attrs.put("model", result == null ? null : result.model());
+        attrs.put("confidence", result == null ? 0.0 : result.confidence());
+        attrs.put("degraded", result != null && result.degraded());
+        attrs.put("errorReason", result == null ? null : result.errorReason());
+        Map<String, Object> slots = new LinkedHashMap<>();
+        if (result != null && result.state() != null) {
+            result.state().slots().forEach((key, slot) -> {
+                if (key != null && slot != null && slot.value() != null) {
+                    slots.put(key, slot.value());
+                }
+            });
+        }
+        attrs.put("slots", slots);
         attrs.put("elapsedMs", Math.max(0, System.currentTimeMillis() - start));
         traceRecord("query_rewrite", "rewrite", "ok", start, attrs);
+    }
+
+    /** Retrieve query for memory/RAG: retrievalQuery when present, else resolvedQuery. */
+    private static String effectiveRetrievalQuery(QueryRewriteResult result, String fallback) {
+        if (result == null) {
+            return fallback;
+        }
+        String retrieval = result.retrievalQuery();
+        if (retrieval != null && !retrieval.isBlank()) {
+            return retrieval;
+        }
+        String resolved = result.resolvedQuery();
+        return resolved != null && !resolved.isBlank() ? resolved : fallback;
     }
 
     private void recordSkillRoute(String status, String reason, String mode, int skillCount,
@@ -573,10 +646,18 @@ public class AgentEngine {
 
     private void recordLlmCall(TraceContext ctx, String mode, TokenUsage usage, long durationMs,
                                String status, String error) {
+        recordLlmCall(ctx, mode, usage, durationMs, status, error, null);
+    }
+
+    private void recordLlmCall(TraceContext ctx, String mode, TokenUsage usage, long durationMs,
+                               String status, String error, Map<String, Object> extra) {
         if (traceRecorder == null) {
             return;
         }
         Map<String, Object> attrs = new LinkedHashMap<>();
+        if (extra != null) {
+            attrs.putAll(extra);
+        }
         attrs.put("model", resolveModelName());
         attrs.put("mode", mode);
         attrs.put("inputTokens", usage == null ? 0L : usage.inputTokens());
@@ -692,7 +773,380 @@ public class AgentEngine {
                 t.setDaemon(true);
                 return t;
             },
-            (r, executor) -> log.error("Stream task rejected: executor queue full"));
+            (r, executor) -> {
+                log.error("Stream task rejected: executor queue full");
+                throw new RejectedExecutionException("Stream task rejected: executor queue full");
+            });
+
+    /**
+     * Active agent runs keyed by the effective session id. Values are either streaming
+     * runs or best-effort synchronous runs; a newer run for the same session supersedes
+     * (cancels) the older one. User isolation is enforced by comparing
+     * {@link ActiveRun#userId} in {@link #cancelStream(Long, String)}.
+     */
+    private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
+
+    /**
+     * Cancels the active run of one session owned by {@code userId}.
+     *
+     * @return {@code true} if an active run was found and cancellation was claimed;
+     *         {@code false} when there is no active run, it is already finished, or it
+     *         belongs to another user (idempotent, never throws).
+     */
+    public boolean cancelStream(Long userId, String sessionId) {
+        if (userId == null || sessionId == null || sessionId.isBlank()) {
+            return false;
+        }
+        ActiveRun run = activeRuns.get(sessionId);
+        if (run == null || !userId.equals(run.userId)) {
+            return false;
+        }
+        return run.cancelFromServer("user");
+    }
+
+    private void registerRun(ActiveRun run, String key) {
+        if (key == null || key.isBlank()) {
+            return;
+        }
+        String oldKey = run.sessionId;
+        ActiveRun previous = activeRuns.get(key);
+        if (previous != null && previous != run) {
+            log.info("[CHAT] superseding active run session={} previousUser={} newUser={}",
+                    key, previous.userId, run.userId);
+            previous.cancelFromServer("superseded");
+        }
+        ActiveRun raced = activeRuns.put(key, run);
+        if (raced != null && raced != run) {
+            raced.cancelFromServer("superseded");
+            activeRuns.put(key, run);
+        }
+        run.sessionId = key;
+        if (oldKey != null && !oldKey.equals(key)) {
+            activeRuns.remove(oldKey, run);
+        }
+    }
+
+    private void removeActiveRun(ActiveRun run) {
+        if (run == null) {
+            return;
+        }
+        String key = run.sessionId;
+        if (key != null) {
+            activeRuns.remove(key, run);
+        }
+    }
+
+    /**
+     * Handle for one active agent run (streaming or best-effort synchronous), registered
+     * by its effective session id so another HTTP request can cancel it.
+     *
+     * <p>{@link #finalized} is the single terminal gate: normal completion, error,
+     * upstream cancellation and user cancellation all race for
+     * {@code CAS(false, true)} so exactly one path persists messages, records cost/trace,
+     * notifies the client and removes the registry entry. {@link #cancelled} is set
+     * immediately after the cancel path claims {@link #finalized} and is checked by the
+     * Reactor {@code doOnNext} and by every heavy-stage checkpoint.
+     */
+    private final class ActiveRun {
+        final Long userId;
+        final String userPrompt;
+        final SseEmitter emitter;
+        final boolean sync;
+        final AgentScope scope;
+        final long requestStart;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean finalized = new AtomicBoolean(false);
+        final AtomicBoolean traceCompleted = new AtomicBoolean(false);
+        final AtomicReference<Disposable> subscription = new AtomicReference<>();
+        final Object textLock = new Object();
+        final StringBuilder partialText = new StringBuilder();
+        final AtomicLong inputTokens = new AtomicLong();
+        final AtomicLong outputTokens = new AtomicLong();
+        final AgentLoopStats stats = new AgentLoopStats();
+        volatile TraceContext traceContext;
+        volatile String sessionId;
+        volatile SessionManager.ConversationSession session;
+        volatile String resolvedQuery;
+        volatile String systemPrompt;
+        volatile List<RagCitation> citations = List.of();
+        volatile boolean llmStarted;
+        volatile boolean userMessageSaved;
+        volatile Thread workerThread;
+        volatile long startTime;
+
+        ActiveRun(Long userId, String userPrompt, String sessionId, SseEmitter emitter,
+                  boolean sync, AgentScope scope, long requestStart, TraceContext traceContext) {
+            this.userId = userId;
+            this.userPrompt = userPrompt;
+            this.sessionId = sessionId;
+            this.emitter = emitter;
+            this.sync = sync;
+            this.scope = scope == null ? AgentScope.MAIN : scope;
+            this.requestStart = requestStart;
+            this.traceContext = traceContext;
+            this.resolvedQuery = userPrompt;
+        }
+
+        boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        boolean isFinalized() {
+            return finalized.get();
+        }
+
+        boolean claimFinalized() {
+            return finalized.compareAndSet(false, true);
+        }
+
+        long elapsed() {
+            long base = startTime > 0 ? startTime : requestStart;
+            return Math.max(0, System.currentTimeMillis() - base);
+        }
+
+        /**
+         * Cancel requested by the stop endpoint, by an emitter timeout/disconnect
+         * callback, or by a failed SSE send.
+         */
+        boolean cancelFromServer(String reason) {
+            if (!claimFinalized()) {
+                return false;
+            }
+            cancelled.set(true);
+            if (sync) {
+                Thread worker = workerThread;
+                if (worker != null && worker != Thread.currentThread()) {
+                    worker.interrupt();
+                }
+                finalizeCancelledSync(reason);
+                return true;
+            }
+            // Stop the upstream Reactor subscription first so no further tokens/tools run.
+            Disposable sub = subscription.getAndSet(null);
+            if (sub != null) {
+                try {
+                    sub.dispose();
+                } catch (Exception e) {
+                    log.debug("Dispose during cancel failed for session {}: {}", sessionId, e.getMessage());
+                }
+            }
+            finalizeCancelledStream(reason);
+            sendCancelledAndComplete();
+            return true;
+        }
+
+        /** Upstream Reactor cancellation that was not initiated by {@link #cancelFromServer}. */
+        void cancelFromUpstream(String reason) {
+            if (!claimFinalized()) {
+                return;
+            }
+            cancelled.set(true);
+            if (sync) {
+                finalizeCancelledSync(reason);
+            } else {
+                finalizeCancelledStream(reason);
+                sendCancelledAndComplete();
+            }
+        }
+
+        /** Safety net for completion/error callbacks that observe a cancelled run not yet finalized. */
+        void ensureCancelledFinalized(String reason) {
+            if (!cancelled.get()) {
+                return;
+            }
+            if (!claimFinalized()) {
+                return;
+            }
+            if (sync) {
+                finalizeCancelledSync(reason);
+            } else {
+                Disposable sub = subscription.getAndSet(null);
+                if (sub != null) {
+                    try {
+                        sub.dispose();
+                    } catch (Exception ignored) {
+                    }
+                }
+                finalizeCancelledStream(reason);
+                sendCancelledAndComplete();
+            }
+        }
+
+        void bindEmitterCallbacks() {
+            if (emitter == null || sync) {
+                return;
+            }
+            try {
+                emitter.onCompletion(() -> {
+                    if (!finalized.get()) {
+                        cancelFromServer("client_completion");
+                    }
+                });
+                emitter.onTimeout(() -> {
+                    if (!finalized.get()) {
+                        cancelFromServer("timeout");
+                    }
+                });
+                emitter.onError(throwable -> {
+                    if (!finalized.get()) {
+                        cancelFromServer("client_error");
+                    }
+                });
+            } catch (Exception e) {
+                log.warn("[CHAT-STREAM] failed to bind emitter callbacks session={}: {}",
+                        sessionId, e.getMessage());
+            }
+        }
+
+        /** Send an event while the run is live; a failed send is treated as a disconnect. */
+        boolean sendEvent(String name, Object data) {
+            if (emitter == null || isCancelled() || isFinalized()) {
+                return false;
+            }
+            try {
+                emitter.send(SseEmitter.event().name(name).data(data));
+                return true;
+            } catch (Exception e) {
+                log.info("[CHAT-STREAM] send '{}' failed session={}: {}", name, sessionId, e.getMessage());
+                cancelFromServer("send_failed");
+                return false;
+            }
+        }
+
+        boolean sendEventRaw(String name, Object data) {
+            if (emitter == null) {
+                return false;
+            }
+            try {
+                emitter.send(SseEmitter.event().name(name).data(data));
+                return true;
+            } catch (Exception e) {
+                log.info("[CHAT-STREAM] send '{}' failed session={}: {}", name, sessionId, e.getMessage());
+                return false;
+            }
+        }
+
+        void sendCancelledAndComplete() {
+            if (emitter == null || sync) {
+                return;
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("sessionId", sessionId);
+            payload.put("cancelled", true);
+            sendEventRaw("cancelled", payload);
+            completeEmitterQuietly();
+        }
+
+        void completeEmitterQuietly() {
+            if (emitter == null) {
+                return;
+            }
+            try {
+                emitter.complete();
+            } catch (Exception ignored) {
+            }
+        }
+
+        void completeWithErrorQuietly(Throwable error) {
+            if (emitter == null) {
+                return;
+            }
+            try {
+                emitter.completeWithError(error);
+            } catch (Exception ignored) {
+            }
+        }
+
+        void finalizeCancelledStream(String reason) {
+            TraceContext prevCtx = TraceContextHolder.get();
+            TraceContextHolder.start(traceContext);
+            try {
+                String partial;
+                synchronized (textLock) {
+                    partial = partialText.toString();
+                }
+                SessionManager.ConversationSession s = session;
+                String sid = s != null ? s.id() : sessionId;
+                long in = inputTokens.get();
+                long out = outputTokens.get();
+                boolean hadLlm = llmStarted || in > 0 || out > 0 || !partial.isEmpty();
+                TokenUsage usage;
+                if (in > 0 || out > 0) {
+                    if (in == 0) {
+                        in = estimateTokens(systemPrompt) + estimateTokens(resolvedQuery);
+                    }
+                    if (out == 0) {
+                        out = estimateTokens(partial);
+                    }
+                    usage = TokenUsage.of(in, out);
+                } else if (hadLlm) {
+                    in = estimateTokens(systemPrompt) + estimateTokens(resolvedQuery);
+                    out = estimateTokens(partial);
+                    usage = TokenUsage.of(in, out);
+                } else {
+                    usage = new TokenUsage();
+                }
+                try {
+                    if (s != null && partial != null && !partial.isEmpty()) {
+                        sessionManager.addMessage(userId, s.id(), AgentMessage.assistant(partial));
+                    }
+                } catch (Exception e) {
+                    log.warn("[CHAT-STREAM] failed to save partial answer session={}: {}", sid, e.getMessage());
+                }
+                if (s != null && hadLlm) {
+                    try {
+                        costTracker.record(userId, s.id(), usage);
+                    } catch (Exception e) {
+                        log.warn("[CHAT-STREAM] failed to record cancelled usage session={}: {}", sid, e.getMessage());
+                    }
+                }
+                long elapsed = elapsed();
+                int turns = stats.turns();
+                int toolCalls = stats.toolCalls();
+                if (traceCompleted.compareAndSet(false, true)) {
+                    Map<String, Object> extra = new LinkedHashMap<>();
+                    extra.put("cancelled", true);
+                    recordLlmCall(traceContext, "stream",
+                            hadLlm ? usage : new TokenUsage(), elapsed, "error", "cancelled", extra);
+                    recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery,
+                            AgentScope.MAIN, sid, turns, toolCalls,
+                            hadLlm ? usage.inputTokens() : 0L,
+                            hadLlm ? usage.outputTokens() : 0L,
+                            hadLlm ? usage.cost() : 0.0,
+                            partial, "error", "cancelled", requestStart, extra);
+                }
+                log.info("[CHAT-STREAM] cancelled session={} user={} partialChars={} reason={}",
+                        sid, userId, partial.length(), reason);
+            } catch (Exception e) {
+                log.warn("[CHAT-STREAM] cancel finalization failed session={}: {}",
+                        sessionId, e.getMessage());
+            } finally {
+                removeActiveRun(this);
+                restoreTraceContext(prevCtx);
+            }
+        }
+
+        void finalizeCancelledSync(String reason) {
+            TraceContext prevCtx = TraceContextHolder.get();
+            TraceContextHolder.start(traceContext);
+            try {
+                String sid = session != null ? session.id() : sessionId;
+                long elapsed = elapsed();
+                if (traceCompleted.compareAndSet(false, true)) {
+                    Map<String, Object> extra = new LinkedHashMap<>();
+                    extra.put("cancelled", true);
+                    recordLlmCall(traceContext, "sync", new TokenUsage(), elapsed, "error", "cancelled", extra);
+                    recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery,
+                            scope, sid, stats.turns(), stats.toolCalls(), 0, 0, 0.0,
+                            "", "error", "cancelled", requestStart, extra);
+                }
+                log.info("[CHAT] cancelled session={} user={} reason={}", sid, userId, reason);
+            } finally {
+                removeActiveRun(this);
+                restoreTraceContext(prevCtx);
+            }
+        }
+    }
 
     /**
      * Execute the agent loop asynchronously, pushing SSE events to the given emitter
@@ -720,24 +1174,36 @@ public class AgentEngine {
             restoreTraceContext(previous);
             return;
         }
-        TraceContext workerContext = traceContext;
-        streamExecutor.submit(() -> {
-            TraceContext prev = TraceContextHolder.current().orElse(null);
-            TraceContextHolder.start(workerContext);
-            try {
-                executeInternalStream(userId, userPrompt, sessionId, emitter);
-            } catch (RuntimeException e) {
-                recordRequestComplete(workerContext, userId, userPrompt, userPrompt, AgentScope.MAIN,
-                        sessionId, 0, 0, 0, 0, 0.0, "", "error", e.getMessage(), requestStart, null);
-                throw e;
-            } finally {
-                if (prev != null) {
-                    TraceContextHolder.start(prev);
-                } else {
-                    TraceContextHolder.clear();
+        ActiveRun run = new ActiveRun(userId, userPrompt, sessionId, emitter,
+                false, AgentScope.MAIN, requestStart, traceContext);
+        run.bindEmitterCallbacks();
+        // Register as early as possible under the provided session id; the worker
+        // re-keys to the actual session.id() if it differs.
+        registerRun(run, sessionId);
+        try {
+            streamExecutor.submit(() -> {
+                TraceContext prev = TraceContextHolder.current().orElse(null);
+                TraceContextHolder.start(run.traceContext);
+                try {
+                    executeInternalStream(run);
+                } catch (RuntimeException e) {
+                    if (!run.isCancelled() && !run.isFinalized() && run.claimFinalized()) {
+                        failStream(run, e);
+                    }
+                } finally {
+                    if (prev != null) {
+                        TraceContextHolder.start(prev);
+                    } else {
+                        TraceContextHolder.clear();
+                    }
                 }
+            });
+        } catch (RejectedExecutionException e) {
+            log.error("Stream task rejected: executor queue full", e);
+            if (run.claimFinalized()) {
+                failStream(run, e);
             }
-        });
+        }
         restoreTraceContext(previous);
     }
 
@@ -758,6 +1224,7 @@ public class AgentEngine {
         SessionManager.ConversationSession traceSession = null;
         boolean completeRecorded = false;
         AgentLoopStats stats = new AgentLoopStats();
+        ActiveRun run = null;
         try {
         // Enforce per-user cost quota BEFORE processing (circuit breaker).
         recordRequestStart(userPrompt, sessionId, scope);
@@ -774,6 +1241,16 @@ public class AgentEngine {
         traceContext = TraceContextHolder.current().orElse(traceContext);
         final String traceSessionId = session.id();
 
+        run = new ActiveRun(userId, userPrompt, session.id(), null, true, scope,
+                requestStart, traceContext);
+        run.session = session;
+        run.workerThread = Thread.currentThread();
+        registerRun(run, session.id());
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
+
         // Read the current default permission mode (per-request) instead of mutating
         // a global singleton field, which caused concurrent requests to overwrite
         // each other's mode.
@@ -784,25 +1261,33 @@ public class AgentEngine {
 
         long rewriteStart = System.currentTimeMillis();
         QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, scope);
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
         traceResolvedQuery = rewriteResult.resolvedQuery();
+        run.resolvedQuery = traceResolvedQuery;
         recordQueryRewrite(userPrompt, rewriteResult, rewriteStart);
         if (scope == AgentScope.MAIN && rewriteResult.needsClarification()) {
+            if (!run.claimFinalized()) {
+                completeRecorded = true;
+                return cancelledSyncResult(run);
+            }
             AgentLoopResult clarify = clarificationResult(userId, session.id(), userPrompt, rewriteResult);
             Map<String, Object> extra = new LinkedHashMap<>();
             extra.put("clarification", true);
             if (rewriteResult.state() != null && rewriteResult.state().pendingClarify() != null) {
                 extra.put("clarifyReason", rewriteResult.state().pendingClarify().reason());
             }
-            recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
-                    traceSessionId, 0, 0, 0, 0, 0.0, "", "ok", null, requestStart, extra);
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
+                        traceSessionId, 0, 0, 0, 0, 0.0, "", "ok", null, requestStart, extra);
+            }
             completeRecorded = true;
             return clarify;
         }
         final String resolvedQuery = rewriteResult.resolvedQuery();
-        String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, additionalContext, excludedTools);
-        RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, resolvedQuery);
-        final String systemPrompt = ragEnrichment.prompt();
-        final List<RagCitation> citations = ragEnrichment.citations();
+        final String retrievalQuery = effectiveRetrievalQuery(rewriteResult, resolvedQuery);
         // Load prior conversation history BEFORE persisting the current turn, so the
         // history injected into the prompt excludes the current user message (which is
         // appended separately via .user(...)).
@@ -810,14 +1295,39 @@ public class AgentEngine {
         // downstream model/RAG use the resolved query instead.
         List<Message> historyMessages = buildHistoryMessages(userId, session.id());
         sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
+        run.userMessageSaved = true;
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
+        String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, retrievalQuery,
+                additionalContext, excludedTools);
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
+        RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, retrievalQuery);
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
+        final String systemPrompt = ragEnrichment.prompt();
+        final List<RagCitation> citations = ragEnrichment.citations();
+        run.systemPrompt = systemPrompt;
+        run.citations = citations;
 
         ToolCallback[] callbacks = buildToolCallbacks(userId, context, excludedTools, stats);
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
         int maxTurns = properties.getMaxTurns();
         log.info("Starting agent loop for session {} (scope={}, tools: {}, maxTurns: {}{})",
                 session.id(), scope, callbacks.length, maxTurns,
                 excludedTools.isEmpty() ? "" : ", excluded=" + excludedTools);
 
         long startTime = System.currentTimeMillis();
+        run.startTime = startTime;
 
         try {
             // Build the metrics-capturing advisor wrapping the official Spring AI ToolCallingAdvisor
@@ -845,11 +1355,24 @@ public class AgentEngine {
                     .defaultAdvisors(harnessAdvisor)
                     .build();
 
+            if (run.isCancelled()) {
+                completeRecorded = true;
+                return cancelledSyncResult(run);
+            }
+            run.llmStarted = true;
             ChatClientResponse clientResponse = chatClient.prompt()
                     .messages(historyMessages)
                     .user(resolvedQuery)
                     .call()
                     .chatClientResponse();
+            if (run.isCancelled()) {
+                completeRecorded = true;
+                return cancelledSyncResult(run);
+            }
+            if (!run.claimFinalized()) {
+                completeRecorded = true;
+                return cancelledSyncResult(run);
+            }
 
             // Extract final response text
             ChatResponse chatResponse = clientResponse.chatResponse();
@@ -881,28 +1404,41 @@ public class AgentEngine {
             sessionManager.addMessage(userId, session.id(), AgentMessage.assistant(response));
             costTracker.record(userId, session.id(), usage);
             chatMetrics.recordSuccess(elapsed, usage.inputTokens(), usage.outputTokens(), turns, toolCallCount);
-            recordLlmCall(traceContext, "sync", usage, elapsed, "ok", null);
-            recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery, scope,
-                    traceSessionId, turns, toolCallCount, usage.inputTokens(),
-                    usage.outputTokens(), usage.cost(), response, "ok", null, requestStart, null);
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordLlmCall(traceContext, "sync", usage, elapsed, "ok", null);
+                recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery, scope,
+                        traceSessionId, turns, toolCallCount, usage.inputTokens(),
+                        usage.outputTokens(), usage.cost(), response, "ok", null, requestStart, null);
+            }
             completeRecorded = true;
             return AgentLoopResult.success(response, turns, toolCallRecords, usage, citations);
 
         } catch (Exception e) {
+            if (run.isCancelled()) {
+                log.info("Agent loop cancelled for session {}", session.id());
+                completeRecorded = true;
+                return cancelledSyncResult(run);
+            }
+            if (!run.isFinalized() && !run.claimFinalized()) {
+                completeRecorded = true;
+                return cancelledSyncResult(run);
+            }
             long elapsed = System.currentTimeMillis() - startTime;
             log.error("Agent loop failed for session {}", session.id(), e);
             int failedTurns = stats.turns();
             int failedToolCalls = stats.toolCalls();
             chatMetrics.recordFailure(elapsed);
-            recordLlmCall(traceContext, "sync", new TokenUsage(), elapsed, "error", e.getMessage());
-            recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
-                    traceSessionId, failedTurns, failedToolCalls, 0, 0, 0.0, "", "error",
-                    e.getMessage(), requestStart, null);
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordLlmCall(traceContext, "sync", new TokenUsage(), elapsed, "error", e.getMessage());
+                recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
+                        traceSessionId, failedTurns, failedToolCalls, 0, 0, 0.0, "", "error",
+                        e.getMessage(), requestStart, null);
+            }
             completeRecorded = true;
             return AgentLoopResult.failure(e.getMessage(), failedTurns, List.of(), new TokenUsage(), citations);
         }
         } catch (RuntimeException e) {
-            if (!completeRecorded) {
+            if (!completeRecorded && (run == null || (!run.isFinalized() && !run.isCancelled()))) {
                 String effectiveSession = traceSession != null ? traceSession.id() : sessionId;
                 recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
                         effectiveSession, stats.turns(), stats.toolCalls(), 0, 0, 0.0, "", "error", e.getMessage(),
@@ -910,74 +1446,114 @@ public class AgentEngine {
             }
             throw e;
         } finally {
+            if (run != null) {
+                removeActiveRun(run);
+            }
             restoreTraceContext(previous);
         }
+    }
+
+    private AgentLoopResult cancelledSyncResult(ActiveRun run) {
+        List<RagCitation> citations = run != null ? run.citations : List.of();
+        int turns = run != null ? run.stats.turns() : 0;
+        return AgentLoopResult.failure("已停止生成", turns, List.of(), new TokenUsage(), citations);
     }
 
     /**
      * Streaming variant of the agent loop: subscribes to Spring AI's {@code stream()}
      * Flux and pushes each text token (and tool-call events) to the SSE emitter in
      * real time, so the frontend renders text as it is generated (typewriter effect).
+     *
+     * <p>Every heavy stage checks {@link ActiveRun#isCancelled()} so a cancellation
+     * requested while the worker is still preparing the prompt/RAG never reaches the
+     * model. Once subscribed, cancellation disposes the Reactor subscription so the
+     * upstream LLM stream stops; partial text is persisted exactly once by
+     * {@link ActiveRun#finalizeCancelledStream(String)}.
      */
-    private void executeInternalStream(Long userId, String userPrompt, String sessionId,
-                                       SseEmitter emitter) {
-        TraceContext traceContext = ensureTraceContext(userId, sessionId);
-        long requestStart = System.currentTimeMillis();
-        AgentLoopStats stats = new AgentLoopStats();
-        recordRequestStart(userPrompt, sessionId, AgentScope.MAIN);
-        SessionManager.ConversationSession session = (sessionId != null)
-                ? sessionManager.getSession(userId, sessionId).orElseGet(() -> sessionManager.createSession(userId))
-                : sessionManager.createSession(userId);
-        TraceContextHolder.updateSession(session.id());
-        traceContext = TraceContextHolder.current().orElse(traceContext);
-        final TraceContext streamTrace = traceContext;
-        final String traceSessionId = session.id();
-
-        PermissionMode permissionMode = permissionChecker.getMode();
-        Path workingDir = Path.of(properties.getWorkingDirectory());
-        ToolExecutionContext context = new ToolExecutionContext(session.id(), workingDir, permissionMode);
-
-        long rewriteStart = System.currentTimeMillis();
-        QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, AgentScope.MAIN);
-        recordQueryRewrite(userPrompt, rewriteResult, rewriteStart);
-        if (rewriteResult.needsClarification()) {
-            emitClarificationStream(userId, session.id(), userPrompt, rewriteResult, emitter);
-            Map<String, Object> extra = new LinkedHashMap<>();
-            extra.put("clarification", true);
-            if (rewriteResult.state() != null && rewriteResult.state().pendingClarify() != null) {
-                extra.put("clarifyReason", rewriteResult.state().pendingClarify().reason());
-            }
-            recordRequestComplete(streamTrace, userId, userPrompt, rewriteResult.resolvedQuery(),
-                    AgentScope.MAIN, traceSessionId, 0, 0, 0, 0, 0.0, "", "ok", null, requestStart, extra);
+    private void executeInternalStream(ActiveRun run) {
+        Long userId = run.userId;
+        String userPrompt = run.userPrompt;
+        if (run.isCancelled()) {
             return;
         }
-        final String resolvedQuery = rewriteResult.resolvedQuery();
-        String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, null, orchestrationExcludedTools(AgentScope.MAIN));
-        RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, resolvedQuery);
-        final String systemPrompt = ragEnrichment.prompt();
-        final List<RagCitation> citations = ragEnrichment.citations();
-        // Load prior history before persisting the current turn (see executeInternal).
-        // The original (raw) user message is preserved in MySQL history for auditing.
-        List<Message> historyMessages = buildHistoryMessages(userId, session.id());
-        sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
-
-        ToolCallback[] callbacks = buildToolCallbacks(userId, context,
-                orchestrationExcludedTools(AgentScope.MAIN), stats);
-        long startTime = System.currentTimeMillis();
-
-        // Accumulators for the full response (tokens arrive as deltas).
-        StringBuilder fullText = new StringBuilder();
-        final long[] inputTokens = {0};
-        final long[] outputTokens = {0};
-        final java.util.concurrent.atomic.AtomicBoolean streamTraceCompleted =
-                new java.util.concurrent.atomic.AtomicBoolean(false);
-
+        TraceContext traceContext = ensureTraceContext(userId, run.sessionId);
+        run.traceContext = traceContext;
         try {
+            recordRequestStart(userPrompt, run.sessionId, AgentScope.MAIN);
+            SessionManager.ConversationSession session = (run.sessionId != null)
+                    ? sessionManager.getSession(userId, run.sessionId)
+                            .orElseGet(() -> sessionManager.createSession(userId))
+                    : sessionManager.createSession(userId);
+            run.session = session;
+            TraceContextHolder.updateSession(session.id());
+            run.traceContext = TraceContextHolder.current().orElse(traceContext);
+            if (run.isCancelled()) {
+                return;
+            }
+            // Re-key to the actual session id as early as possible (no-op when unchanged).
+            registerRun(run, session.id());
+            if (run.isCancelled()) {
+                return;
+            }
+
+            PermissionMode permissionMode = permissionChecker.getMode();
+            Path workingDir = Path.of(properties.getWorkingDirectory());
+            ToolExecutionContext context = new ToolExecutionContext(session.id(), workingDir, permissionMode);
+
+            long rewriteStart = System.currentTimeMillis();
+            QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, AgentScope.MAIN);
+            if (run.isCancelled()) {
+                return;
+            }
+            recordQueryRewrite(userPrompt, rewriteResult, rewriteStart);
+            if (rewriteResult.needsClarification()) {
+                completeClarificationStream(run, rewriteResult);
+                return;
+            }
+            final String resolvedQuery = rewriteResult.resolvedQuery();
+            final String retrievalQuery = effectiveRetrievalQuery(rewriteResult, resolvedQuery);
+            run.resolvedQuery = resolvedQuery;
+
+            // Push the session id early so the frontend can stop during prompt/RAG/LLM setup.
+            if (!run.sendEvent("session", Map.of("sessionId", session.id()))) {
+                return;
+            }
+            if (run.isCancelled()) {
+                return;
+            }
+
+            // Load prior history BEFORE persisting the current turn (history excludes it).
+            List<Message> historyMessages = buildHistoryMessages(userId, session.id());
+            sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
+            run.userMessageSaved = true;
+
+            String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, retrievalQuery,
+                    null, orchestrationExcludedTools(AgentScope.MAIN));
+            if (run.isCancelled()) {
+                return;
+            }
+            RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, retrievalQuery);
+            if (run.isCancelled()) {
+                return;
+            }
+            final String systemPrompt = ragEnrichment.prompt();
+            final List<RagCitation> citations = ragEnrichment.citations();
+            run.systemPrompt = systemPrompt;
+            run.citations = citations;
+
+            ToolCallback[] callbacks = buildToolCallbacks(userId, context,
+                    orchestrationExcludedTools(AgentScope.MAIN), run.stats);
+            if (run.isCancelled()) {
+                return;
+            }
+            long startTime = System.currentTimeMillis();
+            run.startTime = startTime;
+
             HarnessToolCallingAdvisor harnessAdvisor = new HarnessToolCallingAdvisor(
                     ToolCallingManager.builder().build(),
                     ToolCallingAdvisor.DEFAULT_ORDER,
                     true,
-                    stats);
+                    run.stats);
 
             OpenAiChatOptions.Builder optionsBuilder = OpenAiChatOptions.builder()
                     .toolCallbacks(List.of(callbacks))
@@ -994,171 +1570,199 @@ public class AgentEngine {
                     .defaultOptions(optionsBuilder)
                     .defaultAdvisors(harnessAdvisor)
                     .build();
-
-            // Push the session id first so the frontend can track the conversation.
-            emitter.send(SseEmitter.event().name("session")
-                    .data(java.util.Map.of("sessionId", session.id())));
+            if (run.isCancelled()) {
+                return;
+            }
 
             Flux<ChatClientResponse> flux = chatClient.prompt()
                     .messages(historyMessages)
                     .user(resolvedQuery)
                     .stream()
                     .chatClientResponse();
+            if (run.isCancelled()) {
+                return;
+            }
+            run.llmStarted = true;
+            Disposable disposable = flux
+                    .doOnNext(clientResponse -> handleStreamNext(run, clientResponse))
+                    .doOnComplete(() -> completeStream(run))
+                    .doOnError(e -> failStream(run, e))
+                    .doOnCancel(() -> {
+                        log.warn("Agent stream cancel signal for session {}",
+                                run.session != null ? run.session.id() : run.sessionId);
+                        run.cancelFromUpstream("upstream_cancelled");
+                    })
+                    .subscribe();
+            run.subscription.set(disposable);
+            if (run.isCancelled()) {
+                // Cancellation raced with subscribe() before the Disposable was stored.
+                try {
+                    disposable.dispose();
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (RuntimeException e) {
+            if (run.isCancelled()) {
+                run.ensureCancelledFinalized("stream_setup_error");
+            } else if (!run.isFinalized() && run.claimFinalized()) {
+                failStream(run, e);
+            }
+        }
+    }
 
-            flux.doOnNext(clientResponse -> {
-                ChatResponse chatResponse = clientResponse.chatResponse();
-                if (chatResponse == null) return;
-
-                // Track token usage if metadata is present.
-                TokenUsage usage = extractUsage(chatResponse);
-                if (usage.inputTokens() > 0) inputTokens[0] = usage.inputTokens();
-                if (usage.outputTokens() > 0) outputTokens[0] = usage.outputTokens();
-
-                Generation generation = chatResponse.getResult();
-                if (generation == null) return;
-                AssistantMessage output = generation.getOutput();
-
-                // Tool call round: signal the frontend and don't append to text.
-                if (output.hasToolCalls()) {
-                    output.getToolCalls().forEach(tc -> {
-                        try {
-                            emitter.send(SseEmitter.event().name("tool")
-                                    .data(java.util.Map.of("name", tc.name())));
-                        } catch (Exception ignored) {
-                        }
-                    });
+    private void handleStreamNext(ActiveRun run, ChatClientResponse clientResponse) {
+        if (run.isCancelled() || run.isFinalized()) {
+            return;
+        }
+        ChatResponse chatResponse = clientResponse.chatResponse();
+        if (chatResponse == null) {
+            return;
+        }
+        // Track token usage if metadata is present.
+        TokenUsage usage = extractUsage(chatResponse);
+        if (usage.inputTokens() > 0) {
+            run.inputTokens.set(usage.inputTokens());
+        }
+        if (usage.outputTokens() > 0) {
+            run.outputTokens.set(usage.outputTokens());
+        }
+        Generation generation = chatResponse.getResult();
+        if (generation == null) {
+            return;
+        }
+        AssistantMessage output = generation.getOutput();
+        if (output == null || run.isCancelled() || run.isFinalized()) {
+            return;
+        }
+        // Tool call round: signal the frontend and don't append to text.
+        if (output.hasToolCalls()) {
+            output.getToolCalls().forEach(tc -> {
+                if (run.isCancelled() || run.isFinalized()) {
                     return;
                 }
-
-                // Text delta: append and push as a token event.
-                String delta = output.getText();
-                if (delta != null && !delta.isEmpty()) {
-                    fullText.append(delta);
-                    try {
-                        emitter.send(SseEmitter.event().name("token")
-                                .data(java.util.Map.of("text", delta)));
-                    } catch (Exception ignored) {
-                    }
+                run.sendEvent("tool", Map.of("name", tc.name()));
+            });
+            return;
+        }
+        // Text delta: append under lock and push as a token event.
+        String delta = output.getText();
+        if (delta != null && !delta.isEmpty()) {
+            synchronized (run.textLock) {
+                if (run.isCancelled() || run.isFinalized()) {
+                    return;
                 }
-            }).doOnComplete(() -> {
-                TraceContext prevCtx = TraceContextHolder.get();
-                TraceContextHolder.start(streamTrace);
+                run.partialText.append(delta);
+            }
+            if (run.isCancelled() || run.isFinalized()) {
+                return;
+            }
+            run.sendEvent("token", Map.of("text", delta));
+        }
+    }
+
+    private void completeStream(ActiveRun run) {
+        if (run.isCancelled()) {
+            run.ensureCancelledFinalized("complete_after_cancel");
+            return;
+        }
+        if (!run.claimFinalized()) {
+            return;
+        }
+        TraceContext prevCtx = TraceContextHolder.get();
+        TraceContextHolder.start(run.traceContext);
+        try {
+            String response;
+            synchronized (run.textLock) {
+                response = run.partialText.toString();
+            }
+            SessionManager.ConversationSession session = run.session;
+            String sid = session != null ? session.id() : run.sessionId;
+            // Fallback: if the streaming provider did not return usage metadata
+            // (DeepSeek streaming omits usage without stream_options.include_usage),
+            // estimate tokens so cost tracking still works.
+            long in = run.inputTokens.get() > 0 ? run.inputTokens.get()
+                    : estimateTokens(run.systemPrompt) + estimateTokens(run.resolvedQuery);
+            long out = run.outputTokens.get() > 0 ? run.outputTokens.get()
+                    : estimateTokens(response);
+            TokenUsage usage = TokenUsage.of(in, out);
+            long streamElapsed = run.elapsed();
+            int turns = run.stats.turns() > 0 ? run.stats.turns() : 1;
+            int toolCallCount = run.stats.toolCalls();
+            sessionManager.addMessage(run.userId, sid, AgentMessage.assistant(response));
+            costTracker.record(run.userId, sid, usage);
+            chatMetrics.recordSuccess(streamElapsed, in, out, turns, toolCallCount);
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordLlmCall(run.traceContext, "stream", usage, streamElapsed, "ok", null);
+                recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
+                        AgentScope.MAIN, sid, turns, toolCallCount,
+                        in, out, usage.cost(), response, "ok", null, run.requestStart, null);
+            }
+            Map<String, Object> donePayload = new LinkedHashMap<>();
+            donePayload.put("sessionId", sid);
+            donePayload.put("inputTokens", in);
+            donePayload.put("outputTokens", out);
+            donePayload.put("totalTokens", usage.totalTokens());
+            donePayload.put("cost", usage.cost());
+            donePayload.put("citations", run.citations == null ? List.of() : run.citations);
+            run.emitter.send(SseEmitter.event().name("done").data(donePayload));
+            run.completeEmitterQuietly();
+        } catch (IllegalStateException alreadyCompleted) {
+            // Emitter may have been completed by the error path racing onComplete.
+            log.warn("Stream emitter already completed when sending 'done' for session {}",
+                    run.session != null ? run.session.id() : run.sessionId);
+        } catch (Exception e) {
+            log.error("Stream completion failed", e);
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordLlmCall(run.traceContext, "stream", new TokenUsage(),
+                        run.elapsed(), "error", e.getMessage());
+                recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
+                        AgentScope.MAIN, run.session != null ? run.session.id() : run.sessionId,
+                        run.stats.turns() > 0 ? run.stats.turns() : 1, run.stats.toolCalls(),
+                        0, 0, 0.0, "", "error", e.getMessage(), run.requestStart, null);
+            }
+            run.completeWithErrorQuietly(e);
+        } finally {
+            removeActiveRun(run);
+            restoreTraceContext(prevCtx);
+        }
+    }
+
+    private void failStream(ActiveRun run, Throwable e) {
+        if (run.isCancelled()) {
+            run.ensureCancelledFinalized("error_after_cancel");
+            return;
+        }
+        if (!run.claimFinalized()) {
+            return;
+        }
+        TraceContext prevCtx = TraceContextHolder.get();
+        TraceContextHolder.start(run.traceContext);
+        try {
+            String sid = run.session != null ? run.session.id() : run.sessionId;
+            log.error("Agent stream failed for session {}", sid, e);
+            chatMetrics.recordFailure(run.elapsed());
+            if (run.traceCompleted.compareAndSet(false, true)) {
+                recordLlmCall(run.traceContext, "stream", new TokenUsage(),
+                        run.elapsed(), "error", e.getMessage());
+                recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
+                        AgentScope.MAIN, sid, run.stats.turns(), run.stats.toolCalls(),
+                        0, 0, 0.0, "", "error", e.getMessage(), run.requestStart, null);
+            }
+            if (run.emitter != null) {
                 try {
-                    String response = fullText.toString();
-
-                    // Fallback: if the streaming provider did not return usage metadata
-                    // (DeepSeek streaming omits usage without stream_options.include_usage),
-                    // estimate tokens so cost tracking still works.
-                    long in = inputTokens[0] > 0 ? inputTokens[0]
-                            : estimateTokens(systemPrompt) + estimateTokens(resolvedQuery);
-                    long out = outputTokens[0] > 0 ? outputTokens[0]
-                            : estimateTokens(response);
-
-                    TokenUsage usage = TokenUsage.of(in, out);
-                    sessionManager.addMessage(userId, session.id(), AgentMessage.assistant(response));
-                    costTracker.record(userId, session.id(), usage);
-                    long streamElapsed = System.currentTimeMillis() - startTime;
-                    int turns = stats.turns() > 0 ? stats.turns() : 1;
-                    int toolCallCount = stats.toolCalls();
-                    chatMetrics.recordSuccess(streamElapsed,
-                            in, out, turns, toolCallCount);
-                    if (streamTraceCompleted.compareAndSet(false, true)) {
-                        recordLlmCall(streamTrace, "stream", usage, streamElapsed, "ok", null);
-                        recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                                AgentScope.MAIN, traceSessionId, turns, toolCallCount,
-                                in, out, usage.cost(), response, "ok", null, requestStart, null);
-                    }
-
-                    final long finalIn = in;
-                    final long finalOut = out;
-                    final long finalTotal = usage.totalTokens();
-                    final double finalCost = usage.cost();
-                    Map<String, Object> donePayload = new LinkedHashMap<>();
-                    donePayload.put("sessionId", session.id());
-                    donePayload.put("inputTokens", finalIn);
-                    donePayload.put("outputTokens", finalOut);
-                    donePayload.put("totalTokens", finalTotal);
-                    donePayload.put("cost", finalCost);
-                    donePayload.put("citations", citations);
-                    emitter.send(SseEmitter.event().name("done").data(donePayload));
-                    emitter.complete();
-                } catch (IllegalStateException alreadyCompleted) {
-                    // Emitter may have been completed by the error path racing onComplete.
-                    log.warn("Stream emitter already completed when sending 'done' for session {}", session.id());
-                } catch (Exception e) {
-                    log.error("Stream completion failed", e);
-                    if (streamTraceCompleted.compareAndSet(false, true)) {
-                        recordLlmCall(streamTrace, "stream", new TokenUsage(),
-                                System.currentTimeMillis() - startTime, "error", e.getMessage());
-                        recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                                AgentScope.MAIN, traceSessionId,
-                                stats.turns() > 0 ? stats.turns() : 1, stats.toolCalls(),
-                                0, 0, 0.0,
-                                "", "error", e.getMessage(), requestStart, null);
-                    }
-                    emitter.completeWithError(e);
-                } finally {
-                    restoreTraceContext(prevCtx);
-                }
-            }).doOnError(e -> {
-                TraceContext prevCtx = TraceContextHolder.get();
-                TraceContextHolder.start(streamTrace);
-                log.error("Agent stream failed for session {}", session.id(), e);
-                chatMetrics.recordFailure(System.currentTimeMillis() - startTime);
-                if (streamTraceCompleted.compareAndSet(false, true)) {
-                    recordLlmCall(streamTrace, "stream", new TokenUsage(),
-                            System.currentTimeMillis() - startTime, "error", e.getMessage());
-                    recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                            AgentScope.MAIN, traceSessionId, stats.turns(), stats.toolCalls(),
-                            0, 0, 0.0,
-                            "", "error", e.getMessage(), requestStart, null);
-                }
-                try {
-                    emitter.send(SseEmitter.event().name("error")
-                            .data(java.util.Map.of("message",
+                    run.emitter.send(SseEmitter.event().name("error")
+                            .data(Map.of("message",
                                     e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName())));
-                    emitter.complete();
+                    run.completeEmitterQuietly();
                 } catch (IllegalStateException | java.io.IOException ignored) {
                     // Already completed or connection closed; nothing left to do.
-                } finally {
-                    restoreTraceContext(prevCtx);
+                } catch (Exception sendError) {
+                    log.debug("Failed to send error event session {}: {}", sid, sendError.getMessage());
                 }
-            }).doOnCancel(() -> {
-                TraceContext prevCtx = TraceContextHolder.get();
-                TraceContextHolder.start(streamTrace);
-                try {
-                    log.warn("Agent stream cancelled for session {}", session.id());
-                    if (streamTraceCompleted.compareAndSet(false, true)) {
-                        recordLlmCall(streamTrace, "stream", new TokenUsage(),
-                                System.currentTimeMillis() - startTime, "error", "cancelled");
-                        recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                                AgentScope.MAIN, traceSessionId, stats.turns(), stats.toolCalls(),
-                                0, 0, 0.0,
-                                "", "error", "cancelled", requestStart, null);
-                    }
-                } finally {
-                    restoreTraceContext(prevCtx);
-                }
-            }).subscribe();
-
-        } catch (Exception e) {
-            log.error("Failed to start agent stream for session {}", session.id(), e);
-            chatMetrics.recordFailure(System.currentTimeMillis() - startTime);
-            if (streamTraceCompleted.compareAndSet(false, true)) {
-                recordLlmCall(streamTrace, "stream", new TokenUsage(),
-                        System.currentTimeMillis() - startTime, "error", e.getMessage());
-                recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                        AgentScope.MAIN, traceSessionId, stats.turns(), stats.toolCalls(),
-                        0, 0, 0.0,
-                        "", "error", e.getMessage(), requestStart, null);
             }
-            try {
-                emitter.send(SseEmitter.event().name("error")
-                        .data(java.util.Map.of("message",
-                                e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName())));
-            } catch (Exception ignored) {
-            }
-            emitter.completeWithError(e);
+        } finally {
+            removeActiveRun(run);
+            restoreTraceContext(prevCtx);
         }
     }
 

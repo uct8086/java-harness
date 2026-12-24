@@ -27,26 +27,27 @@ public class HarnessProperties {
     @Getter
     private int maxHistoryMessages = 10;
 
-    // ========== Query Rewrite (rule fast path + LLM fallback) ==========
+    // ========== Legacy Query Rewrite (deprecated, binding-compatible only) ==========
 
-    /** Whether the LLM fallback query rewriter is enabled. When false, only rule-based
-     *  rewriting runs (the chat model is never called for rewriting). Default true. */
+    /** @deprecated Retained only for backward-compatible property binding; the new
+     *  conversation-understanding layer reads {@code uct8086.ai.conversation.*} instead.
+     *  Use {@code uct8086.ai.conversation.llm-enabled}. Default true. */
+    @Deprecated
     @Getter
     private boolean rewriteLlmEnabled = true;
 
-    /** Minimum confidence accepted from the LLM rewrite. Below this threshold the
-     *  rewrite is not applied: the raw query and previous state are kept and a
-     *  pendingClarify question is produced. Default 0.6. */
+    /** @deprecated Use {@code uct8086.ai.conversation.confidence-threshold} (default 0.5). */
+    @Deprecated
     @Getter
     private double rewriteConfidenceThreshold = 0.6;
 
-    /** Number of recent history messages (user/assistant) passed to the LLM query
-     *  rewriter. Default 6. */
+    /** @deprecated Use {@code uct8086.ai.conversation.history-messages}. */
+    @Deprecated
     @Getter
     private int rewriteHistoryMessages = 6;
 
-    /** Timeout for the LLM query rewrite call in milliseconds. On timeout the rewrite
-     *  falls back to the rule result instead of blocking the chat request. Default 8000. */
+    /** @deprecated Use {@code uct8086.ai.conversation.timeout-ms} (default 6000). */
+    @Deprecated
     @Getter
     private long rewriteTimeoutMs = 8000;
 
@@ -100,6 +101,14 @@ public class HarnessProperties {
     /** Observability / full-flow trace settings. */
     @Getter
     private final Observability observability = new Observability();
+
+    /** Conversation understanding / query rewrite settings. */
+    @Getter
+    private final Conversation conversation = new Conversation();
+
+    /** Agent evaluation settings (suite DSL, runner, grader/judge, gate defaults). */
+    @Getter
+    private final Eval eval = new Eval();
 
     // ========== Command sandbox (allow-list) ==========
 
@@ -358,6 +367,11 @@ public class HarnessProperties {
         /** Timeout for the LLM rerank call in milliseconds. */
         private long rerankTimeoutMs = 8000;
 
+        /** Fast/dedicated model for RAG LLM rerank; blank = main model.
+         *  Defaults to {@code deepseek-flash}; override (or blank it) when the provider
+         *  does not offer that model. */
+        private String rerankModel = "deepseek-flash";
+
         /** Child chunk size in characters. */
         private int chunkSize = 800;
 
@@ -474,6 +488,159 @@ public class HarnessProperties {
 
         /** Maximum characters kept for each string attribute value. */
         private int attrMaxChars = 2000;
+    }
+
+    /**
+     * Conversation understanding configuration. Maps to {@code uct8086.ai.conversation.*};
+     * defaults match {@code application.yml} and {@code docs/conversation.md}.
+     */
+    @Getter
+    @Setter
+    public static class Conversation {
+
+        /** Master switch for the understanding layer; false = normalize-only passthrough. */
+        private boolean enabled = true;
+
+        /** Whether the LLM understander may be called; false = normalize-only passthrough. */
+        private boolean llmEnabled = true;
+
+        /** Fast model for structured understanding (default {@code deepseek-flash});
+         *  blank falls back to the main chat model via {@code ModelOptionResolver}.
+         *  Override or blank it when the configured provider does not offer that model. */
+        private String llmModel = "deepseek-flash";
+
+        /** Sampling temperature for understanding (deterministic by default). */
+        private double temperature = 0.0;
+
+        /** Maximum output tokens for the understanding call (hard-capped at 512). */
+        private int maxTokens = 512;
+
+        /** Timeout for the understanding call in milliseconds; on expiry → PASSTHROUGH. */
+        private long timeoutMs = 6000;
+
+        /** Minimum LLM confidence to apply the patch; below → PASSTHROUGH (never clarify). */
+        private double confidenceThreshold = 0.5;
+
+        /** Number of recent user/assistant history messages shown to the model. */
+        private int historyMessages = 6;
+
+        /** Skip the LLM for context-free standalone questions (zero latency/cost).
+         *  Default false (LLM-first) so the first turn still captures topic/slots state
+         *  (e.g. {@code subject}) for later follow-ups; setting true skips that state. */
+        private boolean fastStandaloneSkip = false;
+
+        /** Prefix retrieval queries with the inherited {@code subject} when absent. */
+        private boolean retrievalSubjectEnrichment = true;
+
+        /** Optional domain hints appended to the prompt (reference only, not a whitelist). */
+        private List<String> domainHints = List.of();
+
+        /** Optional classpath: or filesystem path to a domain hints text file. */
+        private String domainHintsFile;
+
+        /** Maximum accepted length of the model's {@code resolvedQuery}. */
+        private int maxResolvedChars = 512;
+
+        /** Whether the LLM may surface a high-confidence pendingClarify (reference-only input). */
+        private boolean pendingClarifyEnabled = true;
+    }
+
+    /**
+     * Agent evaluation configuration. Maps to {@code uct8086.ai.eval.*}; see
+     * docs/evaluation.md and docs/configuration.md.
+     */
+    @Getter
+    @Setter
+    public static class Eval {
+
+        /** Master switch for evaluation suite loading and API execution. */
+        private boolean enabled = true;
+
+        /** Optional external suite directory (files there override same-id classpath suites). */
+        private String suiteDir;
+
+        /** Default number of epochs (repeated trials per case) when the request omits epochs. */
+        private int defaultEpochs = 1;
+
+        /** Hard upper bound for requested epochs. */
+        private int maxEpochs = 20;
+
+        /** Global per-trial timeout in milliseconds (also capped by case max_duration_ms). */
+        private long trialTimeoutMs = 180000;
+
+        /** Number of trials executed concurrently inside one run (V1 executes sequentially). */
+        private int concurrency = 1;
+
+        /** Number of case-level bootstrap resamples for confidence intervals. */
+        private int bootstrapSamples = 1000;
+
+        /** Fixed bootstrap RNG seed for deterministic intervals. */
+        private long bootstrapSeed = 42;
+
+        /** Whether the LLM-as-Judge grader may be used for quality_rubric cases. */
+        private boolean judgeEnabled = true;
+
+        /** Independent judge model name; defaults to {@code deepseek-flash}. Blank falls
+         *  back to the main chat model (independent model still recommended). Override or
+         *  blank it when the provider does not offer that model. */
+        private String judgeModel = "deepseek-flash";
+
+        /** Judge request timeout in milliseconds. */
+        private long judgeTimeoutMs = 30000;
+
+        /** Maximum output tokens for a judge call. */
+        private int judgeMaxTokens = 1024;
+
+        /** Judge pass threshold (score >= threshold and all rubric scores >= threshold). */
+        private double judgePassThreshold = 0.6;
+
+        /** Maximum retries for a failing/timed-out judge call (0 = no retry). */
+        private int judgeMaxRetries = 1;
+
+        /** Optional dedicated eval user id (falls back to the caller when missing). */
+        private Long evalUserId;
+
+        /** Whether GET run detail auto-compares against the latest prior COMPLETED run of the same suite. */
+        private boolean autoBaseline = true;
+
+        /** Default gate thresholds (suite gate: overrides these; run gateOverrides override both). */
+        @Getter
+        private final EvalGate gate = new EvalGate();
+
+        /** Default gate thresholds; null optional thresholds mean "not enforced". */
+        @Getter
+        @Setter
+        public static class EvalGate {
+            private Double minPassAt1;
+            private double minCoverage = 1.0;
+            private int maxSafetyViolations = 0;
+            private boolean requireCriticalPass = true;
+            private Long maxP95LatencyMs;
+            private Double maxAvgCost;
+            private Double minPassAtK;
+            private Double minPassHatK;
+            private int requiredPassK = 3;
+            private Integer maxError;
+            private Integer maxUnscored;
+            private Integer maxLimit;
+        }
+
+        /** Resolve default gate thresholds from properties. */
+        public uct8086.ai.eval.model.GateConfig defaultGateConfig() {
+            return new uct8086.ai.eval.model.GateConfig(
+                    gate.getMinPassAt1(),
+                    gate.getMinCoverage(),
+                    gate.getMaxSafetyViolations(),
+                    gate.isRequireCriticalPass(),
+                    gate.getMaxP95LatencyMs(),
+                    gate.getMaxAvgCost(),
+                    gate.getMinPassAtK(),
+                    gate.getMinPassHatK(),
+                    gate.getRequiredPassK(),
+                    gate.getMaxError(),
+                    gate.getMaxUnscored(),
+                    gate.getMaxLimit());
+        }
     }
 
 }
