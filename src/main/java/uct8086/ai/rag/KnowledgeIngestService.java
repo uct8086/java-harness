@@ -85,20 +85,46 @@ public class KnowledgeIngestService {
     public KnowledgeIngestResult ingest(Long userId, KnowledgeIngestCommand command) {
         long start = System.currentTimeMillis();
         try {
-            return doIngest(userId, command, start);
+            return doIngest(userId, command, start, false);
         } catch (RuntimeException e) {
-            Map<String, Object> attrs = new LinkedHashMap<>();
-            attrs.put("status", STATUS_FAILED);
-            attrs.put("error", e.getMessage());
-            attrs.put("contentChars", command != null && command.content() != null
-                    ? command.content().length() : 0);
-            trace("knowledge_ingest", "ingest", "error", start, attrs);
+            traceIngestFailure(command, start, e, false);
             throw e;
         }
     }
 
-    private KnowledgeIngestResult doIngest(Long userId, KnowledgeIngestCommand command, long start) {
-        if (userId == null) {
+    /**
+     * Ingest a historical/shared document without an owner ({@code owner_user_id=NULL},
+     * {@code visibility=shared}). Used by {@link LegacyKnowledgeMigrator} to move legacy
+     * {@code vector_store} knowledge rows into the MySQL truth source + knowledge vector
+     * table. Dedupe checks any active document with the same content hash (any owner).
+     */
+    @Transactional
+    public KnowledgeIngestResult ingestLegacy(KnowledgeIngestCommand command) {
+        long start = System.currentTimeMillis();
+        try {
+            return doIngest(null, command, start, true);
+        } catch (RuntimeException e) {
+            traceIngestFailure(command, start, e, true);
+            throw e;
+        }
+    }
+
+    private void traceIngestFailure(KnowledgeIngestCommand command, long start,
+                                    RuntimeException e, boolean legacy) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        attrs.put("status", STATUS_FAILED);
+        attrs.put("error", e.getMessage());
+        attrs.put("contentChars", command != null && command.content() != null
+                ? command.content().length() : 0);
+        if (legacy) {
+            attrs.put("legacy", true);
+        }
+        trace("knowledge_ingest", legacy ? "ingest.legacy" : "ingest", "error", start, attrs);
+    }
+
+    private KnowledgeIngestResult doIngest(Long userId, KnowledgeIngestCommand command,
+                                           long start, boolean legacy) {
+        if (!legacy && userId == null) {
             throw new KnowledgeValidationException("userId 不能为空");
         }
         if (command == null) {
@@ -116,16 +142,24 @@ public class KnowledgeIngestService {
         }
 
         String contentHash = sha256(content);
-        String visibility = normalizeVisibility(command.visibility(), cfg.getDefaultVisibility());
+        String visibility = legacy ? VISIBILITY_SHARED
+                : normalizeVisibility(command.visibility(), cfg.getDefaultVisibility());
         String collection = normalizeCollection(command.collection());
         String title = inferTitle(content, command.title());
         String sourceType = normalizeSourceType(command.sourceType());
+        if (legacy && (command.sourceType() == null || command.sourceType().isBlank())) {
+            sourceType = "legacy";
+        }
         String sourceRef = truncateToNull(command.sourceRef(), 512);
         String mimeType = truncateToNull(command.mimeType(), 128);
         Map<String, Object> safeMetadata = sanitizeMetadata(command.metadata());
 
         // Idempotency: same owner + same content hash + active document -> return existing.
-        KnowledgeDocumentEntity existing = repository.findActiveDuplicate(userId, contentHash);
+        // Legacy ingestion dedupes against any active document (any owner), because
+        // historical knowledge is global/shared.
+        KnowledgeDocumentEntity existing = legacy
+                ? repository.findActiveByContentHash(contentHash)
+                : repository.findActiveDuplicate(userId, contentHash);
         if (existing != null) {
             log.info("[KNOWLEDGE-INGEST] duplicate content userId={} hash={} existingId={}",
                     userId, contentHash.substring(0, 12), existing.getId());
@@ -141,6 +175,9 @@ public class KnowledgeIngestService {
                     existing.getVisibility() == null ? visibility : existing.getVisibility());
             Map<String, Object> attrs = ingestAttributes(result, content.length(), contentHash);
             attrs.put("dedupe", true);
+            if (legacy) {
+                attrs.put("legacy", true);
+            }
             trace("knowledge_ingest", "ingest.duplicate", "ok", start, attrs);
             return result;
         }
@@ -148,7 +185,7 @@ public class KnowledgeIngestService {
         LocalDateTime now = LocalDateTime.now();
         KnowledgeDocumentEntity document = new KnowledgeDocumentEntity();
         document.setId(UUID.randomUUID().toString());
-        document.setOwnerUserId(userId);
+        document.setOwnerUserId(legacy ? null : userId);
         document.setVisibility(visibility);
         document.setCollection(collection);
         document.setTitle(title);
@@ -173,8 +210,8 @@ public class KnowledgeIngestService {
         document.setUpdatedAt(LocalDateTime.now());
         repository.updateDocument(document);
 
-        log.info("[KNOWLEDGE-INGEST] userId={} documentId={} chunks={} parents={} status={} collection={} visibility={}",
-                userId, document.getId(), built.childChunks().size(), built.parentChunks().size(),
+        log.info("[KNOWLEDGE-INGEST] userId={} legacy={} documentId={} chunks={} parents={} status={} collection={} visibility={}",
+                userId, legacy, document.getId(), built.childChunks().size(), built.parentChunks().size(),
                 document.getStatus(), collection, visibility);
         if (!indexed) {
             Map<String, Object> attrs = new LinkedHashMap<>();
@@ -197,7 +234,10 @@ public class KnowledgeIngestService {
                 title, false, STATUS_ACTIVE, null, collection, visibility);
         Map<String, Object> attrs = ingestAttributes(result, content.length(), contentHash);
         attrs.put("dedupe", false);
-        trace("knowledge_ingest", "ingest", "ok", start, attrs);
+        if (legacy) {
+            attrs.put("legacy", true);
+        }
+        trace("knowledge_ingest", legacy ? "ingest.legacy" : "ingest", "ok", start, attrs);
         return result;
     }
 

@@ -39,6 +39,8 @@ import uct8086.ai.rag.KnowledgeService;
 import uct8086.ai.rag.KnowledgeValidationException;
 import uct8086.ai.rag.KnowledgeWikiDetail;
 import uct8086.ai.rag.KnowledgeWikiService;
+import uct8086.ai.rag.LegacyKnowledgeMigrator;
+import uct8086.ai.rag.LegacyMigrationResult;
 import uct8086.ai.rag.WikiBuildRequest;
 import uct8086.ai.rag.WikiBuildResult;
 import uct8086.ai.rag.WikiBuildService;
@@ -98,6 +100,9 @@ public class HarnessController {
 
     @Autowired(required = false)
     private WikiBuildService wikiBuildService;
+
+    @Autowired(required = false)
+    private LegacyKnowledgeMigrator legacyKnowledgeMigrator;
 
     public HarnessController(AgentEngine agentEngine,
                              ToolRegistry toolRegistry,
@@ -513,6 +518,39 @@ public class HarnessController {
     }
 
     /**
+     * Migrate historical knowledge vectors from the legacy {@code public.vector_store}
+     * table into the MySQL truth source + isolated knowledge vector table. Synchronous;
+     * always returns HTTP 200 JSON (failure responses carry {@code ok=false + error}).
+     */
+    @PostMapping("/knowledge/migrate-legacy")
+    public Map<String, Object> migrateLegacyKnowledge(
+            @RequestBody(required = false) LegacyMigrationRequest request) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        Integer limit = request != null ? request.limit() : null;
+        if (limit != null && limit < 1) {
+            throw new KnowledgeValidationException("limit 必须大于 0");
+        }
+        boolean dryRun = request != null && Boolean.TRUE.equals(request.dryRun());
+        if (legacyKnowledgeMigrator == null) {
+            return LegacyMigrationResult.failure("迁移服务不可用").toResponseMap();
+        }
+        try {
+            LegacyMigrationResult result = legacyKnowledgeMigrator.migrate(limit, dryRun);
+            if (result == null) {
+                return LegacyMigrationResult.failure("迁移服务返回空结果").toResponseMap();
+            }
+            return result.toResponseMap();
+        } catch (KnowledgeValidationException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("Legacy knowledge migration failed userId={}: {}", userId, e.getMessage());
+            return LegacyMigrationResult.failure(e.getMessage() != null
+                    ? e.getMessage() : e.getClass().getSimpleName()).toResponseMap();
+        }
+    }
+
+    /**
      * Response item for {@code GET /api/knowledge/search}. Keeps the legacy
      * {@code content}/{@code metadata} fields and appends the new source/citation fields.
      */
@@ -526,6 +564,13 @@ public class HarnessController {
      */
     public record IngestRequest(String content, Map<String, Object> metadata,
                                 String title, String collection, String visibility) {}
+
+    /**
+     * Optional payload for {@code POST /api/knowledge/migrate-legacy}. Both fields are
+     * optional: {@code limit} defaults to {@code rag.legacy-migration-batch-size}
+     * (clamped to 1..500), {@code dryRun} defaults to {@code false}.
+     */
+    public record LegacyMigrationRequest(Integer limit, Boolean dryRun) {}
 
     // ========== Knowledge Wiki (LLM Wiki, phase B) ==========
 

@@ -52,17 +52,19 @@
         ├─ inject-max-chars=4000 硬预算截断
         └─ RagContext(text, citations, injectedChunkIds, estimatedTokens, route="classic", strategy)
         ▼
-  systemPrompt + "\n\n" + RagContext.text；空/异常降级返回原 prompt
+  RagEnrichment(prompt = systemPrompt + "\n\n" + RagContext.text, citations = RagContext.citations)
+  空/异常降级返回原 prompt + 空 citations
+  聊天响应 AgentLoopResult.citations / 流式 SSE done.citations 返回本轮引用（见 4.6）
 
 Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀）
   knowledge_search(query, topK?, collection?) → KnowledgeService.search
   knowledge_read(chunkId | documentId)        → KnowledgeService.read
 ```
 
-日志标签：`[RAG-ROUTE]`、`[RAG-SEARCH]`、`[RAG-RERANK]`、`[KNOWLEDGE-INGEST]`、
-`[KNOWLEDGE-INDEX]`、`[KNOWLEDGE-SEARCH]`、`[KNOWLEDGE-DELETE]`、`[KNOWLEDGE-REINDEX]`、
-`[KNOWLEDGE-TOOL]`。日志 pattern 在原有格式中增加 `[%X{traceId:-}]`（请求 traceId，未设置时为 `-`），
-并同时写入 MySQL `harness_trace_event`（见第 10 节「可观测与 Trace」）。
+日志标签：`[RAG-ROUTE]`、`[RAG-SEARCH]`、`[RAG-RERANK]`、`[RAG-MIGRATE-LEGACY]`、
+`[KNOWLEDGE-INGEST]`、`[KNOWLEDGE-INDEX]`、`[KNOWLEDGE-SEARCH]`、`[KNOWLEDGE-DELETE]`、
+`[KNOWLEDGE-REINDEX]`、`[KNOWLEDGE-TOOL]`。日志 pattern 在原有格式中增加 `[%X{traceId:-}]`
+（请求 traceId，未设置时为 `-`），并同时写入 MySQL `harness_trace_event`（见第 10 节「可观测与 Trace」）。
 
 ---
 
@@ -186,10 +188,11 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `wiki-build-max-chunks` | `40` | 构建 wiki 最多取用的 chunk 数 |
 | `wiki-build-max-chars` | `16000` | 构建 wiki 候选源内容总字符上限 |
 | `wiki-build-timeout-ms` | `30000` | 构建 wiki 的 LLM 调用超时（毫秒，超时失败保留旧页） |
-| `wiki-auto-refresh-enabled` | `false` | 是否启用定时刷新构建 stale wiki |
+| `wiki-auto-refresh-enabled` | `true` | 是否启用定时刷新构建 stale wiki（默认开启；设为 `false` 可关闭） |
 | `wiki-refresh-cron` | `0 0 4 * * *` | 定时刷新 cron（`@Scheduled` 占位符） |
 | `wiki-refresh-max-pages` | `5` | 每次定时刷新最多重建的 stale 页数 |
 | `wiki-build-cost-session` | `rag-wiki-build` | wiki 构建 LLM 用量记账伪会话（`CostTracker`） |
+| `legacy-migration-batch-size` | `100` | `POST /api/knowledge/migrate-legacy` 默认扫描批大小（请求 `limit` 未传时使用，1..500） |
 
 ---
 
@@ -232,7 +235,8 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 - 空白/超长内容、非法 visibility → 400。
 - 向量索引失败：文档与分块仍落 MySQL，`status=failed`，返回 `success=false` + `error`；恢复后调用 reindex。
 - 同用户同内容重复提交：返回已有文档（`deduplicated=true`），不重复切块/索引。
-- 旧版无 `type=knowledge` 的 `vector_store` 历史知识向量不自动迁移，请重新 ingest。
+- 旧版无 `type=knowledge` 的 `vector_store` 历史知识向量不自动迁移，可调用
+  `POST /api/knowledge/migrate-legacy` 批量迁移（见 4.5），或重新 ingest。
 
 ### 4.2 兼容：`GET /api/knowledge/search`
 
@@ -290,6 +294,91 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 `KnowledgeWikiDetail` 字段：`wikiId`、`title`、`topic`、`summary`、`content`、`sourceRefs`（`[{citationIndex, chunkId, documentId, contentHash, title, sectionPath, collection}]`）、`status`、`version`、`visibility`、`ownerUserId`、`collection`、`lastBuiltAt`、`createdAt`、`updatedAt`。
 
+### 4.5 新增：`POST /api/knowledge/migrate-legacy`（历史知识迁移）
+
+将旧 `public.vector_store` 中历史上未标记 `type=knowledge` 的知识向量（排除 `type=memory` 与已标记 `type=knowledge` 的行）同步迁移到 MySQL 真相源 + 独立 `knowledge_chunk_vec`。需登录（`CurrentUser.requireId()`），同步执行。
+
+请求（body 可空，字段均可选）：
+
+```json
+{"limit": 100, "dryRun": false}
+```
+
+- `limit`：可选，默认 `uct8086.ai.rag.legacy-migration-batch-size`（100）；`<1` → 400 `{"error":"knowledge_rejected","message":"..."}`；大于 500 自动 clamp 到 500。
+- `dryRun`：可选，默认 `false`；为 `true` 时只统计 `would migrate`，不写 MySQL、不删旧向量。
+
+响应（HTTP 200 JSON；失败也返回 HTTP 200 JSON）：
+
+```json
+{
+  "ok": true,
+  "dryRun": false,
+  "scanned": 10,
+  "migrated": 8,
+  "duplicate": 1,
+  "skippedEmpty": 1,
+  "failed": 0,
+  "deletedLegacy": 9,
+  "errors": [{"legacyId": "uuid", "error": "..."}]
+}
+```
+
+- `scanned`：本批扫描到的旧行数；`migrated`：成功迁移（dryRun 下为将迁移）的行数；`duplicate`：MySQL 已存在相同 `content_hash` 的 active 文档（任意 owner/visibility）而跳过入库的行数；`skippedEmpty`：正文为空/空白而跳过的行数；`failed`：ingest 失败/异常的行数；`deletedLegacy`：成功从旧 `vector_store` 删除的旧行数（迁移成功、重复跳过、空行清理的删除均计入）；`errors` 最多保留前 20 条。
+- 旧行逐行处理：metadata JSON 解析失败按空 map 处理；标题依次取 metadata `title`/`name`/`filename`/`subject`/`topic` 首个非空字符串，否则 `历史知识文档 <id 前 8 位>`；collection 取 `collection`/`kb`/`collection_name` 首个非空字符串；`source_ref` 取 `source`/`url`（≤512）；metadata 透传但经 ingest 白名单过滤（不污染权限）；迁移文档固定 `owner_user_id=NULL`、`visibility=shared`、`source_type=legacy`。
+- 迁移成功（`result.success()`）后调用旧 `pgVectorStore.delete(List.of(oldId))` 删除旧行；删除失败只记 error、不回滚迁移；ingest 失败/异常保留旧行便于重试；空内容行跳过并尽量清理旧行以避免阻塞后续批次；重复内容跳过入库并清理旧行（dryRun 不写不删）。
+- 迁移服务不可用/查询旧表失败返回 `{"ok": false, "error": "..."}`（HTTP 200）。
+- 日志 `[RAG-MIGRATE-LEGACY]`；Trace stage `knowledge_migrate_legacy`（`scanned/migrated/duplicate/skippedEmpty/failed/deletedLegacy/dryRun/durationMs/status/error`）。
+- Web 前端：`/knowledge` 页「旧数据迁移」tab（`KnowledgeMigratorPanel.vue`）提供 limit/dryRun 与统计/errors 展示。
+
+### 4.6 聊天响应 / SSE 引用返回
+
+`AgentEngine.enrichWithRag` 返回 `RagEnrichment(prompt, citations)`，保留本轮 `RagContext.citations()`；同步与流式路径均捕获 citations 并返回给前端。引用对象直接使用 `RagCitation`：
+
+`citationIndex, chunkId, documentId, title, sectionPath, collection, score, wikiId, sourceRefs`
+
+经典引用与 wiki-first 引用字段形状兼容（wiki 引用 `chunkId/documentId` 为 null、`wikiId`/`sourceRefs` 有值）。
+
+- 同步 `POST /api/chat`、`POST /api/chat-with-context`：`AgentLoopResult` 新增 `citations` 字段（空时 `[]`，不为 null）；成功与失败路径都携带已构建的本轮引用；澄清（clarification）返回 `[]`。旧客户端忽略新字段即可。
+- 流式 `POST /api/chat/stream`：`done` 事件 payload 增加 `citations`；澄清短路的 `done` 事件同样返回 `citations: []`。
+
+同步响应片段示例：
+
+```json
+{
+  "response": "...",
+  "turns": 1,
+  "toolCalls": [],
+  "tokenUsage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120, "cost": 0.001},
+  "success": true,
+  "error": null,
+  "pendingClarify": null,
+  "citations": [
+    {
+      "citationIndex": 1,
+      "chunkId": "c1",
+      "documentId": "d1",
+      "title": "部署手册",
+      "sectionPath": "概述 > 安装",
+      "collection": "docs",
+      "score": 0.82,
+      "wikiId": null,
+      "sourceRefs": []
+    }
+  ]
+}
+```
+
+流式 `done` 事件示例：
+
+```text
+event:done
+data:{"sessionId":"s1","inputTokens":100,"outputTokens":20,"totalTokens":120,"cost":0.001,"citations":[{"citationIndex":1,"chunkId":"c1","documentId":"d1","title":"部署手册","sectionPath":"概述 > 安装","collection":"docs","score":0.82,"wikiId":null,"sourceRefs":[]}]}
+```
+
+无 RAG / 未命中 / 降级时 `citations` 为 `[]`。
+
+Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到对应助手消息，`CitationsPanel.vue` 展示 `[n]`/标题/章节/collection/score/IDs 与 wiki `sourceRefs`（展开/收起）。
+
 ---
 
 ## 5. Agentic 工具与提示
@@ -330,8 +419,9 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
   默认模式直连宿主机 MySQL，不运行 `mysql-migrate`，需手动执行上述脚本。
 - **PostgreSQL**：`knowledge_chunk_vec` 表由 `PgVectorConfig.knowledgeVectorStore` 启动时
   `initializeSchema(true)` 自动创建；无需手工 SQL。Memory 仍使用 `pgVectorStore`（`vector_store`），互不影响。
-- **历史数据**：旧 `vector_store` 中无 `type=knowledge` 的知识向量不自动迁移；升级后重新调用
-  `POST /api/knowledge/ingest` 即可写入新表/真相源。
+- **历史数据**：旧 `vector_store` 中无 `type=knowledge` 的知识向量不自动迁移；升级后可调用
+  `POST /api/knowledge/migrate-legacy` 批量迁移（见 4.5，支持 `dryRun` 预演与 `limit` 分批），
+  或重新调用 `POST /api/knowledge/ingest` 写入新表/真相源。
 
 ---
 
@@ -357,7 +447,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 - `rag/TextChunkerTest`、`rag/KnowledgeIngestServiceTest`、`rag/KnowledgeVectorServiceTest`、
   `rag/KnowledgeServiceTest`、`rag/RagRerankerTest`、`rag/RagContextBuilderTest`、
-  `rag/KnowledgeToolsTest`、`rag/KnowledgeToolRegistrationTest`
+  `rag/KnowledgeToolsTest`、`rag/KnowledgeToolRegistrationTest`、`rag/LegacyKnowledgeMigratorTest`
 - `core/engine/AgentEngineRagTest`、`core/prompt/PromptAssemblerKnowledgeTest`
 - `api/HarnessControllerKnowledgeTest`
 - 阶段 B：`rag/KnowledgeWikiServiceTest`、`rag/WikiBuildServiceTest`、`rag/RagContextBuilderWikiTest`、
@@ -415,7 +505,7 @@ mvn -q test
 4. **严格校验**：`title`/`content` 非空；`sourceChunkIds` 非空、元素必须是候选 chunkId 子集（出现任何候选外 id 直接失败，不静默丢弃）、去重保序；非法 JSON / 解析失败 / 超时 / 异常统一返回失败 `WikiBuildResult(success=false, error=...)`，**不写半截数据、保留旧页**，日志 `[RAG-WIKI-BUILD]`。
 5. **落库**：按 `sourceChunkIds` 顺序构建 `WikiSourceRef`（citationIndex 从 1 开始 + candidate 的 documentId/contentHash/title/sectionPath/collection），调用 `KnowledgeWikiService.saveBuilt`（新建 version=1 或更新 version+1、status=active、last_built_at）。
 6. **记账与观测**：取到 usage 时 `CostTracker.record(userId, rag.wiki-build-cost-session="rag-wiki-build", usage)`；trace `wiki_build`（wikiId/topic/collection/actor/sourceChunkIds/version/inputTokens/outputTokens/cost/durationMs/status/error）；`ChatMetrics.recordWikiBuild(success, durationMs)`。
-7. **可选定时刷新**：`@Scheduled(cron="${uct8086.ai.rag.wiki-refresh-cron:0 0 4 * * *}")`；仅 `wiki-auto-refresh-enabled=true` 执行；每次最多 `wiki-refresh-max-pages=5` 个 stale 页，按已有 `sourceRefs` 重建；Redis 锁 `harness:wiki:refresh:{wikiId}` best-effort（失败则继续，不阻断）；单个页失败 warn 后继续，默认关闭。
+7. **定时自动刷新（默认开启）**：`@Scheduled(cron="${uct8086.ai.rag.wiki-refresh-cron:0 0 4 * * *}")`；默认 `wiki-auto-refresh-enabled=true`（设为 `false` 可关闭）；每次最多 `wiki-refresh-max-pages=5` 个 stale 页，按已有 `sourceRefs` 重建；Redis 锁 `harness:wiki:refresh:{wikiId}` best-effort（失败则继续，不阻断）；单个页失败 warn 后继续。
 
 请求示例：
 
@@ -469,6 +559,24 @@ mvn -q test
 `X-Trace-Id`；事件 append-only 写入 MySQL `harness_trace_event`（best-effort：DB/序列化失败只
 warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]`。
 
+**Trace 上下文与字段保证：**
+
+- 同一请求内所有事件共享父请求 `trace_id` 与同一 `user_id`/`session_id`：Spring AI
+  会在自己的线程（流式路径为 Reactor `boundedElastic`）执行工具回调，`AgentEngine.buildToolCallbacks`
+  会捕获父请求 `TraceContext`（traceId/userId/sessionId）并在每个工具回调执行前后绑定/恢复
+  `TraceContextHolder` 与 MDC（`try/finally`，异常路径也恢复/清理，线程池复用不残留）。
+  因此工具内日志 `[traceId]` 非空，`knowledge_tool.search`、`wiki_search`、以及工具内部
+  `KnowledgeService` 记录的 `vector_recall`/`sparse_recall` 等事件与主请求同 trace_id 且带
+  user_id/session_id，不会产生随机新 trace_id 或 NULL 用户/会话。自定义 Harness 工具与 MCP
+  回调均被同一包装覆盖。
+- `request.complete`（以及 `ChatMetrics.recordSuccess`）的 `turns` 为**真实模型调用轮次**
+  （每轮一次模型调用，例如首轮模型调用发起工具 + 工具结果后的最终模型调用 = 2）；
+  `toolCallCount` 为**工具回调实际执行次数**（每次 `knowledge_search`/`wiki_search`/MCP 等工具
+  调用计一次，不依赖流式文本分片）。同步与流式语义一致；异常/取消路径保留已经发生的计数。
+- `llm_call.attributes.model` 始终为非空实际模型名：优先 `uct8086.ai.model` 覆盖，其次
+  `spring.ai.openai.chat.options.model`（可由 `SPRING_AI_MODEL` 注入），再回退到 ChatModel
+  默认 options，最终 fallback 为 `unknown`；同步、流式、错误路径均写入。
+
 ### 10.1 事件表 `harness_trace_event`
 
 | 列 | 说明 |
@@ -512,10 +620,11 @@ warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]
 | `fusion` | RRF 融合排序 | `vectorHits`、`sparseHits`、`fusedCount`、`rrfK`、`hybridEnabled`、`strategy`、`candidateIds`、`durationMs` |
 | `rerank` | LLM 精排尝试 | `candidateCount`、`selectedIds`、`reranked`、`durationMs`、`error` |
 | `context_build` | 注入块构建 | `citationCount`、`injectedChunkIds`、`chars`、`estimatedTokens`、`durationMs` |
-| `llm_call` | Agent 主模型调用（同步/流式） | `model`、`mode`（`sync`/`stream`）、`inputTokens`、`outputTokens`、`cost`、`durationMs`、`status`、`error` |
+| `llm_call` | Agent 主模型调用（同步/流式） | `model`（非空，来自 Spring AI 配置/覆盖或 fallback `unknown`）、`mode`（`sync`/`stream`）、`inputTokens`、`outputTokens`、`cost`、`durationMs`、`status`、`error` |
 | `knowledge_ingest` | ingest 成功/重复/失败/校验失败 | `documentId`、`title`、`collection`、`visibility`、`chars`、`chunks`、`contentHash`、`dedupe`、`status`、`error`、`durationMs` |
 | `knowledge_delete` | 删除文档 | `documentId`、`chunksRemoved`、`vectorsRemoved`、`wikiStaleIds`、`status`、`reason` |
 | `knowledge_reindex` | 重建索引 | `documentId`、`version`、`chunksRemoved`、`vectorsRemoved`、`chunks`、`wikiStaleIds`、`status`、`error` |
+| `knowledge_migrate_legacy` | 旧 `vector_store` 历史知识迁移（`LegacyKnowledgeMigrator`） | `scanned`、`migrated`、`duplicate`、`skippedEmpty`、`failed`、`deletedLegacy`、`dryRun`、`durationMs`、`status`、`error` |
 | `knowledge_tool.search` | `knowledge_search` 工具 | `query`、`topK`、`collection`、`hitIds`、`hitScores`、`consumedFiltered`、`chars`、`durationMs`、`error` |
 | `knowledge_tool.read` | `knowledge_read` 工具 | `chunkId`、`documentId`、`title`、`hitIds`、`chars`、`truncated`、`durationMs`、`error` |
 | `wiki_search` | `WikiSearchTool` | `query`、`topK`、`hitIds`、`scores`、`chars`、`durationMs`、`error` |
@@ -583,10 +692,10 @@ WHERE status IN ('error', 'degraded', 'skipped')
 ORDER BY id DESC
 LIMIT 200;
 
--- 4) 知识入链路（ingest/delete/reindex）事件
+-- 4) 知识入链路（ingest/delete/reindex/migrate-legacy）事件
 SELECT created_at, trace_id, stage, status, duration_ms, attributes_json
 FROM harness_trace_event
-WHERE stage IN ('knowledge_ingest', 'knowledge_delete', 'knowledge_reindex')
+WHERE stage IN ('knowledge_ingest', 'knowledge_delete', 'knowledge_reindex', 'knowledge_migrate_legacy')
 ORDER BY id DESC
 LIMIT 200;
 ```
@@ -597,3 +706,5 @@ LIMIT 200;
 - `observability/TraceContextTest`（ThreadLocal + MDC 设置与清理、跨线程显式传递、Noop）。
 - `observability/TraceFilterTest`（`X-Trace-Id` 读取/生成/回写、请求后清理）。
 - 主链路测试断言 stage 事件：`KnowledgeIngestServiceTest`（`knowledge_ingest`/`knowledge_delete`/`knowledge_reindex`）、`KnowledgeServiceTest`（`vector_recall`/`sparse_recall`/`fusion`/`rerank`）、`RagContextBuilderTest`（`rag_route`/`rag_retrieve`/`context_build`）、`KnowledgeToolsTest`（`knowledge_tool.search`/`knowledge_tool.read`）、`AgentEngineRagTest`（`request.start`/`query_rewrite`/`skill_route`/`memory_retrieve`/`llm_call`/`request.complete`）、`HarnessControllerTraceTest`（trace 查询 API 权限/过滤/校验）。
+- Trace 上下文/统计保证：`TraceContextToolCallbackTest` 与 `AgentEngineToolTraceTest`（工具在另一线程/脏上下文执行时继承父 trace/MDC、工具内 `TraceRecorder` 事件同 trace/user/session、执行后恢复/清理与异常清理、工具调用计数）、`AgentEngineStreamStatsTest`（流式 `turns`/`toolCallCount` 写入 `request.complete` 与 `ChatMetrics`，错误路径保留计数）、`AgentEngineTraceModelTest`（`llm_call.attributes.model` 同步/流式/错误路径非空且等于配置值）。
+- 查询改写：`HybridQueryRewriterTest`（空 state/无历史/无依赖信号的独立完整问题跳过 LLM 快路径与依赖信号判断）、`LlmBasedRewriterTest`（LLM 超时/异常/非法 JSON 降级为规则结果）、`HarnessPropertiesTest`（`rewrite-timeout-ms` 默认值与绑定）。

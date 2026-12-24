@@ -45,6 +45,11 @@ public class HarnessProperties {
     @Getter
     private int rewriteHistoryMessages = 6;
 
+    /** Timeout for the LLM query rewrite call in milliseconds. On timeout the rewrite
+     *  falls back to the rule result instead of blocking the chat request. Default 8000. */
+    @Getter
+    private long rewriteTimeoutMs = 8000;
+
     /** MCP tool call request timeout in seconds. A slow/unresponsive MCP server will
      *  fail the call after this duration instead of blocking the agent loop. */
     @Getter
@@ -430,8 +435,8 @@ public class HarnessProperties {
         /** Timeout for the wiki builder LLM call in milliseconds (phase B). */
         private long wikiBuildTimeoutMs = 30000;
 
-        /** Whether stale wiki pages are rebuilt by a scheduled job (phase B). */
-        private boolean wikiAutoRefreshEnabled = false;
+        /** Whether stale wiki pages are rebuilt by a scheduled job (phase B). Default true. */
+        private boolean wikiAutoRefreshEnabled = true;
 
         /** Cron for the optional stale-wiki refresh job (phase B). */
         private String wikiRefreshCron = "0 0 4 * * *";
@@ -444,6 +449,9 @@ public class HarnessProperties {
 
         /** CostTracker pseudo session for RAG rerank usage. */
         private String rerankCostSession = "rag-rerank";
+
+        /** Default batch size scanned by legacy vector_store knowledge migration. */
+        private int legacyMigrationBatchSize = 100;
     }
 
     /**

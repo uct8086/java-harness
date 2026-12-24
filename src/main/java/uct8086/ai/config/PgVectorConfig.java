@@ -23,6 +23,17 @@ public class PgVectorConfig {
     @Value("${pgvector.datasource.password}")
     private String password;
 
+    /**
+     * Dedicated JDBC access to the legacy {@code public.vector_store} table, used by
+     * {@code LegacyKnowledgeMigrator} to scan historical knowledge vectors that predate
+     * the isolated {@code knowledge_chunk_vec} table. Existing {@link #pgVectorStore}
+     * and {@link #knowledgeVectorStore} behavior is unchanged.
+     */
+    @Bean("pgVectorJdbcTemplate")
+    public JdbcTemplate pgVectorJdbcTemplate() {
+        return new JdbcTemplate(createDataSource());
+    }
+
     @Bean("pgVectorStore")
     public VectorStore pgVectorStore(
             @Qualifier("ollamaEmbeddingModel") EmbeddingModel embeddingModel) {

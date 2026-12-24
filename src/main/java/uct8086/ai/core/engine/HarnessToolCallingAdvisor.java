@@ -4,10 +4,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.jspecify.annotations.NonNull;
+import reactor.core.publisher.Flux;
 import org.springframework.ai.chat.client.ChatClientRequest;
 import org.springframework.ai.chat.client.ChatClientResponse;
 import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
 import org.springframework.ai.chat.client.advisor.api.CallAdvisorChain;
+import org.springframework.ai.chat.client.advisor.api.StreamAdvisorChain;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.model.tool.ToolCallingManager;
@@ -34,11 +36,24 @@ public class HarnessToolCallingAdvisor extends ToolCallingAdvisor {
     /** Context key for turn counter ({@code int[1]}) in {@link ChatClientResponse#context()}. */
     public static final String CONTEXT_TURNS = "uct8086.turns";
 
+    /** Optional shared per-request counters (model turns + tool callback invocations). */
+    private final AgentLoopStats stats;
+
     public HarnessToolCallingAdvisor(ToolCallingManager toolCallingManager,
                                       ToolExecutionEligibilityChecker toolExecutionEligibilityChecker,
                                       int advisorOrder,
                                       boolean conversationHistoryEnabled) {
+        this(toolCallingManager, toolExecutionEligibilityChecker, advisorOrder,
+                conversationHistoryEnabled, null);
+    }
+
+    public HarnessToolCallingAdvisor(ToolCallingManager toolCallingManager,
+                                      ToolExecutionEligibilityChecker toolExecutionEligibilityChecker,
+                                      int advisorOrder,
+                                      boolean conversationHistoryEnabled,
+                                      AgentLoopStats stats) {
         super(toolCallingManager, toolExecutionEligibilityChecker, advisorOrder, conversationHistoryEnabled);
+        this.stats = stats;
     }
 
     /**
@@ -47,10 +62,18 @@ public class HarnessToolCallingAdvisor extends ToolCallingAdvisor {
     public HarnessToolCallingAdvisor(ToolCallingManager toolCallingManager,
                                       int advisorOrder,
                                       boolean conversationHistoryEnabled) {
-        super(toolCallingManager,
+        this(toolCallingManager, advisorOrder, conversationHistoryEnabled, null);
+    }
+
+    public HarnessToolCallingAdvisor(ToolCallingManager toolCallingManager,
+                                      int advisorOrder,
+                                      boolean conversationHistoryEnabled,
+                                      AgentLoopStats stats) {
+        this(toolCallingManager,
               DEFAULT_TOOL_EXECUTION_ELIGIBILITY_CHECKER,
               advisorOrder,
-              conversationHistoryEnabled);
+              conversationHistoryEnabled,
+              stats);
     }
 
     @Override
@@ -74,6 +97,9 @@ public class HarnessToolCallingAdvisor extends ToolCallingAdvisor {
         if (counter != null) {
             counter[0]++;
         }
+        if (stats != null) {
+            stats.incrementTurns();
+        }
         return super.doBeforeCall(chatClientRequest, callAdvisorChain);
     }
 
@@ -85,20 +111,7 @@ public class HarnessToolCallingAdvisor extends ToolCallingAdvisor {
 
         ChatResponse cr = response.chatResponse();
         if (cr != null && cr.hasToolCalls()) {
-            List<AgentLoopResult.ToolCallRecord> records =
-                    (List<AgentLoopResult.ToolCallRecord>) response.context().get(CONTEXT_TOOL_CALL_RECORDS);
-            if (records != null) {
-                for (Generation gen : cr.getResults()) {
-                    if (gen.getOutput() != null && gen.getOutput().hasToolCalls()) {
-                        for (var tc : gen.getOutput().getToolCalls()) {
-                            records.add(new AgentLoopResult.ToolCallRecord(
-                                    tc.name(), tc.arguments(),
-                                    null, // result filled later from final response
-                                    false, 0));
-                        }
-                    }
-                }
-            }
+            recordToolCalls(cr, response.context());
         }
 
         // Propagate mutable collectors forward for the next loop iteration
@@ -119,5 +132,77 @@ public class HarnessToolCallingAdvisor extends ToolCallingAdvisor {
         response.context().putIfAbsent(CONTEXT_TURNS,
                 chatClientResponse.context().get(CONTEXT_TURNS));
         return response;
+    }
+
+    // -------------------------------------------------------------------------
+    // Streaming hooks: ToolCallingAdvisor does NOT call doInitializeLoop /
+    // doBeforeCall / doAfterCall on the stream() path; it uses the *Stream
+    // variants instead. Overriding them keeps turn/tool metrics accurate for
+    // streaming runs (the shared AgentLoopStats is written by these hooks and
+    // by the tool-callback wrappers).
+    // -------------------------------------------------------------------------
+
+    @Override
+    protected @NonNull ChatClientRequest doInitializeLoopStream(ChatClientRequest chatClientRequest,
+                                                                @NonNull StreamAdvisorChain streamAdvisorChain) {
+        chatClientRequest.context().putIfAbsent(CONTEXT_TOOL_CALL_RECORDS,
+                new ArrayList<AgentLoopResult.ToolCallRecord>());
+        chatClientRequest.context().putIfAbsent(CONTEXT_TURNS, new int[] { 0 });
+        return super.doInitializeLoopStream(chatClientRequest, streamAdvisorChain);
+    }
+
+    @Override
+    protected @NonNull ChatClientRequest doBeforeStream(ChatClientRequest chatClientRequest,
+                                                        @NonNull StreamAdvisorChain streamAdvisorChain) {
+        int[] counter = (int[]) chatClientRequest.context().get(CONTEXT_TURNS);
+        if (counter != null) {
+            counter[0]++;
+        }
+        if (stats != null) {
+            stats.incrementTurns();
+        }
+        return super.doBeforeStream(chatClientRequest, streamAdvisorChain);
+    }
+
+    @Override
+    protected @NonNull ChatClientResponse doAfterStream(ChatClientResponse chatClientResponse,
+                                                        @NonNull StreamAdvisorChain streamAdvisorChain) {
+        ChatClientResponse response = super.doAfterStream(chatClientResponse, streamAdvisorChain);
+        ChatResponse cr = response.chatResponse();
+        if (cr != null && cr.hasToolCalls()) {
+            recordToolCalls(cr, response.context());
+        }
+        response.context().putIfAbsent(CONTEXT_TOOL_CALL_RECORDS,
+                chatClientResponse.context().get(CONTEXT_TOOL_CALL_RECORDS));
+        response.context().putIfAbsent(CONTEXT_TURNS,
+                chatClientResponse.context().get(CONTEXT_TURNS));
+        return response;
+    }
+
+    @Override
+    protected @NonNull Flux<ChatClientResponse> doFinalizeLoopStream(
+            @NonNull Flux<ChatClientResponse> chatClientResponseFlux,
+            @NonNull StreamAdvisorChain streamAdvisorChain) {
+        return super.doFinalizeLoopStream(chatClientResponseFlux, streamAdvisorChain);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void recordToolCalls(ChatResponse chatResponse,
+                                 java.util.Map<String, Object> context) {
+        List<AgentLoopResult.ToolCallRecord> records =
+                (List<AgentLoopResult.ToolCallRecord>) context.get(CONTEXT_TOOL_CALL_RECORDS);
+        if (records == null) {
+            return;
+        }
+        for (Generation gen : chatResponse.getResults()) {
+            if (gen.getOutput() != null && gen.getOutput().hasToolCalls()) {
+                for (var tc : gen.getOutput().getToolCalls()) {
+                    records.add(new AgentLoopResult.ToolCallRecord(
+                            tc.name(), tc.arguments(),
+                            null, // result filled later from final response
+                            false, 0));
+                }
+            }
+        }
     }
 }

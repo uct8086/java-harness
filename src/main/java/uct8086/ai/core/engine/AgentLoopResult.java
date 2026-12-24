@@ -1,6 +1,7 @@
 package uct8086.ai.core.engine;
 
 import uct8086.ai.common.model.TokenUsage;
+import uct8086.ai.rag.RagCitation;
 import java.util.List;
 
 /**
@@ -21,23 +22,48 @@ public record AgentLoopResult(
         TokenUsage tokenUsage,
         boolean success,
         String error,
-        Clarification pendingClarify
+        Clarification pendingClarify,
+        List<RagCitation> citations
 ) {
+    public AgentLoopResult {
+        citations = citations == null ? List.of() : List.copyOf(citations);
+    }
+
     /**
      * Backward-compatible constructor for the original six-field result
-     * (no pending clarification).
+     * (no pending clarification, no citations).
      */
     public AgentLoopResult(String response, int turns, List<ToolCallRecord> toolCalls,
                            TokenUsage tokenUsage, boolean success, String error) {
-        this(response, turns, toolCalls, tokenUsage, success, error, null);
+        this(response, turns, toolCalls, tokenUsage, success, error, null, List.of());
+    }
+
+    /**
+     * Backward-compatible constructor for the seven-field result
+     * (no citations).
+     */
+    public AgentLoopResult(String response, int turns, List<ToolCallRecord> toolCalls,
+                           TokenUsage tokenUsage, boolean success, String error,
+                           Clarification pendingClarify) {
+        this(response, turns, toolCalls, tokenUsage, success, error, pendingClarify, List.of());
     }
 
     public static AgentLoopResult success(String response, int turns, List<ToolCallRecord> toolCalls, TokenUsage usage) {
-        return new AgentLoopResult(response, turns, toolCalls, usage, true, null, null);
+        return new AgentLoopResult(response, turns, toolCalls, usage, true, null, null, List.of());
+    }
+
+    public static AgentLoopResult success(String response, int turns, List<ToolCallRecord> toolCalls,
+                                          TokenUsage usage, List<RagCitation> citations) {
+        return new AgentLoopResult(response, turns, toolCalls, usage, true, null, null, citations);
     }
 
     public static AgentLoopResult failure(String error, int turns, List<ToolCallRecord> toolCalls, TokenUsage usage) {
-        return new AgentLoopResult(null, turns, toolCalls, usage, false, error, null);
+        return new AgentLoopResult(null, turns, toolCalls, usage, false, error, null, List.of());
+    }
+
+    public static AgentLoopResult failure(String error, int turns, List<ToolCallRecord> toolCalls,
+                                          TokenUsage usage, List<RagCitation> citations) {
+        return new AgentLoopResult(null, turns, toolCalls, usage, false, error, null, citations);
     }
 
     /**
@@ -53,7 +79,8 @@ public record AgentLoopResult(
                 new TokenUsage(),
                 true,
                 null,
-                new Clarification(question, reason, options));
+                new Clarification(question, reason, options),
+                List.of());
     }
 
     /**

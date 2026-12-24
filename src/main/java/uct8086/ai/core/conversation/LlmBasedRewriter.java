@@ -2,6 +2,7 @@ package uct8086.ai.core.conversation;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -25,6 +26,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
@@ -126,6 +132,7 @@ public class LlmBasedRewriter implements QueryRewriter {
     private final ChatModel chatModel;
     private final HarnessProperties properties;
     private final ObjectMapper objectMapper;
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 
     public LlmBasedRewriter(@Qualifier("openAiChatModel") ChatModel chatModel,
                             HarnessProperties properties,
@@ -133,6 +140,11 @@ public class LlmBasedRewriter implements QueryRewriter {
         this.chatModel = chatModel;
         this.properties = properties;
         this.objectMapper = objectMapper;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        executor.close();
     }
 
     @Override
@@ -162,14 +174,36 @@ public class LlmBasedRewriter implements QueryRewriter {
         }
 
         String response;
+        long timeoutMs = properties.getRewriteTimeoutMs() > 0
+                ? properties.getRewriteTimeoutMs() : 8000L;
+        Future<ChatResponse> future = null;
         try {
             String userPrompt = buildUserPrompt(raw, prev, recentHistory);
             Prompt prompt = new Prompt(List.of(
                     new SystemMessage(SYSTEM_PROMPT),
                     new UserMessage(userPrompt)));
-            ChatResponse chatResponse = chatModel.call(prompt);
+            future = executor.submit(() -> chatModel.call(prompt));
+            ChatResponse chatResponse = future.get(timeoutMs, TimeUnit.MILLISECONDS);
             response = extractText(chatResponse);
+        } catch (TimeoutException e) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            long elapsed = System.currentTimeMillis() - start;
+            log.warn("[QUERY-REWRITE-LLM] model call timed out after {}ms raw='{}'", timeoutMs, raw);
+            return fallback(raw, prev, null, "llm_timeout", elapsed);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (future != null) {
+                future.cancel(true);
+            }
+            long elapsed = System.currentTimeMillis() - start;
+            log.warn("[QUERY-REWRITE-LLM] model call interrupted raw='{}' error={}", raw, e.toString());
+            return fallback(raw, prev, null, "llm_interrupted", elapsed);
         } catch (Exception e) {
+            if (future != null) {
+                future.cancel(true);
+            }
             long elapsed = System.currentTimeMillis() - start;
             log.warn("[QUERY-REWRITE-LLM] model call failed raw='{}' error={}", raw, e.toString());
             return fallback(raw, prev, null, "llm_error:" + e.getClass().getSimpleName(), elapsed);

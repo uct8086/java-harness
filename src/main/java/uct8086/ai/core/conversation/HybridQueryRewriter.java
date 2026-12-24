@@ -10,6 +10,7 @@ import uct8086.ai.core.config.HarnessProperties;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
  * Hybrid query rewriter: rule fast path first, LLM fallback only when rules cannot
@@ -23,6 +24,10 @@ import java.util.Objects;
  *       ({@code rewritten=true}), or the state changed (explicit slots/intent/topic/
  *       topicStack) without a pending clarification — return the rule result without
  *       calling the LLM (zero cost).</li>
+ *   <li>When the previous state is empty, there is no recent history, the rule result
+ *       neither clarified nor rewrote, and the query {@link #looksStandalone(String) has
+ *       no conversation-dependency signal}, return the rule result without calling the
+ *       LLM ({@code reason=standalone_query}).</li>
  *   <li>Otherwise (standalone/unchanged rule result, or a rule
  *       {@code pendingClarify} such as {@code unresolved_reference} /
  *       {@code missing_context}) call {@link LlmBasedRewriter}.</li>
@@ -37,6 +42,27 @@ import java.util.Objects;
 public class HybridQueryRewriter implements QueryRewriter {
 
     private static final Logger log = LoggerFactory.getLogger(HybridQueryRewriter.class);
+
+    /**
+     * References, sentence-final ellipsis/follow-up markers and connectives that make a
+     * query dependent on the previous conversation turn. A query containing none of
+     * these (and asked without any prior state/history) is treated as a standalone,
+     * complete question and never sent to the LLM rewriter.
+     */
+    private static final List<String> DEPENDENCY_WORDS = List.of(
+            // pronouns / references
+            "它", "它们", "这个", "那个", "这些", "那些", "这种", "那种", "这里", "那里",
+            "上述", "前面", "刚才", "同样", "此", "其",
+            // connectives / follow-up openers
+            "那么", "那", "还有", "然后", "另外", "此外", "而且", "接着", "继续");
+
+    /** {@code 该} as a demonstrative, excluding {@code 应该}. */
+    private static final Pattern DEMONSTRATIVE_GAI = Pattern.compile("(?<!应)该");
+
+    /** English references/follow-up markers (word-bounded to avoid matching substrings). */
+    private static final Pattern ENGLISH_DEPENDENCY = Pattern.compile(
+            "\\b(it|its|this|that|these|those|them|they|same|above|previous|again)\\b",
+            Pattern.CASE_INSENSITIVE);
 
     private final RuleBasedRewriter ruleRewriter;
     private final LlmBasedRewriter llmRewriter;
@@ -71,6 +97,11 @@ public class HybridQueryRewriter implements QueryRewriter {
         }
         if (isRuleHit(ruleResult, prev, rawQuery)) {
             log.info("[QUERY-REWRITE-LLM] skipped raw='{}' resolved='{}' reason=rule_hit",
+                    raw, ruleResult.resolvedQuery());
+            return ruleResult;
+        }
+        if (isStandaloneFastPath(rawQuery, prev, recentHistory, ruleResult)) {
+            log.info("[QUERY-REWRITE-LLM] skipped raw='{}' resolved='{}' reason=standalone_query",
                     raw, ruleResult.resolvedQuery());
             return ruleResult;
         }
@@ -109,5 +140,67 @@ public class HybridQueryRewriter implements QueryRewriter {
             return true;
         }
         return ruleRewriter.hasExplicitSignal(rawQuery);
+    }
+
+    private static boolean isStandaloneFastPath(String rawQuery, ConversationState prev,
+                                                List<AgentMessage> recentHistory,
+                                                QueryRewriteResult ruleResult) {
+        if (ruleResult == null || ruleResult.needsClarification() || ruleResult.rewritten()) {
+            return false;
+        }
+        if (!isEmptyState(prev)) {
+            return false;
+        }
+        if (recentHistory != null && !recentHistory.isEmpty()) {
+            // Recent messages are conversation context; keep the LLM fallback so
+            // history-based resolution (e.g. an earlier "我在北京") still works.
+            return false;
+        }
+        return looksStandalone(rawQuery);
+    }
+
+    static boolean isEmptyState(ConversationState state) {
+        if (state == null) {
+            return true;
+        }
+        return state.topic() == null
+                && state.intent() == null
+                && (state.slots() == null || state.slots().isEmpty())
+                && (state.topicStack() == null || state.topicStack().isEmpty())
+                && state.pendingClarify() == null;
+    }
+
+    /**
+     * Pure heuristic: whether {@code rawQuery} reads as a complete standalone question
+     * with no pronoun/reference, sentence-final ellipsis ({@code 呢}) or discourse
+     * connective that would require the previous turn to interpret.
+     */
+    static boolean looksStandalone(String rawQuery) {
+        String raw = rawQuery == null ? "" : rawQuery.trim();
+        if (raw.isEmpty()) {
+            return false;
+        }
+        String withoutTrailingPunctuation = raw;
+        while (!withoutTrailingPunctuation.isEmpty()) {
+            char c = withoutTrailingPunctuation.charAt(withoutTrailingPunctuation.length() - 1);
+            if (Character.isWhitespace(c) || "？?。.!！，,；;：:".indexOf(c) >= 0) {
+                withoutTrailingPunctuation = withoutTrailingPunctuation.substring(
+                        0, withoutTrailingPunctuation.length() - 1);
+            } else {
+                break;
+            }
+        }
+        if (withoutTrailingPunctuation.endsWith("呢")) {
+            return false;
+        }
+        for (String word : DEPENDENCY_WORDS) {
+            if (raw.contains(word)) {
+                return false;
+            }
+        }
+        if (DEMONSTRATIVE_GAI.matcher(raw).find()) {
+            return false;
+        }
+        return !ENGLISH_DEPENDENCY.matcher(raw).find();
     }
 }

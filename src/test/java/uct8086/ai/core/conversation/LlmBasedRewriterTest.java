@@ -167,6 +167,34 @@ class LlmBasedRewriterTest {
     }
 
     @Test
+    void modelTimeoutFallsBackToRuleResult() {
+        properties.setRewriteTimeoutMs(50);
+        ConversationState previous = leaveState();
+        when(chatModel.call(any(Prompt.class))).thenAnswer(invocation -> {
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+            return new ChatResponse(List.of(new Generation(new AssistantMessage("late"))));
+        });
+
+        long start = System.currentTimeMillis();
+        LlmBasedRewriter.LlmRewriteOutcome outcome =
+                rewriter.tryRewrite("那个呢？", previous, probationHistory());
+        long elapsed = System.currentTimeMillis() - start;
+
+        assertThat(outcome.status()).isEqualTo(LlmBasedRewriter.Status.FALLBACK);
+        assertThat(outcome.fallbackReason()).isEqualTo("llm_timeout");
+        assertThat(outcome.result().resolvedQuery()).isEqualTo("那个呢？");
+        assertThat(outcome.result().state()).isEqualTo(previous);
+        assertThat(outcome.result().rewritten()).isFalse();
+        assertThat(elapsed).isLessThan(1500);
+        rewriter.shutdown();
+    }
+
+    @Test
     void lowConfidenceKeepsRawQueryAndPreviousStateAndUsesLlmClarifyQuestion() {
         ConversationState previous = leaveState();
         stubModelResponse("""

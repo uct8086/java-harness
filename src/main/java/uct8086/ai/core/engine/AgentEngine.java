@@ -32,6 +32,7 @@ import org.springframework.ai.tool.ToolCallback;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.ApplicationContext;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 import uct8086.ai.common.enums.PermissionMode;
@@ -64,13 +65,18 @@ import uct8086.ai.memory.MemoryVectorService;
 import uct8086.ai.observability.TraceContext;
 import uct8086.ai.observability.TraceContextHolder;
 import uct8086.ai.observability.TraceRecorder;
+import uct8086.ai.rag.RagCitation;
 import uct8086.ai.rag.RagContext;
 import uct8086.ai.rag.RagContextBuilder;
+import uct8086.ai.rag.RagEnrichment;
 
 @Component
 public class AgentEngine {
 
     private static final Logger log = LoggerFactory.getLogger(AgentEngine.class);
+
+    /** Last-resort model name for trace attributes when no model is configured anywhere. */
+    static final String FALLBACK_MODEL_NAME = "unknown";
 
     private final ChatModel chatModel;
     private final ToolRegistry toolRegistry;
@@ -101,6 +107,9 @@ public class AgentEngine {
 
     @Autowired(required = false)
     private TraceRecorder traceRecorder;
+
+    @Autowired(required = false)
+    private Environment environment;
 
     public AgentEngine(@Qualifier("openAiChatModel") ChatModel chatModel,
                        ToolRegistry toolRegistry,
@@ -192,6 +201,7 @@ public class AgentEngine {
             done.put("outputTokens", 0L);
             done.put("totalTokens", 0L);
             done.put("cost", 0.0);
+            done.put("citations", List.of());
             emitter.send(SseEmitter.event().name("done").data(done));
             emitter.complete();
         } catch (IllegalStateException alreadyCompleted) {
@@ -368,24 +378,24 @@ public class AgentEngine {
      * expansion, citations, budget and safety notice). Degrades to the original prompt
      * when the builder or knowledge service is unavailable or returns no hits.
      */
-    private String enrichWithRag(Long userId, String systemPrompt, String userPrompt) {
+    private RagEnrichment enrichWithRag(Long userId, String systemPrompt, String userPrompt) {
         long ragStart = System.currentTimeMillis();
         if (ragContextBuilder == null) {
             log.info("[RAG-SEARCH] RagContextBuilder 不可用，跳过 RAG");
             recordRagSkip("builder_unavailable", userPrompt, "skipped", null, ragStart);
-            return systemPrompt;
+            return RagEnrichment.none(systemPrompt);
         }
         if (userPrompt == null || userPrompt.isBlank()) {
             log.info("[RAG-SEARCH] userPrompt 为空，跳过 RAG (userId={})", userId);
             recordRagSkip("blank_query", userPrompt, "skipped", null, ragStart);
-            return systemPrompt;
+            return RagEnrichment.none(systemPrompt);
         }
         try {
             RagContext context = ragContextBuilder.build(userId, userPrompt);
             if (context == null || context.isEmpty()) {
                 log.info("[RAG-ROUTE] userId={} route=none query='{}'", userId, truncate(userPrompt, 50));
                 log.info("[RAG-SEARCH] userId={} query='{}' 未命中知识库，未注入", userId, truncate(userPrompt, 50));
-                return systemPrompt;
+                return RagEnrichment.none(systemPrompt);
             }
             log.info("[RAG-ROUTE] userId={} route={} strategy={} citations={}",
                     userId, context.route(), context.strategy(), context.citations().size());
@@ -393,11 +403,11 @@ public class AgentEngine {
                     userId, truncate(userPrompt, 50), context.citations().size(), context.route(),
                     context.strategy(), context.text().length(), context.estimatedTokens(),
                     context.injectedChunkIds());
-            return systemPrompt + "\n\n" + context.text();
+            return new RagEnrichment(systemPrompt + "\n\n" + context.text(), context.citations());
         } catch (Exception e) {
             recordRagSkip("builder_error", userPrompt, "error", e.getMessage(), ragStart);
             log.warn("[RAG-SEARCH] RAG enrichment failed, continuing without knowledge context: {}", e.getMessage());
-            return systemPrompt;
+            return RagEnrichment.none(systemPrompt);
         }
     }
 
@@ -567,7 +577,7 @@ public class AgentEngine {
             return;
         }
         Map<String, Object> attrs = new LinkedHashMap<>();
-        attrs.put("model", properties.getModel());
+        attrs.put("model", resolveModelName());
         attrs.put("mode", mode);
         attrs.put("inputTokens", usage == null ? 0L : usage.inputTokens());
         attrs.put("outputTokens", usage == null ? 0L : usage.outputTokens());
@@ -578,6 +588,63 @@ public class AgentEngine {
             attrs.put("error", error);
         }
         traceRecorder.record(ctx, "llm_call", "chat", status, Math.max(0, durationMs), attrs);
+    }
+
+    /**
+     * Resolve the effective chat model name recorded on {@code llm_call} trace events.
+     * Priority: explicit {@code uct8086.ai.model} override, then Spring AI configuration
+     * {@code spring.ai.openai.chat.options.model} (which resolves {@code SPRING_AI_MODEL}
+     * in application.yml), then the {@code SPRING_AI_MODEL} environment variable, then
+     * the ChatModel default options, and finally a non-empty fallback.
+     */
+    String resolveModelName() {
+        if (properties.getModel() != null && !properties.getModel().isBlank()) {
+            return properties.getModel().trim();
+        }
+        String fromEnvironment = environmentProperty("spring.ai.openai.chat.options.model");
+        if (fromEnvironment != null && !fromEnvironment.isBlank()) {
+            return fromEnvironment.trim();
+        }
+        try {
+            var options = chatModel != null ? chatModel.getOptions() : null;
+            if (options != null && options.getModel() != null && !options.getModel().isBlank()) {
+                return options.getModel().trim();
+            }
+        } catch (Exception ignored) {
+            // A custom ChatModel may not expose options; fall through to other sources.
+        }
+        String fromEnvVar = System.getenv("SPRING_AI_MODEL");
+        if (fromEnvVar != null && !fromEnvVar.isBlank()) {
+            return fromEnvVar.trim();
+        }
+        return FALLBACK_MODEL_NAME;
+    }
+
+    private String environmentProperty(String key) {
+        if (environment != null) {
+            try {
+                String value = environment.getProperty(key);
+                if (value != null && !value.isBlank()) {
+                    return value;
+                }
+            } catch (Exception ignored) {
+                // ignore and try the application context environment
+            }
+        }
+        if (applicationContext != null) {
+            try {
+                Environment contextEnvironment = applicationContext.getEnvironment();
+                if (contextEnvironment != null) {
+                    String value = contextEnvironment.getProperty(key);
+                    if (value != null && !value.isBlank()) {
+                        return value;
+                    }
+                }
+            } catch (Exception ignored) {
+                // fall through to env var / fallback
+            }
+        }
+        return null;
     }
 
     private static String truncate(String s, int max) {
@@ -690,6 +757,7 @@ public class AgentEngine {
         String traceResolvedQuery = userPrompt;
         SessionManager.ConversationSession traceSession = null;
         boolean completeRecorded = false;
+        AgentLoopStats stats = new AgentLoopStats();
         try {
         // Enforce per-user cost quota BEFORE processing (circuit breaker).
         recordRequestStart(userPrompt, sessionId, scope);
@@ -732,7 +800,9 @@ public class AgentEngine {
         }
         final String resolvedQuery = rewriteResult.resolvedQuery();
         String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, additionalContext, excludedTools);
-        final String systemPrompt = enrichWithRag(userId, baseSystemPrompt, resolvedQuery);
+        RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, resolvedQuery);
+        final String systemPrompt = ragEnrichment.prompt();
+        final List<RagCitation> citations = ragEnrichment.citations();
         // Load prior conversation history BEFORE persisting the current turn, so the
         // history injected into the prompt excludes the current user message (which is
         // appended separately via .user(...)).
@@ -741,7 +811,7 @@ public class AgentEngine {
         List<Message> historyMessages = buildHistoryMessages(userId, session.id());
         sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
 
-        ToolCallback[] callbacks = buildToolCallbacks(userId, context, excludedTools);
+        ToolCallback[] callbacks = buildToolCallbacks(userId, context, excludedTools, stats);
         int maxTurns = properties.getMaxTurns();
         log.info("Starting agent loop for session {} (scope={}, tools: {}, maxTurns: {}{})",
                 session.id(), scope, callbacks.length, maxTurns,
@@ -754,7 +824,8 @@ public class AgentEngine {
             HarnessToolCallingAdvisor harnessAdvisor = new HarnessToolCallingAdvisor(
                     ToolCallingManager.builder().build(),
                     ToolCallingAdvisor.DEFAULT_ORDER,
-                    true);
+                    true,
+                    stats);
 
             // Build default ChatOptions with tool definitions (OpenAiChatOptions extends ToolCallingChatOptions)
             // NOTE: defaultOptions() accepts ChatOptions.Builder (raw type), NOT ChatOptions instance
@@ -798,38 +869,43 @@ public class AgentEngine {
 
             int[] turnCounter = (int[]) clientResponse.context()
                     .get(HarnessToolCallingAdvisor.CONTEXT_TURNS);
-            int turns = (turnCounter != null) ? turnCounter[0] : 1;
+            int turns = stats.turns() > 0 ? stats.turns()
+                    : (turnCounter != null ? turnCounter[0] : 1);
+            int toolCallCount = stats.toolCalls();
 
             long elapsed = System.currentTimeMillis() - startTime;
             log.info("Agent loop finished (scope={}): {} turns, {} tool calls, {}ms, in={} out={}",
-                    scope, turns, toolCallRecords.size(), elapsed,
+                    scope, turns, toolCallCount, elapsed,
                     usage.inputTokens(), usage.outputTokens());
 
             sessionManager.addMessage(userId, session.id(), AgentMessage.assistant(response));
             costTracker.record(userId, session.id(), usage);
-            chatMetrics.recordSuccess(elapsed, usage.inputTokens(), usage.outputTokens(), turns, toolCallRecords.size());
+            chatMetrics.recordSuccess(elapsed, usage.inputTokens(), usage.outputTokens(), turns, toolCallCount);
             recordLlmCall(traceContext, "sync", usage, elapsed, "ok", null);
             recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery, scope,
-                    traceSessionId, turns, toolCallRecords.size(), usage.inputTokens(),
+                    traceSessionId, turns, toolCallCount, usage.inputTokens(),
                     usage.outputTokens(), usage.cost(), response, "ok", null, requestStart, null);
             completeRecorded = true;
-            return AgentLoopResult.success(response, turns, toolCallRecords, usage);
+            return AgentLoopResult.success(response, turns, toolCallRecords, usage, citations);
 
         } catch (Exception e) {
             long elapsed = System.currentTimeMillis() - startTime;
             log.error("Agent loop failed for session {}", session.id(), e);
+            int failedTurns = stats.turns();
+            int failedToolCalls = stats.toolCalls();
             chatMetrics.recordFailure(elapsed);
             recordLlmCall(traceContext, "sync", new TokenUsage(), elapsed, "error", e.getMessage());
             recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
-                    traceSessionId, 0, 0, 0, 0, 0.0, "", "error", e.getMessage(), requestStart, null);
+                    traceSessionId, failedTurns, failedToolCalls, 0, 0, 0.0, "", "error",
+                    e.getMessage(), requestStart, null);
             completeRecorded = true;
-            return AgentLoopResult.failure(e.getMessage(), 0, List.of(), new TokenUsage());
+            return AgentLoopResult.failure(e.getMessage(), failedTurns, List.of(), new TokenUsage(), citations);
         }
         } catch (RuntimeException e) {
             if (!completeRecorded) {
                 String effectiveSession = traceSession != null ? traceSession.id() : sessionId;
                 recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
-                        effectiveSession, 0, 0, 0, 0, 0.0, "", "error", e.getMessage(),
+                        effectiveSession, stats.turns(), stats.toolCalls(), 0, 0, 0.0, "", "error", e.getMessage(),
                         requestStart, null);
             }
             throw e;
@@ -847,6 +923,7 @@ public class AgentEngine {
                                        SseEmitter emitter) {
         TraceContext traceContext = ensureTraceContext(userId, sessionId);
         long requestStart = System.currentTimeMillis();
+        AgentLoopStats stats = new AgentLoopStats();
         recordRequestStart(userPrompt, sessionId, AgentScope.MAIN);
         SessionManager.ConversationSession session = (sessionId != null)
                 ? sessionManager.getSession(userId, sessionId).orElseGet(() -> sessionManager.createSession(userId))
@@ -876,20 +953,22 @@ public class AgentEngine {
         }
         final String resolvedQuery = rewriteResult.resolvedQuery();
         String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, null, orchestrationExcludedTools(AgentScope.MAIN));
-        final String systemPrompt = enrichWithRag(userId, baseSystemPrompt, resolvedQuery);
+        RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, resolvedQuery);
+        final String systemPrompt = ragEnrichment.prompt();
+        final List<RagCitation> citations = ragEnrichment.citations();
         // Load prior history before persisting the current turn (see executeInternal).
         // The original (raw) user message is preserved in MySQL history for auditing.
         List<Message> historyMessages = buildHistoryMessages(userId, session.id());
         sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
 
-        ToolCallback[] callbacks = buildToolCallbacks(userId, context, orchestrationExcludedTools(AgentScope.MAIN));
+        ToolCallback[] callbacks = buildToolCallbacks(userId, context,
+                orchestrationExcludedTools(AgentScope.MAIN), stats);
         long startTime = System.currentTimeMillis();
 
         // Accumulators for the full response (tokens arrive as deltas).
         StringBuilder fullText = new StringBuilder();
         final long[] inputTokens = {0};
         final long[] outputTokens = {0};
-        final int[] toolCallCount = {0};
         final java.util.concurrent.atomic.AtomicBoolean streamTraceCompleted =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -897,7 +976,8 @@ public class AgentEngine {
             HarnessToolCallingAdvisor harnessAdvisor = new HarnessToolCallingAdvisor(
                     ToolCallingManager.builder().build(),
                     ToolCallingAdvisor.DEFAULT_ORDER,
-                    true);
+                    true,
+                    stats);
 
             OpenAiChatOptions.Builder optionsBuilder = OpenAiChatOptions.builder()
                     .toolCallbacks(List.of(callbacks))
@@ -941,7 +1021,6 @@ public class AgentEngine {
                 // Tool call round: signal the frontend and don't append to text.
                 if (output.hasToolCalls()) {
                     output.getToolCalls().forEach(tc -> {
-                        toolCallCount[0]++;
                         try {
                             emitter.send(SseEmitter.event().name("tool")
                                     .data(java.util.Map.of("name", tc.name())));
@@ -979,12 +1058,14 @@ public class AgentEngine {
                     sessionManager.addMessage(userId, session.id(), AgentMessage.assistant(response));
                     costTracker.record(userId, session.id(), usage);
                     long streamElapsed = System.currentTimeMillis() - startTime;
+                    int turns = stats.turns() > 0 ? stats.turns() : 1;
+                    int toolCallCount = stats.toolCalls();
                     chatMetrics.recordSuccess(streamElapsed,
-                            in, out, 1, toolCallCount[0]);
+                            in, out, turns, toolCallCount);
                     if (streamTraceCompleted.compareAndSet(false, true)) {
                         recordLlmCall(streamTrace, "stream", usage, streamElapsed, "ok", null);
                         recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                                AgentScope.MAIN, traceSessionId, 1, toolCallCount[0],
+                                AgentScope.MAIN, traceSessionId, turns, toolCallCount,
                                 in, out, usage.cost(), response, "ok", null, requestStart, null);
                     }
 
@@ -992,13 +1073,14 @@ public class AgentEngine {
                     final long finalOut = out;
                     final long finalTotal = usage.totalTokens();
                     final double finalCost = usage.cost();
-                    emitter.send(SseEmitter.event().name("done")
-                            .data(java.util.Map.of(
-                                    "sessionId", session.id(),
-                                    "inputTokens", finalIn,
-                                    "outputTokens", finalOut,
-                                    "totalTokens", finalTotal,
-                                    "cost", finalCost)));
+                    Map<String, Object> donePayload = new LinkedHashMap<>();
+                    donePayload.put("sessionId", session.id());
+                    donePayload.put("inputTokens", finalIn);
+                    donePayload.put("outputTokens", finalOut);
+                    donePayload.put("totalTokens", finalTotal);
+                    donePayload.put("cost", finalCost);
+                    donePayload.put("citations", citations);
+                    emitter.send(SseEmitter.event().name("done").data(donePayload));
                     emitter.complete();
                 } catch (IllegalStateException alreadyCompleted) {
                     // Emitter may have been completed by the error path racing onComplete.
@@ -1009,7 +1091,9 @@ public class AgentEngine {
                         recordLlmCall(streamTrace, "stream", new TokenUsage(),
                                 System.currentTimeMillis() - startTime, "error", e.getMessage());
                         recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                                AgentScope.MAIN, traceSessionId, 1, toolCallCount[0], 0, 0, 0.0,
+                                AgentScope.MAIN, traceSessionId,
+                                stats.turns() > 0 ? stats.turns() : 1, stats.toolCalls(),
+                                0, 0, 0.0,
                                 "", "error", e.getMessage(), requestStart, null);
                     }
                     emitter.completeWithError(e);
@@ -1025,7 +1109,8 @@ public class AgentEngine {
                     recordLlmCall(streamTrace, "stream", new TokenUsage(),
                             System.currentTimeMillis() - startTime, "error", e.getMessage());
                     recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                            AgentScope.MAIN, traceSessionId, 0, toolCallCount[0], 0, 0, 0.0,
+                            AgentScope.MAIN, traceSessionId, stats.turns(), stats.toolCalls(),
+                            0, 0, 0.0,
                             "", "error", e.getMessage(), requestStart, null);
                 }
                 try {
@@ -1047,7 +1132,8 @@ public class AgentEngine {
                         recordLlmCall(streamTrace, "stream", new TokenUsage(),
                                 System.currentTimeMillis() - startTime, "error", "cancelled");
                         recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                                AgentScope.MAIN, traceSessionId, 0, toolCallCount[0], 0, 0, 0.0,
+                                AgentScope.MAIN, traceSessionId, stats.turns(), stats.toolCalls(),
+                                0, 0, 0.0,
                                 "", "error", "cancelled", requestStart, null);
                     }
                 } finally {
@@ -1062,7 +1148,8 @@ public class AgentEngine {
                 recordLlmCall(streamTrace, "stream", new TokenUsage(),
                         System.currentTimeMillis() - startTime, "error", e.getMessage());
                 recordRequestComplete(streamTrace, userId, userPrompt, resolvedQuery,
-                        AgentScope.MAIN, traceSessionId, 0, toolCallCount[0], 0, 0, 0.0,
+                        AgentScope.MAIN, traceSessionId, stats.turns(), stats.toolCalls(),
+                        0, 0, 0.0,
                         "", "error", e.getMessage(), requestStart, null);
             }
             try {
@@ -1075,20 +1162,35 @@ public class AgentEngine {
         }
     }
 
-    private ToolCallback[] buildToolCallbacks(Long userId, ToolExecutionContext context, Set<String> excludedTools) {
+    /** Backward-compatible overload (fresh stats when callers do not track them). */
+    private ToolCallback[] buildToolCallbacks(Long userId, ToolExecutionContext context,
+                                              Set<String> excludedTools) {
+        return buildToolCallbacks(userId, context, excludedTools, new AgentLoopStats());
+    }
+
+    private ToolCallback[] buildToolCallbacks(Long userId, ToolExecutionContext context,
+                                              Set<String> excludedTools, AgentLoopStats stats) {
         List<ToolCallback> callbacks = new ArrayList<>();
+        // Capture the request trace context (traceId/userId/sessionId) on the agent
+        // thread so it can be re-bound inside tool callbacks executed on Spring AI's
+        // async/boundedElastic threads.
+        TraceContext requestTrace = TraceContextHolder.current().orElse(null);
 
         // 1. Custom HarnessTools (via ToolRegistry), minus the ones excluded for
         //    this run (orchestration primitives, per the configured mode)
         toolRegistry.getAll().stream()
                 .filter(tool -> !excludedTools.contains(tool.getName()))
-                .map(tool -> (ToolCallback) new HarnessToolCallbackAdapter(tool, toolExecutionService, context))
+                .map(tool -> (ToolCallback) new TraceContextToolCallback(
+                        new HarnessToolCallbackAdapter(tool, toolExecutionService, context),
+                        requestTrace, stats))
                 .forEach(callbacks::add);
 
         // 2. MCP tools — dynamically connected from the user's own MCP servers
         List<ToolCallback> mcpCallbacks = mcpConnectionManager.getToolCallbacks(userId);
         log.info("Agent tools: {} custom + {} MCP", callbacks.size(), mcpCallbacks.size());
-        callbacks.addAll(mcpCallbacks);
+        for (ToolCallback mcpCallback : mcpCallbacks) {
+            callbacks.add(new TraceContextToolCallback(mcpCallback, requestTrace, stats));
+        }
 
         return callbacks.toArray(ToolCallback[]::new);
     }

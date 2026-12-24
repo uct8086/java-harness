@@ -47,6 +47,18 @@ public class KnowledgeRepository {
         return documentMapper.findActiveByOwnerAndHash(ownerUserId, contentHash);
     }
 
+    /**
+     * Find any active document (any owner/visibility) with the given content hash.
+     * Used by legacy migration idempotency checks where legacy knowledge is shared
+     * and must not be re-ingested when the content already exists in MySQL.
+     */
+    public KnowledgeDocumentEntity findActiveByContentHash(String contentHash) {
+        if (contentHash == null || contentHash.isBlank()) {
+            return null;
+        }
+        return documentMapper.findActiveByContentHash(contentHash);
+    }
+
     public KnowledgeDocumentEntity findVisibleDocumentById(Long userId, String id) {
         if (userId == null || id == null || id.isBlank()) {
             return null;

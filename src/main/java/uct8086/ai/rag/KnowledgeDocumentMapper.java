@@ -32,6 +32,16 @@ public interface KnowledgeDocumentMapper extends BaseMapper<KnowledgeDocumentEnt
 
     @Select("""
             SELECT * FROM harness_knowledge_document
+            WHERE content_hash = #{contentHash}
+              AND status = 'active'
+              AND deleted_at IS NULL
+            ORDER BY created_at ASC
+            LIMIT 1
+            """)
+    KnowledgeDocumentEntity findActiveByContentHash(@Param("contentHash") String contentHash);
+
+    @Select("""
+            SELECT * FROM harness_knowledge_document
             WHERE id = #{id}
               AND status = 'active'
               AND deleted_at IS NULL

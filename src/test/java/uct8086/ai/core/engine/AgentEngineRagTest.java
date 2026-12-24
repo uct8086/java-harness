@@ -1,11 +1,20 @@
 package uct8086.ai.core.engine;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.context.ApplicationContext;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import reactor.core.publisher.Flux;
 import uct8086.ai.common.enums.PermissionMode;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.conversation.QueryRewriteResult;
@@ -25,11 +34,16 @@ import uct8086.ai.observability.TraceRecorder;
 import uct8086.ai.rag.RagCitation;
 import uct8086.ai.rag.RagContext;
 import uct8086.ai.rag.RagContextBuilder;
+import uct8086.ai.rag.RagEnrichment;
 import uct8086.ai.skills.SkillRegistry;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -96,43 +110,204 @@ class AgentEngineRagTest {
                 "hybrid");
     }
 
-    private String enrich(Long userId, String prompt, String query) {
+    private RagEnrichment enrich(Long userId, String prompt, String query) {
         return ReflectionTestUtils.invokeMethod(engine, "enrichWithRag", userId, prompt, query);
     }
 
     @Test
-    void enrichWithRagAppendsBuilderContext() {
+    void enrichWithRagAppendsBuilderContextAndKeepsCitations() {
         ReflectionTestUtils.setField(engine, "ragContextBuilder", ragContextBuilder);
         when(ragContextBuilder.build(7L, "resolved query")).thenReturn(context());
 
-        String enriched = enrich(7L, "BASE PROMPT", "resolved query");
+        RagEnrichment enriched = enrich(7L, "BASE PROMPT", "resolved query");
 
-        assertThat(enriched).isEqualTo("BASE PROMPT\n\n" + context().text());
+        assertThat(enriched.prompt()).isEqualTo("BASE PROMPT\n\n" + context().text());
+        assertThat(enriched.citations()).containsExactlyElementsOf(context().citations());
         verify(ragContextBuilder).build(7L, "resolved query");
     }
 
     @Test
-    void emptyOrNullContextReturnsOriginalPrompt() {
+    void emptyOrNullContextReturnsOriginalPromptWithEmptyCitations() {
         ReflectionTestUtils.setField(engine, "ragContextBuilder", ragContextBuilder);
         when(ragContextBuilder.build(7L, "empty query")).thenReturn(RagContext.empty());
         when(ragContextBuilder.build(7L, "null query")).thenReturn(null);
 
-        assertThat(enrich(7L, "BASE PROMPT", "empty query")).isEqualTo("BASE PROMPT");
-        assertThat(enrich(7L, "BASE PROMPT", "null query")).isEqualTo("BASE PROMPT");
-        assertThat(enrich(7L, "BASE PROMPT", "  ")).isEqualTo("BASE PROMPT");
+        assertThat(enrich(7L, "BASE PROMPT", "empty query"))
+                .satisfies(r -> {
+                    assertThat(r.prompt()).isEqualTo("BASE PROMPT");
+                    assertThat(r.citations()).isEmpty();
+                });
+        assertThat(enrich(7L, "BASE PROMPT", "null query").citations()).isEmpty();
+        assertThat(enrich(7L, "BASE PROMPT", "  ").citations()).isEmpty();
     }
 
     @Test
-    void builderFailureDegradesToOriginalPrompt() {
+    void builderFailureDegradesToOriginalPromptWithEmptyCitations() {
         ReflectionTestUtils.setField(engine, "ragContextBuilder", ragContextBuilder);
         when(ragContextBuilder.build(7L, "boom")).thenThrow(new RuntimeException("knowledge down"));
 
-        assertThat(enrich(7L, "BASE PROMPT", "boom")).isEqualTo("BASE PROMPT");
+        RagEnrichment enriched = enrich(7L, "BASE PROMPT", "boom");
+
+        assertThat(enriched.prompt()).isEqualTo("BASE PROMPT");
+        assertThat(enriched.citations()).isEmpty();
     }
 
     @Test
-    void missingBuilderReturnsOriginalPrompt() {
-        assertThat(enrich(7L, "BASE PROMPT", "query")).isEqualTo("BASE PROMPT");
+    void missingBuilderReturnsOriginalPromptWithEmptyCitations() {
+        RagEnrichment enriched = enrich(7L, "BASE PROMPT", "query");
+        assertThat(enriched.prompt()).isEqualTo("BASE PROMPT");
+        assertThat(enriched.citations()).isEmpty();
+    }
+
+    private void stubSuccessfulTurn() {
+        ReflectionTestUtils.setField(engine, "ragContextBuilder", ragContextBuilder);
+        when(sessionManager.getSession(7L, "s1")).thenReturn(Optional.of(
+                new SessionManager.ConversationSession("s1", "session",
+                        Instant.parse("2026-01-02T03:04:05Z"),
+                        Instant.parse("2026-01-02T03:04:05Z"), 0)));
+        when(permissionChecker.getMode()).thenReturn(PermissionMode.DEFAULT);
+        when(queryRewriteService.rewriteAndPersist(7L, "s1", "raw question"))
+                .thenReturn(new QueryRewriteResult("resolved question", null, true));
+        when(ragContextBuilder.build(7L, "resolved question")).thenReturn(context());
+        when(toolRegistry.getAll()).thenReturn(List.of());
+        when(mcpConnectionManager.getToolCallbacks(7L)).thenReturn(List.of());
+        when(sessionManager.getMessages(7L, "s1")).thenReturn(List.of());
+        when(chatModel.getOptions()).thenReturn(OpenAiChatOptions.builder().build());
+    }
+
+    @Test
+    void syncSuccessReturnsTurnCitations() {
+        stubSuccessfulTurn();
+        ChatResponse response = new ChatResponse(List.of(new Generation(new AssistantMessage("answer"))));
+        when(chatModel.call(any(org.springframework.ai.chat.prompt.Prompt.class))).thenReturn(response);
+
+        AgentLoopResult result = engine.execute(7L, "raw question", "s1");
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.response()).isEqualTo("answer");
+        assertThat(result.citations()).containsExactlyElementsOf(context().citations());
+        assertThat(result.citations().get(0).documentId()).isEqualTo("d1");
+        assertThat(result.citations().get(0).citationIndex()).isEqualTo(1);
+    }
+
+    @Test
+    void syncFailureCarriesCitationsAlreadyBuilt() {
+        stubSuccessfulTurn();
+        when(chatModel.call(any(org.springframework.ai.chat.prompt.Prompt.class)))
+                .thenThrow(new RuntimeException("model down"));
+
+        AgentLoopResult result = engine.execute(7L, "raw question", "s1");
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.citations()).containsExactlyElementsOf(context().citations());
+    }
+
+    @Test
+    void syncWithoutRagReturnsEmptyCitations() {
+        when(sessionManager.getSession(7L, "s1")).thenReturn(Optional.of(
+                new SessionManager.ConversationSession("s1", "session",
+                        Instant.parse("2026-01-02T03:04:05Z"),
+                        Instant.parse("2026-01-02T03:04:05Z"), 0)));
+        when(permissionChecker.getMode()).thenReturn(PermissionMode.DEFAULT);
+        when(queryRewriteService.rewriteAndPersist(7L, "s1", "raw question"))
+                .thenReturn(new QueryRewriteResult("resolved question", null, true));
+        when(toolRegistry.getAll()).thenReturn(List.of());
+        when(mcpConnectionManager.getToolCallbacks(7L)).thenReturn(List.of());
+        when(sessionManager.getMessages(7L, "s1")).thenReturn(List.of());
+        when(chatModel.call(any(org.springframework.ai.chat.prompt.Prompt.class)))
+                .thenThrow(new RuntimeException("model down"));
+        when(chatModel.getOptions()).thenReturn(OpenAiChatOptions.builder().build());
+
+        AgentLoopResult result = engine.execute(7L, "raw question", "s1");
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.citations()).isEmpty();
+    }
+
+    @Test
+    void streamDonePayloadIncludesCitations() throws Exception {
+        stubSuccessfulTurn();
+        ChatResponse response = new ChatResponse(List.of(new Generation(new AssistantMessage("streamed"))));
+        when(chatModel.stream(any(org.springframework.ai.chat.prompt.Prompt.class)))
+                .thenReturn(Flux.just(response));
+        RecordingEmitter emitter = new RecordingEmitter();
+
+        engine.executeStream(7L, "raw question", "s1", emitter);
+
+        assertThat(emitter.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(emitter.normalCompletion).isTrue();
+        assertThat(emitter.error).isNull();
+        ObjectMapper mapper = JsonMapper.builder().findAndAddModules().build();
+        JsonNode doneJson = mapper.readTree(emitter.event("done").data());
+        assertThat(doneJson.get("sessionId").asText()).isEqualTo("s1");
+        assertThat(doneJson.get("citations").isArray()).isTrue();
+        assertThat(doneJson.get("citations").size()).isEqualTo(1);
+        assertThat(doneJson.get("citations").get(0).get("documentId").asText()).isEqualTo("d1");
+        assertThat(doneJson.get("citations").get(0).get("citationIndex").asInt()).isEqualTo(1);
+    }
+
+    private record CapturedEvent(String name, String data) {
+    }
+
+    private static final class RecordingEmitter extends SseEmitter {
+        private final List<CapturedEvent> events = new CopyOnWriteArrayList<>();
+        private final CountDownLatch completed = new CountDownLatch(1);
+        private volatile Throwable error;
+        private volatile boolean normalCompletion;
+
+        @Override
+        public void send(SseEventBuilder builder) throws IOException {
+            String name = null;
+            String data = null;
+            for (ResponseBodyEmitter.DataWithMediaType entry : builder.build()) {
+                Object value = entry.getData();
+                if (value instanceof String text) {
+                    for (String line : text.split("\n")) {
+                        if (line.startsWith("event:")) {
+                            name = line.substring("event:".length()).trim();
+                        } else if (line.startsWith("data:")) {
+                            data = line.substring("data:".length());
+                        }
+                    }
+                } else if (value != null) {
+                    try {
+                        ObjectMapper mapper = JsonMapper.builder().findAndAddModules().build();
+                        data = mapper.writeValueAsString(value);
+                    } catch (Exception e) {
+                        throw new IOException(e);
+                    }
+                }
+            }
+            events.add(new CapturedEvent(name, data));
+        }
+
+        @Override
+        public void send(Object object) throws IOException {
+            events.add(new CapturedEvent(null, String.valueOf(object)));
+        }
+
+        @Override
+        public void complete() {
+            normalCompletion = true;
+            completed.countDown();
+        }
+
+        @Override
+        public void completeWithError(Throwable ex) {
+            error = ex;
+            completed.countDown();
+        }
+
+        boolean await(long timeout, TimeUnit unit) throws InterruptedException {
+            return completed.await(timeout, unit);
+        }
+
+        CapturedEvent event(String name) {
+            return events.stream()
+                    .filter(e -> name.equals(e.name()))
+                    .findFirst()
+                    .orElseThrow();
+        }
     }
 
     @Test

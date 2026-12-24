@@ -148,6 +148,7 @@ class AgentEngineClarificationTest {
         assertThat(result.pendingClarify().question()).isEqualTo(QUESTION);
         assertThat(result.pendingClarify().reason()).isEqualTo(REASON);
         assertThat(result.pendingClarify().options()).isEmpty();
+        assertThat(result.citations()).isEmpty();
 
         verify(queryRewriteService).rewriteAndPersist(7L, "s1", "怎么申请？");
         verifyNoInteractions(chatModel, promptAssembler, memoryVectorService, toolRegistry,
@@ -186,6 +187,8 @@ class AgentEngineClarificationTest {
         assertThat(doneJson.get("outputTokens").asLong()).isZero();
         assertThat(doneJson.get("totalTokens").asLong()).isZero();
         assertThat(doneJson.get("cost").asDouble()).isZero();
+        assertThat(doneJson.get("citations").isArray()).isTrue();
+        assertThat(doneJson.get("citations").size()).isZero();
 
         verifyNoInteractions(chatModel, promptAssembler, memoryVectorService, toolRegistry,
                 toolExecutionService, mcpConnectionManager, chatMetrics);

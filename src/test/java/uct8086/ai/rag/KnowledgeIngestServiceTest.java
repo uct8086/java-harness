@@ -358,6 +358,72 @@ class KnowledgeIngestServiceTest {
         assertThat(KnowledgeIngestService.sha256("abc")).hasSize(64);
     }
 
+    @Test
+    void legacyIngestWritesOwnerlessSharedDocumentAndUsesLegacySource() {
+        when(vectorService.index(any(), anyList())).thenReturn(true);
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put("source", "legacy-wiki");
+        metadata.put("userId", 999);
+        metadata.put("visibility", "private");
+        String content = longContent();
+
+        KnowledgeIngestResult result = service.ingestLegacy(new KnowledgeIngestCommand(
+                content, "Legacy Title", "docs", "private", metadata, null, "src-ref", null));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.visibility()).isEqualTo("shared");
+        assertThat(result.title()).isEqualTo("Legacy Title");
+        ArgumentCaptor<KnowledgeDocumentEntity> docCaptor =
+                ArgumentCaptor.forClass(KnowledgeDocumentEntity.class);
+        verify(repository).insertDocument(docCaptor.capture());
+        KnowledgeDocumentEntity document = docCaptor.getValue();
+        assertThat(document.getOwnerUserId()).isNull();
+        assertThat(document.getVisibility()).isEqualTo("shared");
+        assertThat(document.getSourceType()).isEqualTo("legacy");
+        assertThat(document.getSourceRef()).isEqualTo("src-ref");
+        assertThat(document.getTitle()).isEqualTo("Legacy Title");
+        verify(repository).findActiveByContentHash(KnowledgeIngestService.sha256(content));
+        verify(repository, never()).findActiveDuplicate(anyLong(), anyString());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<KnowledgeChunkEntity>> chunksCaptor =
+                ArgumentCaptor.forClass(List.class);
+        verify(repository).insertChunks(chunksCaptor.capture());
+        assertThat(chunksCaptor.getValue()).allSatisfy(chunk ->
+                assertThat(chunk.getOwnerUserId()).isNull());
+        List<KnowledgeChunkEntity> childChunks = chunksCaptor.getValue().stream()
+                .filter(c -> "child".equals(c.getLevel())).toList();
+        assertThat(childChunks).isNotEmpty();
+        assertThat(childChunks).allSatisfy(chunk -> assertThat(chunk.getMetadataJson())
+                .contains("\"source\":\"legacy-wiki\"")
+                .doesNotContain("userId")
+                .doesNotContain("visibility"));
+    }
+
+    @Test
+    void legacyIngestDedupesAgainstAnyActiveDocumentHash() {
+        KnowledgeDocumentEntity existing = new KnowledgeDocumentEntity();
+        existing.setId("doc-existing");
+        existing.setTitle("Existing Title");
+        existing.setStatus("active");
+        existing.setChunkCount(3);
+        existing.setCollection("old-docs");
+        existing.setVisibility("shared");
+        String content = "duplicate legacy content";
+        when(repository.findActiveByContentHash(KnowledgeIngestService.sha256(content)))
+                .thenReturn(existing);
+
+        KnowledgeIngestResult result = service.ingestLegacy(new KnowledgeIngestCommand(
+                content, null, null, null, null, null, null, null));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.deduplicated()).isTrue();
+        assertThat(result.documentId()).isEqualTo("doc-existing");
+        verify(repository, never()).insertDocument(any());
+        verify(repository, never()).insertChunks(anyList());
+        verifyNoInteractions(vectorService);
+    }
+
     // ========== helpers ==========
 
     private KnowledgeIngestService serviceWithHook() {

@@ -448,6 +448,9 @@ class WikiBuildServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void scheduledRefreshRespectsSwitchAndRedisLock() {
+        assertThat(properties.getRag().isWikiAutoRefreshEnabled()).isTrue();
+
+        properties.getRag().setWikiAutoRefreshEnabled(false);
         service.scheduledRefresh();
         verifyNoInteractions(wikiService);
 

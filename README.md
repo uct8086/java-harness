@@ -148,12 +148,14 @@ uct8086-ai/
   → RagContextBuilder：综合类 query 先查 active Wiki（wiki-first）→ 命中注入 ## Relevant Knowledge (Wiki)，
     未命中/非综合类回退经典：## Relevant Documents + [n] 引用 + 安全声明 + 工具提示 + 字符预算
   → RagContext（空/异常降级返回原 prompt）
+  → RagEnrichment(prompt, citations)：同步 AgentLoopResult.citations 与流式 SSE done.citations 返回本轮引用
 
 Wiki（阶段 B）：
   POST /api/knowledge/wiki/build → WikiBuildService：选源（chunkIds/documentIds/topic/collection，截断 40 chunks/16000 chars）
   → openAiChatModel 严格 JSON {title,topic,summary,content,sourceChunkIds}（校验来源 ⊆ 候选）→ MySQL harness_knowledge_wiki
   → 文档 ingest/delete/reindex 自动 markStaleByDocumentIds → status=stale（不自动注入，可 rebuild/定时刷新）
   API：GET /api/knowledge/wiki、GET/DELETE /api/knowledge/wiki/{id}、POST /api/knowledge/wiki/build、POST /api/knowledge/wiki/{id}/rebuild
+  定时自动刷新默认开启（wiki-auto-refresh-enabled=true；cron 0 0 4 * * *，每次最多 5 页，Redis 锁 best-effort）
 
 工具：knowledge_search(query, topK?, collection?) / knowledge_read(chunkId | documentId)
       wiki_search(query, topK?) / wiki_read(wikiId | title)
@@ -179,10 +181,13 @@ Wiki（阶段 B）：
 - `POST /api/knowledge/ingest`（旧契约兼容；返回 `success/documentId/chunks/title/deduplicated/status` 等）
 - `GET /api/knowledge/search?q=&topK=&collection=&documentId=`（保留旧 `content/metadata`，追加 `documentId/chunkId/title/sectionPath/score/citationId`）
 - `GET /api/knowledge/documents`、`GET /api/knowledge/documents/{id}`、`DELETE /api/knowledge/documents/{id}`、`POST /api/knowledge/documents/{id}/reindex`
-- Wiki（阶段 B）：`GET /api/knowledge/wiki`、`GET/DELETE /api/knowledge/wiki/{id}`、`POST /api/knowledge/wiki/build`、`POST /api/knowledge/wiki/{id}/rebuild`（LLM 严选来源编译主题页；文档 ingest/delete/reindex 自动把引用它的 wiki 置 stale）
+- `POST /api/knowledge/migrate-legacy`（旧 `public.vector_store` 历史知识批量迁移：可选 `{"limit":100,"dryRun":false}`；返回 `ok/dryRun/scanned/migrated/duplicate/skippedEmpty/failed/deletedLegacy/errors`）
+- 聊天引用返回：同步 `/api/chat`、`/api/chat-with-context` 的 `AgentLoopResult.citations` 与流式 `/api/chat/stream` 的 `done` 事件 `citations` 字段（`RagCitation` 列表，空时为 `[]`）
+- Wiki（阶段 B）：`GET /api/knowledge/wiki`、`GET/DELETE /api/knowledge/wiki/{id}`、`POST /api/knowledge/wiki/build`、`POST /api/knowledge/wiki/{id}/rebuild`（LLM 严选来源编译主题页；文档 ingest/delete/reindex 自动把引用它的 wiki 置 stale；定时自动刷新默认开启）
 - Agent 工具：`knowledge_search`、`knowledge_read`（`uct8086.ai.rag.enabled && tools-enabled` 时注册）；`wiki_search`、`wiki_read`（`rag.enabled && wiki-enabled && wiki-tools-enabled` 时注册）
 - 配置：`uct8086.ai.rag.*`（见 [docs/configuration.md](./docs/configuration.md) 与 [docs/rag.md](./docs/rag.md)）
-- 可观测 / Trace：每次 HTTP/Agent 请求生成/透传 `X-Trace-Id`，全流程 stage 事件（`request.start/complete`、`query_rewrite`、`skill_route`、`memory_retrieve`、`rag_route`、`rag_retrieve` + `vector_recall/sparse_recall/fusion/rerank/context_build`、`llm_call`、`knowledge_*`、`knowledge_tool.*`、`wiki_search/wiki_read/wiki_build/wiki_stale`）best-effort 写入 MySQL `harness_trace_event`，日志带 `[traceId]`；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`；配置 `uct8086.ai.observability.*`，详见 [docs/rag.md](./docs/rag.md) 第 10 节
+- 可观测 / Trace：每次 HTTP/Agent 请求生成/透传 `X-Trace-Id`，全流程 stage 事件（`request.start/complete`、`query_rewrite`、`skill_route`、`memory_retrieve`、`rag_route`、`rag_retrieve` + `vector_recall/sparse_recall/fusion/rerank/context_build`、`llm_call`、`knowledge_*`、`knowledge_tool.*`、`wiki_search/wiki_read/wiki_build/wiki_stale`）best-effort 写入 MySQL `harness_trace_event`，日志带 `[traceId]`；工具回调（含流式 `boundedElastic` 线程）继承父请求 trace/user/session（工具内 `knowledge_tool.*`/`wiki_*`/`vector_recall`/`sparse_recall` 同 trace_id 且带 userId/sessionId）；`request.complete` 的 `turns` 为真实模型调用轮次、`toolCallCount` 为工具回调执行次数（同步/流式/异常路径一致）；`llm_call.attributes.model` 始终非空（取 `uct8086.ai.model` 或 `spring.ai.openai.chat.options.model` / `SPRING_AI_MODEL`，否则 fallback）；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`；配置 `uct8086.ai.observability.*`，详见 [docs/rag.md](./docs/rag.md) 第 10 节
+- 查询改写：规则快路径 + LLM 兜底；空 state/无历史/无依赖信号的独立完整问题跳过 LLM（`reason=standalone_query`），有上下文/依赖信号仍调用 LLM；LLM 超时由 `uct8086.ai.rewrite-timeout-ms`（默认 `8000`）保护并降级为规则结果；其余配置 `rewrite-llm-enabled` / `rewrite-confidence-threshold` / `rewrite-history-messages` 见 [docs/configuration.md](./docs/configuration.md)
 
 ### 内置工具
 
@@ -267,6 +272,7 @@ mysql -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harn
 
 > 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_memory_v2.sql`、`migration_add_skills_v2.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
 > PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store`（Memory）与 `knowledge_chunk_vec`（知识库）表由 `PgVectorStore` 启动时自动创建（1024 维）。
+> 旧 `vector_store` 中无 `type=knowledge` 的历史知识向量可调用 `POST /api/knowledge/migrate-legacy` 迁移（支持 `dryRun` 与 `limit` 分批）。
 
 脚本会创建以下表，并初始化默认角色（`ROLE_USER`/`ROLE_ADMIN`）与默认管理员账号 **`admin / admin123`**（首次部署后请尽快修改密码）：
 

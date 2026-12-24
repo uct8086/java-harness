@@ -21,6 +21,21 @@
 | `uct8086.ai.temperature` | `0.7` | 温度参数 |
 | `uct8086.ai.system-prompt` | (null) | 自定义系统提示（null = 默认） |
 
+## 查询改写（Query Rewrite）
+
+规则快路径优先；当上一轮 `ConversationState` 为空、无历史消息、规则结果无澄清且未改写、
+且 query 不含会话依赖信号（指代/省略/承接词，见 `HybridQueryRewriter.looksStandalone`）时，
+独立完整问题直接返回规则结果并跳过 LLM（日志 `[QUERY-REWRITE-LLM] skipped ...
+reason=standalone_query`）。有上下文/依赖信号时仍走 LLM 兜底；LLM 调用超时/异常/非法 JSON
+回退到规则结果，不阻断对话。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.rewrite-llm-enabled` | `true` | 是否启用 LLM query rewrite 兜底（false = 仅规则改写，永不调用模型） |
+| `uct8086.ai.rewrite-confidence-threshold` | `0.6` | LLM 改写最低置信度；低于阈值保留原 query/状态并生成 `pendingClarify` |
+| `uct8086.ai.rewrite-history-messages` | `6` | 传给 LLM 改写的最近 user/assistant 历史消息条数（每条会截断） |
+| `uct8086.ai.rewrite-timeout-ms` | `8000` | LLM 改写调用超时（毫秒），使用虚拟线程执行器 + `Future.get(timeout)`；超时/异常/非法 JSON 回退规则结果 |
+
 ## 成本配额 / 熔断
 
 | 配置项 | 默认值 | 说明 |
@@ -110,10 +125,11 @@ pgvector 向量表（`knowledge_chunk_vec`）+ 混合检索（向量 + FULLTEXT/
 | `uct8086.ai.rag.wiki-build-max-chunks` | `40` | 构建 wiki 最多取用 chunk 数 |
 | `uct8086.ai.rag.wiki-build-max-chars` | `16000` | 构建 wiki 候选源内容总字符上限 |
 | `uct8086.ai.rag.wiki-build-timeout-ms` | `30000` | 构建 wiki 的 LLM 调用超时（毫秒） |
-| `uct8086.ai.rag.wiki-auto-refresh-enabled` | `false` | 是否定时刷新 stale wiki |
+| `uct8086.ai.rag.wiki-auto-refresh-enabled` | `true` | 是否定时刷新 stale wiki（默认开启，设为 `false` 可关闭） |
 | `uct8086.ai.rag.wiki-refresh-cron` | `0 0 4 * * *` | stale wiki 定时刷新 cron |
 | `uct8086.ai.rag.wiki-refresh-max-pages` | `5` | 每次定时刷新最多重建的 stale 页数 |
 | `uct8086.ai.rag.wiki-build-cost-session` | `rag-wiki-build` | wiki 构建 LLM 用量记账伪会话 |
+| `uct8086.ai.rag.legacy-migration-batch-size` | `100` | `POST /api/knowledge/migrate-legacy` 默认批大小（请求 `limit` 未传时使用，1..500） |
 
 ## 可观测 / Trace
 

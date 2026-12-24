@@ -34,6 +34,8 @@ import uct8086.ai.rag.KnowledgeNotFoundException;
 import uct8086.ai.rag.KnowledgeSearchOptions;
 import uct8086.ai.rag.KnowledgeSearchResult;
 import uct8086.ai.rag.KnowledgeService;
+import uct8086.ai.rag.LegacyKnowledgeMigrator;
+import uct8086.ai.rag.LegacyMigrationResult;
 import uct8086.ai.skills.SkillRegistry;
 import uct8086.ai.tasks.TaskManager;
 
@@ -61,13 +63,16 @@ class HarnessControllerKnowledgeTest {
 
     private KnowledgeIngestService ingestService;
     private KnowledgeService knowledgeService;
+    private LegacyKnowledgeMigrator legacyKnowledgeMigrator;
+    private HarnessController controller;
     private MockMvc mockMvc;
 
     @BeforeEach
     void setUp() {
         ingestService = mock(KnowledgeIngestService.class);
         knowledgeService = mock(KnowledgeService.class);
-        HarnessController controller = new HarnessController(
+        legacyKnowledgeMigrator = mock(LegacyKnowledgeMigrator.class);
+        controller = new HarnessController(
                 mock(AgentEngine.class),
                 mock(ToolRegistry.class),
                 mock(SessionManager.class),
@@ -83,6 +88,7 @@ class HarnessControllerKnowledgeTest {
                 mock(McpConnectionManager.class));
         ReflectionTestUtils.setField(controller, "knowledgeIngestService", ingestService);
         ReflectionTestUtils.setField(controller, "knowledgeService", knowledgeService);
+        ReflectionTestUtils.setField(controller, "legacyKnowledgeMigrator", legacyKnowledgeMigrator);
         ReflectionTestUtils.setField(controller, "properties", new HarnessProperties());
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new GlobalExceptionHandler())
@@ -349,6 +355,90 @@ class HarnessControllerKnowledgeTest {
         mockMvc.perform(post("/api/knowledge/documents/missing/reindex"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error").value("not_found"));
+    }
+
+    // ========== legacy migration ==========
+
+    @Test
+    void migrateLegacyReturnsStatsContractWithDefaults() throws Exception {
+        when(legacyKnowledgeMigrator.migrate(org.mockito.ArgumentMatchers.isNull(), eq(false)))
+                .thenReturn(LegacyMigrationResult.success(false, 10, 8, 1, 1, 0, 9,
+                        List.of(new LegacyMigrationResult.LegacyMigrationError("legacy-1", "boom"))));
+
+        mockMvc.perform(post("/api/knowledge/migrate-legacy"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true))
+                .andExpect(jsonPath("$.dryRun").value(false))
+                .andExpect(jsonPath("$.scanned").value(10))
+                .andExpect(jsonPath("$.migrated").value(8))
+                .andExpect(jsonPath("$.duplicate").value(1))
+                .andExpect(jsonPath("$.skippedEmpty").value(1))
+                .andExpect(jsonPath("$.failed").value(0))
+                .andExpect(jsonPath("$.deletedLegacy").value(9))
+                .andExpect(jsonPath("$.errors[0].legacyId").value("legacy-1"))
+                .andExpect(jsonPath("$.errors[0].error").value("boom"))
+                .andExpect(jsonPath("$.error").doesNotExist());
+
+        verify(legacyKnowledgeMigrator).migrate(org.mockito.ArgumentMatchers.isNull(), eq(false));
+    }
+
+    @Test
+    void migrateLegacyPassesLimitAndDryRunOptions() throws Exception {
+        when(legacyKnowledgeMigrator.migrate(50, true))
+                .thenReturn(LegacyMigrationResult.success(true, 2, 2, 0, 0, 0, 0, List.of()));
+
+        mockMvc.perform(post("/api/knowledge/migrate-legacy")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"limit\":50,\"dryRun\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true))
+                .andExpect(jsonPath("$.dryRun").value(true))
+                .andExpect(jsonPath("$.migrated").value(2))
+                .andExpect(jsonPath("$.errors").isEmpty());
+
+        verify(legacyKnowledgeMigrator).migrate(50, true);
+    }
+
+    @Test
+    void migrateLegacyRejectsInvalidLimitWith400() throws Exception {
+        mockMvc.perform(post("/api/knowledge/migrate-legacy")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"limit\":0}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("knowledge_rejected"));
+        mockMvc.perform(post("/api/knowledge/migrate-legacy")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"limit\":-3}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("knowledge_rejected"));
+        verifyNoInteractions(legacyKnowledgeMigrator);
+    }
+
+    @Test
+    void migrateLegacyReturnsOkFalseWhenServiceUnavailableOrFails() throws Exception {
+        when(legacyKnowledgeMigrator.migrate(org.mockito.ArgumentMatchers.isNull(), eq(false)))
+                .thenReturn(LegacyMigrationResult.failure("查询旧向量表失败: pg down"));
+
+        mockMvc.perform(post("/api/knowledge/migrate-legacy")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(false))
+                .andExpect(jsonPath("$.error").value("查询旧向量表失败: pg down"))
+                .andExpect(jsonPath("$.scanned").doesNotExist());
+
+        when(legacyKnowledgeMigrator.migrate(org.mockito.ArgumentMatchers.isNull(), eq(false)))
+                .thenThrow(new RuntimeException("migration exploded"));
+        mockMvc.perform(post("/api/knowledge/migrate-legacy"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(false))
+                .andExpect(jsonPath("$.error").value("migration exploded"));
+
+        ReflectionTestUtils.setField(controller, "legacyKnowledgeMigrator", null);
+        mockMvc.perform(post("/api/knowledge/migrate-legacy"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(false))
+                .andExpect(jsonPath("$.error").isNotEmpty());
     }
 
     @Test

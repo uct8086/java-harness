@@ -168,13 +168,89 @@ class HybridQueryRewriterTest {
     void llmInvalidJsonFallsBackToRuleResult() {
         stubModelResponse("not-json-at-all");
 
-        QueryRewriteResult result = hybrid.rewrite("今天天气怎么样？", ConversationState.empty());
+        // Recent history counts as conversation context, so the LLM fallback still runs.
+        QueryRewriteResult result = hybrid.rewrite("今天天气怎么样？", ConversationState.empty(),
+                List.of(AgentMessage.user("我在北京")));
 
         assertThat(result.resolvedQuery()).isEqualTo("今天天气怎么样？");
         assertThat(result.state().topic()).isNull();
         assertThat(result.state().intent()).isNull();
         assertThat(result.state().pendingClarify()).isNull();
         verify(chatModel, times(1)).call(any(Prompt.class));
+    }
+
+    @Test
+    void standaloneCompleteQuestionSkipsLlmAndReturnsRawQuery() {
+        QueryRewriteResult result = hybrid.rewrite("东莞有几家医院？", ConversationState.empty());
+
+        assertThat(result.resolvedQuery()).isEqualTo("东莞有几家医院？");
+        assertThat(result.rewritten()).isFalse();
+        assertThat(result.needsClarification()).isFalse();
+        assertThat(result.state().topic()).isNull();
+        assertThat(result.state().intent()).isNull();
+        assertThat(result.state().slots()).isEmpty();
+        verifyNoInteractions(chatModel);
+    }
+
+    @Test
+    void standaloneQueryWithDependencySignalStillCallsLlm() {
+        stubModelResponse("""
+                {
+                  "resolvedQuery": "东莞有几家医院？",
+                  "topic": null,
+                  "intent": null,
+                  "slots": {},
+                  "pendingClarify": null,
+                  "confidence": 0.9,
+                  "reason": "承接上一轮"
+                }
+                """);
+
+        QueryRewriteResult result = hybrid.rewrite("那东莞有几家医院？", ConversationState.empty());
+
+        assertThat(result.resolvedQuery()).isEqualTo("东莞有几家医院？");
+        verify(chatModel, times(1)).call(any(Prompt.class));
+    }
+
+    @Test
+    void standaloneQueryWithExistingContextStillCallsLlm() {
+        stubModelResponse("""
+                {
+                  "resolvedQuery": "东莞有几家医院？",
+                  "topic": "leave",
+                  "intent": "query_leave_days",
+                  "slots": {
+                    "leave_type": { "value": "sick", "source": "user" }
+                  },
+                  "pendingClarify": null,
+                  "confidence": 0.9,
+                  "reason": "保留上下文"
+                }
+                """);
+
+        QueryRewriteResult result = hybrid.rewrite("东莞有几家医院？", leaveState());
+
+        assertThat(result.resolvedQuery()).isEqualTo("东莞有几家医院？");
+        verify(chatModel, times(1)).call(any(Prompt.class));
+    }
+
+    @Test
+    void looksStandaloneDetectsDependencySignals() {
+        assertThat(HybridQueryRewriter.looksStandalone("东莞有几家医院？")).isTrue();
+        assertThat(HybridQueryRewriter.looksStandalone("公司年假有几天？")).isTrue();
+        assertThat(HybridQueryRewriter.looksStandalone("今天天气怎么样？")).isTrue();
+        assertThat(HybridQueryRewriter.looksStandalone("应该办理什么手续？")).isTrue();
+
+        assertThat(HybridQueryRewriter.looksStandalone("那个呢？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("病假呢")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("它怎么申请？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("刚才说的怎么申请？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("那东莞有几家医院？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("还有哪些医院？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("该公司怎么样？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("上述流程是什么？")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("前面提到的那家")).isFalse();
+        assertThat(HybridQueryRewriter.looksStandalone("")).isFalse();
     }
 
     @Test

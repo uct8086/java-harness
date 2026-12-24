@@ -144,6 +144,9 @@ uct8086:
     rewrite-confidence-threshold: 0.6
     # Number of recent user/assistant messages shown to the LLM rewriter.
     rewrite-history-messages: 6
+    # Timeout for the LLM rewrite model call in milliseconds. On timeout/error the
+    # rewriter falls back to the rule result (raw query + previous state).
+    rewrite-timeout-ms: 8000
 
     # Working directory for file operations
     working-directory: ${user.dir}
@@ -282,10 +285,12 @@ uct8086:
       wiki-build-max-chunks: 40
       wiki-build-max-chars: 16000
       wiki-build-timeout-ms: 30000
-      wiki-auto-refresh-enabled: false
+      wiki-auto-refresh-enabled: true
       wiki-refresh-cron: "0 0 4 * * *"
       wiki-refresh-max-pages: 5
       wiki-build-cost-session: rag-wiki-build
+      # Legacy public.vector_store knowledge migration batch size (POST /api/knowledge/migrate-legacy).
+      legacy-migration-batch-size: 100
 
     # ========== Observability / full-flow Trace ==========
     observability:
