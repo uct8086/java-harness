@@ -2,6 +2,8 @@
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentUser, logout } from '@/api/client'
+import ToastHost from '@/components/ui/ToastHost.vue'
+import TooltipHost from '@/components/ui/TooltipHost.vue'
 
 const collapsed = ref(false)
 const mobileOpen = ref(false)
@@ -181,6 +183,9 @@ async function onLogout() {
       </div>
     </main>
   </div>
+
+  <ToastHost />
+  <TooltipHost />
 </template>
 
 <style scoped>

@@ -2,7 +2,9 @@
 import { computed, reactive, shallowRef } from 'vue'
 import { buildWikiPage } from '@/api/client'
 import { apiErrorMessage, parseIdList } from '@/utils/display'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const emit = defineEmits(['built', 'cancel'])
 
 const form = reactive({
@@ -14,14 +16,12 @@ const form = reactive({
   chunkIds: ''
 })
 const submitting = shallowRef(false)
-const feedback = shallowRef(null)
 
 const canSubmit = computed(() => form.topic.trim().length > 0 && !submitting.value)
 
 async function submit() {
   if (!canSubmit.value) return
   submitting.value = true
-  feedback.value = null
   try {
     const payload = {
       topic: form.topic.trim(),
@@ -41,10 +41,7 @@ async function submit() {
     form.chunkIds = ''
     emit('built', wiki)
   } catch (error) {
-    feedback.value = {
-      type: 'err',
-      text: apiErrorMessage(error, 'Wiki 构建失败（需要 DeepSeek Key 与可用源文档）')
-    }
+    toast.err(apiErrorMessage(error, 'Wiki 构建失败（需要 DeepSeek Key 与可用源文档）'))
   } finally {
     submitting.value = false
   }
@@ -114,16 +111,6 @@ async function submit() {
         </div>
       </div>
     </details>
-
-    <div
-      v-if="feedback"
-      class="notice"
-      :class="feedback.type === 'ok' ? 'notice-ok' : 'notice-err'"
-      role="status"
-      aria-live="polite"
-    >
-      {{ feedback.text }}
-    </div>
 
     <div class="form-actions">
       <button type="button" class="btn" :disabled="submitting" @click="emit('cancel')">取消</button>

@@ -2,27 +2,27 @@
 import { shallowRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { login } from '@/api/client'
+import { useToast } from '@/composables/useToast'
 
 const router = useRouter()
 const route = useRoute()
+const toast = useToast()
 const username = shallowRef('')
 const password = shallowRef('')
-const error = shallowRef('')
 const loading = shallowRef(false)
 
 async function onSubmit() {
   if (!username.value.trim() || !password.value) {
-    error.value = '请输入用户名和密码'
+    toast.err('请输入用户名和密码')
     return
   }
   loading.value = true
-  error.value = ''
   try {
     await login(username.value.trim(), password.value)
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
     router.replace(redirect)
   } catch (e) {
-    error.value = e.response?.data?.error || '登录失败，请重试'
+    toast.err(e.response?.data?.error || '登录失败，请重试')
   } finally {
     loading.value = false
   }
@@ -88,8 +88,6 @@ async function onSubmit() {
             :disabled="loading"
           />
         </div>
-
-        <p v-if="error" class="notice notice-err" role="alert">{{ error }}</p>
 
         <button type="submit" class="btn btn-primary login-submit" :disabled="loading">
           {{ loading ? '登录中…' : '进入工作台 →' }}

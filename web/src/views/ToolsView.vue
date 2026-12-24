@@ -4,11 +4,12 @@ import { listTools } from '@/api/client'
 import { apiErrorMessage } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const tools = ref([])
 const loading = shallowRef(false)
 const filter = shallowRef('')
-const error = shallowRef('')
 
 // Defensive: the current backend ToolDescriptor has no parameter list, but keep
 // rendering parameter badges if a future descriptor includes one.
@@ -44,12 +45,13 @@ const toolViews = computed(() =>
 
 async function load() {
   loading.value = true
-  error.value = ''
   try {
     const list = await listTools()
     tools.value = Array.isArray(list) ? list : []
   } catch (e) {
-    error.value = apiErrorMessage(e, '加载工具失败')
+    toast.err(apiErrorMessage(e, '加载工具失败'), {
+      action: { label: '重试', onClick: load }
+    })
   } finally {
     loading.value = false
   }
@@ -75,11 +77,6 @@ onMounted(load)
         </button>
       </template>
     </PageHeader>
-
-    <div v-if="error" class="notice notice-err" role="alert">
-      <span>{{ error }}</span>
-      <button type="button" class="btn btn-sm btn-ghost" @click="load">重试</button>
-    </div>
 
     <div class="toolbar card filter-toolbar">
       <div class="toolbar-group grow">

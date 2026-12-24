@@ -37,8 +37,12 @@ export const getCurrentUser = () =>
 export const chat = (prompt, sessionId) =>
   http.post('/chat', { prompt, sessionId }).then(r => r.data)
 
-export const chatWithContext = (prompt, sessionId, additionalContext) =>
-  http.post('/chat-with-context', { prompt, sessionId, additionalContext }).then(r => r.data)
+export const chatWithContext = (prompt, sessionId, additionalContext, options = {}) =>
+  http.post('/chat-with-context', { prompt, sessionId, additionalContext }, options).then(r => r.data)
+
+// Stop an in-flight chat run on the backend (true cancellation of the SSE stream).
+export const stopChatStream = (sessionId) =>
+  http.post('/chat/stream/stop', { sessionId }).then(r => r.data)
 
 // ---------- Sessions ----------
 export const listSessions = (offset = 0, limit = 20) =>
@@ -75,11 +79,30 @@ export const getSessionCost = (sessionId) =>
 export const listSkills = () =>
   http.get('/skills').then(r => r.data)
 
-export const addSkill = (name, description, content) =>
-  http.post('/skills', { name, description, content }).then(r => r.data)
+// Backwards-compatible: addSkill(name, description, content, extra?)
+// `extra` may carry optional structured fields: whenToUse/whenNotToUse/category/subcategory.
+export const addSkill = (name, description, content, extra = {}) => {
+  const payload = { name, description, content }
+  if (extra && typeof extra === 'object') {
+    for (const key of ['whenToUse', 'whenNotToUse', 'category', 'subcategory']) {
+      if (extra[key] !== undefined && extra[key] !== null) payload[key] = extra[key]
+    }
+  }
+  return http.post('/skills', payload).then(r => r.data)
+}
 
 export const getSkill = (name) =>
-  http.get(`/skills/${name}`).then(r => r.data)
+  http.get(`/skills/${encodeURIComponent(name)}`).then(r => r.data)
+
+// Partially update skill metadata (only the fields present in `payload` are sent):
+// description / whenToUse / whenNotToUse / category / subcategory.
+export const updateSkillMeta = (name, payload = {}) => {
+  const body = {}
+  for (const key of ['description', 'whenToUse', 'whenNotToUse', 'category', 'subcategory']) {
+    if (payload[key] !== undefined && payload[key] !== null) body[key] = payload[key]
+  }
+  return http.patch(`/skills/${encodeURIComponent(name)}`, body).then(r => r.data)
+}
 
 // ---------- Memory ----------
 export const listMemory = () =>
@@ -147,6 +170,39 @@ export const deleteWikiPage = (id) =>
 // ---------- Legacy knowledge migration (public.vector_store -> knowledge base) ----------
 export const migrateLegacyKnowledge = (payload = {}) =>
   http.post('/knowledge/migrate-legacy', payload ?? {}, { timeout: 600000 }).then(r => r.data)
+
+// ---------- Evaluation (Agent evaluation V1: suites / runs / trials) ----------
+export const listEvalSuites = () =>
+  http.get('/eval/suites').then(r => r.data)
+
+export const getEvalSuite = (id) =>
+  http.get(`/eval/suites/${encodeURIComponent(id)}`).then(r => r.data)
+
+export const listEvalRuns = (params = {}) =>
+  http.get('/eval/runs', { params }).then(r => r.data)
+
+export const getEvalRun = (id, params = {}) =>
+  http.get(`/eval/runs/${encodeURIComponent(id)}`, { params }).then(r => r.data)
+
+export const listEvalTrials = (runId, params = {}) =>
+  http.get(`/eval/runs/${encodeURIComponent(runId)}/trials`, { params }).then(r => r.data)
+
+export const getEvalTrial = (id) =>
+  http.get(`/eval/trials/${encodeURIComponent(id)}`).then(r => r.data)
+
+export const startEvalRun = (payload) =>
+  http.post('/eval/runs', payload).then(r => r.data)
+
+export const cancelEvalRun = (id, reason) => {
+  const body = reason && String(reason).trim() ? { reason: String(reason).trim() } : {}
+  return http.post(`/eval/runs/${encodeURIComponent(id)}/cancel`, body).then(r => r.data)
+}
+
+export const rescoreEvalRun = (id) =>
+  http.post(`/eval/runs/${encodeURIComponent(id)}/rescore`, null, { timeout: 300000 }).then(r => r.data)
+
+export const resumeEvalRun = (id) =>
+  http.post(`/eval/runs/${encodeURIComponent(id)}/resume`).then(r => r.data)
 
 // ---------- MCP (Model Context Protocol) ----------
 export const listMcpServers = () =>

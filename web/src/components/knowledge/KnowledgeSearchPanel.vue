@@ -3,7 +3,9 @@ import { computed, reactive, ref, shallowRef } from 'vue'
 import { searchKnowledge } from '@/api/client'
 import { apiErrorMessage, formatScore, shortId, truncateText } from '@/utils/display'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const TOP_K_OPTIONS = [3, 5, 10, 20]
 const SNIPPET_LIMIT = 420
 
@@ -64,7 +66,9 @@ async function search() {
     results.value = Array.isArray(list) ? list : []
   } catch (e) {
     results.value = []
-    error.value = apiErrorMessage(e, '检索失败')
+    const message = apiErrorMessage(e, '检索失败')
+    error.value = message
+    toast.err(message, { action: { label: '重试', onClick: search } })
   } finally {
     searching.value = false
   }
@@ -133,11 +137,22 @@ function reset() {
           重置
         </button>
       </div>
-      <div v-if="error" class="notice notice-err" role="alert">{{ error }}</div>
     </form>
 
     <div class="results-scroll">
       <EmptyState v-if="searching" tone="loading" title="正在融合召回结果…" />
+
+      <EmptyState
+        v-else-if="error"
+        tone="error"
+        icon="!"
+        title="检索失败"
+        :description="error"
+      >
+        <template #action>
+          <button type="button" class="btn btn-primary btn-sm" @click="search">重试</button>
+        </template>
+      </EmptyState>
 
       <EmptyState
         v-else-if="searched && !resultViews.length && !error"

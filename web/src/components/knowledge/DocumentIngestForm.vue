@@ -2,7 +2,9 @@
 import { computed, reactive, shallowRef } from 'vue'
 import { ingestKnowledgeDocument } from '@/api/client'
 import { apiErrorMessage } from '@/utils/display'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const emit = defineEmits(['ingested', 'cancel'])
 
 const form = reactive({
@@ -14,14 +16,12 @@ const form = reactive({
   metadataVal: ''
 })
 const submitting = shallowRef(false)
-const result = shallowRef(null)
 
 const canSubmit = computed(() => form.content.trim().length > 0 && !submitting.value)
 
 async function submit() {
   if (!canSubmit.value) return
   submitting.value = true
-  result.value = null
   try {
     const payload = {
       content: form.content,
@@ -40,10 +40,10 @@ async function submit() {
       form.metadataVal = ''
       emit('ingested', res)
     } else {
-      result.value = { type: 'err', text: res?.error || '入库失败，请检查后端返回' }
+      toast.err(res?.error || '入库失败，请检查后端返回')
     }
   } catch (error) {
-    result.value = { type: 'err', text: apiErrorMessage(error, '入库失败') }
+    toast.err(apiErrorMessage(error, '入库失败'))
   } finally {
     submitting.value = false
   }
@@ -121,16 +121,6 @@ async function submit() {
           :disabled="submitting"
         />
       </div>
-    </div>
-
-    <div
-      v-if="result"
-      class="notice"
-      :class="result.type === 'ok' ? 'notice-ok' : 'notice-err'"
-      role="status"
-      aria-live="polite"
-    >
-      {{ result.text }}
     </div>
 
     <div class="form-actions">

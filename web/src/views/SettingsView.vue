@@ -5,7 +5,9 @@ import { formatNumber, formatCost } from '@/utils/format'
 import { apiErrorMessage } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const MODES = [
   { value: 'DEFAULT', desc: '写入/执行前询问（日常开发默认）' },
   { value: 'AUTO', desc: '允许所有操作不询问（沙箱环境）' },
@@ -17,17 +19,16 @@ const mode = shallowRef('')
 const saving = shallowRef(false)
 const cost = shallowRef(null)
 const loading = shallowRef(false)
-const error = shallowRef('')
-const notice = shallowRef('')
 
 async function load() {
   loading.value = true
-  error.value = ''
   try {
     mode.value = await getPermissionMode()
     cost.value = await getTotalCost()
   } catch (e) {
-    error.value = apiErrorMessage(e, '加载设置失败')
+    toast.err(apiErrorMessage(e, '加载设置失败'), {
+      action: { label: '重试', onClick: load }
+    })
   } finally {
     loading.value = false
   }
@@ -36,13 +37,13 @@ async function load() {
 async function save() {
   if (!mode.value || saving.value) return
   saving.value = true
-  notice.value = ''
-  error.value = ''
   try {
     mode.value = await setPermissionMode(mode.value)
-    notice.value = `权限模式已保存：${mode.value}`
+    toast.ok(`权限模式已保存：${mode.value}`)
   } catch (e) {
-    error.value = apiErrorMessage(e, '保存权限模式失败')
+    toast.err(apiErrorMessage(e, '保存权限模式失败'), {
+      action: { label: '重试', onClick: save }
+    })
   } finally {
     saving.value = false
   }
@@ -58,15 +59,6 @@ onMounted(load)
       title="设置"
       description="权限模式与全局 Token / 费用统计。"
     />
-
-    <div v-if="notice" class="notice notice-ok" role="status" aria-live="polite">
-      <span>{{ notice }}</span>
-      <button type="button" class="notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
-    </div>
-    <div v-if="error" class="notice notice-err" role="alert">
-      <span>{{ error }}</span>
-      <button type="button" class="btn btn-sm btn-ghost" @click="load">重试</button>
-    </div>
 
     <section class="panel settings-block" aria-labelledby="permission-heading">
       <header class="block-head">

@@ -1,26 +1,31 @@
 <script setup>
 import { ref, shallowRef, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
-import { chatWithContext, listSessions, createSession, getSessionMessages } from '@/api/client'
+import { chatWithContext, stopChatStream, listSessions, createSession, getSessionMessages } from '@/api/client'
 import { formatNumber, formatCost } from '@/utils/format'
 import { normalizeCitations, apiErrorMessage } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import Markdown from '@/components/Markdown.vue'
 import CitationsPanel from '@/components/CitationsPanel.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const sessions = ref([])
 const sessionId = shallowRef('')
 const prompt = shallowRef('')
 const additionalContext = shallowRef('')
 const showContext = shallowRef(false)
 const loading = shallowRef(false)
-const errorMsg = shallowRef('')
+const stopping = shallowRef(false)
 const messages = ref([]) // AgentMessage[] { role, content, toolCalls, toolCallId }
 const lastResult = ref(null) // last AgentLoopResult (tool calls + token usage)
 const streamEl = ref(null)
 
 // Active SSE AbortController, aborted when the view unmounts.
 let activeController = null
+let userStopped = false
+let stopNoticeShown = false
+let sendSeq = 0
 
 function scrollBottom() {
   if (streamEl.value) streamEl.value.scrollTop = streamEl.value.scrollHeight
@@ -44,9 +49,8 @@ async function newSession() {
     const s = await createSession('Web 会话 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }))
     sessions.value.unshift(s)
     sessionId.value = s.id
-    errorMsg.value = ''
   } catch (e) {
-    errorMsg.value = apiErrorMessage(e, '新建会话失败')
+    toast.err(apiErrorMessage(e, '新建会话失败'))
   }
 }
 
@@ -75,7 +79,10 @@ async function send() {
   if (!prompt.value.trim() || loading.value) return
   await ensureSession()
   loading.value = true
-  errorMsg.value = ''
+  stopping.value = false
+  userStopped = false
+  stopNoticeShown = false
+  const seq = ++sendSeq
   lastResult.value = null
   const text = prompt.value
   prompt.value = ''
@@ -89,38 +96,132 @@ async function send() {
   const assistantMsg = messages.value[messages.value.length - 1]
   await nextTick()
   scrollBottom()
-  try {
-    const ctx = showContext.value ? additionalContext.value.trim() : ''
-    if (ctx) {
-      // non-stream fallback for context mode
-      const data = await chatWithContext(text, sessionId.value, ctx)
-      finishAssistant(data)
-    } else {
-      // streaming via SSE (fetch + ReadableStream, because EventSource only supports GET)
-      await sendStream(text, assistantMsg)
-    }
-  } catch (e) {
-    const isAbort = e.name === 'AbortError'
-    errorMsg.value = isAbort
-      ? '请求超时或被中断，请重试'
-      : (e.response?.data?.message || e.message || '请求失败')
-    // remove empty placeholder if failed or aborted
-    if (!assistantMsg.content) {
-      messages.value = messages.value.filter((m) => m !== assistantMsg)
-    }
-  } finally {
-    loading.value = false
-  }
-}
 
-async function sendStream(text, assistantMsg) {
-  // Use AbortController so we can forcibly close the stream on the client side
-  // (avoids the "Pending forever" symptom if the server fails to call emitter.complete()).
+  // One controller per turn: shared by the SSE fetch (streaming) and axios (context mode).
   const controller = new AbortController()
   activeController = controller
   const timeoutId = setTimeout(() => {
     controller.abort()
   }, 30 * 60 * 1000) // 30 min hard timeout (aligned with server's SseEmitter 30 min)
+  try {
+    if (userStopped) {
+      // Stop was clicked before the request started: treat as an immediate local stop.
+      assistantMsg.stopped = true
+      messages.value = messages.value.filter((m) => m !== assistantMsg)
+      notifyStoppedOnce()
+      return
+    }
+    const ctx = showContext.value ? additionalContext.value.trim() : ''
+    if (ctx) {
+      // non-stream fallback for context mode
+      const data = await chatWithContext(text, sessionId.value, ctx, { signal: controller.signal })
+      if (userStopped) {
+        // Local stop won the race with the response: keep the stopped state, don't render an answer.
+        assistantMsg.stopped = true
+        if (!assistantMsg.content) {
+          messages.value = messages.value.filter((m) => m !== assistantMsg)
+        }
+        markStoppedResult(assistantMsg)
+      } else {
+        finishAssistant(data)
+      }
+    } else {
+      // streaming via SSE (fetch + ReadableStream, because EventSource only supports GET)
+      await sendStream(text, assistantMsg, controller)
+      if (assistantMsg.stopped) {
+        if (!assistantMsg.content) {
+          messages.value = messages.value.filter((m) => m !== assistantMsg)
+        } else {
+          markStoppedResult(assistantMsg)
+        }
+      }
+    }
+  } catch (e) {
+    const isAbort =
+      e?.name === 'AbortError' || e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED'
+    if (userStopped) {
+      // User-initiated stop: never show an error, keep whatever text was already received.
+      assistantMsg.stopped = true
+      if (!assistantMsg.content) {
+        messages.value = messages.value.filter((m) => m !== assistantMsg)
+      } else {
+        markStoppedResult(assistantMsg)
+      }
+      notifyStoppedOnce()
+    } else {
+      toast.err(
+        isAbort
+          ? '请求超时或被中断，请重试'
+          : (e.response?.data?.message || e.message || '请求失败')
+      )
+      // remove empty placeholder if failed or aborted
+      if (!assistantMsg.content) {
+        messages.value = messages.value.filter((m) => m !== assistantMsg)
+      }
+    }
+  } finally {
+    clearTimeout(timeoutId)
+    if (activeController === controller) activeController = null
+    loading.value = false
+    stopping.value = false
+    userStopped = false
+    if (assistantMsg.stopped && !stopNoticeShown) {
+      notifyStoppedOnce()
+    }
+  }
+}
+
+function notifyStoppedOnce() {
+  if (stopNoticeShown) return
+  stopNoticeShown = true
+  toast.info('已停止生成')
+}
+
+function markStoppedResult(assistantMsg) {
+  const previousUsage = lastResult.value?.tokenUsage || {}
+  lastResult.value = {
+    success: false,
+    stopped: true,
+    response: assistantMsg.content || '',
+    turns: 0,
+    toolCalls: assistantMsg.toolCalls || [],
+    tokenUsage: {
+      inputTokens: previousUsage.inputTokens || 0,
+      outputTokens: previousUsage.outputTokens || 0,
+      totalTokens: previousUsage.totalTokens || 0,
+      cost: previousUsage.cost || 0
+    },
+    citations: assistantMsg.citations || []
+  }
+}
+
+async function stop() {
+  if (!loading.value || stopping.value) return
+  stopping.value = true
+  userStopped = true
+  const seq = sendSeq
+  const sid = sessionId.value
+  try {
+    if (sid) {
+      await stopChatStream(sid)
+    }
+  } catch (e) {
+    // API failure must not keep the UI stuck: report the error, then abort locally below.
+    stopNoticeShown = true
+    toast.err(apiErrorMessage(e, '停止生成失败'))
+  } finally {
+    // Only abort the current turn (never a newer one started after this turn ended).
+    if (seq === sendSeq && activeController) {
+      try {
+        activeController.abort()
+      } catch (e) {
+        /* already aborted */
+      }
+    }
+  }
+}
+
+async function sendStream(text, assistantMsg, controller) {
   let reader = null
 
   try {
@@ -154,8 +255,9 @@ async function sendStream(text, assistantMsg) {
     let finalTotalTokens = 0
     let finalCost = 0
     let finalCitations = []
+    let stoppedByEvent = false
 
-    while (true) {
+    streamLoop: while (true) {
       const { done, value } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
@@ -220,6 +322,15 @@ async function sendStream(text, assistantMsg) {
             assistantMsg.citations = finalCitations
             if (payload.sessionId) sessionId.value = payload.sessionId
           }
+        } else if (eventName === 'cancelled') {
+          // Backend confirmed true cancellation: stop reading cleanly (no error).
+          assistantMsg.stopped = true
+          userStopped = true
+          stoppedByEvent = true
+          if (typeof payload === 'object' && payload && payload.sessionId && !sessionId.value) {
+            sessionId.value = payload.sessionId
+          }
+          break streamLoop
         } else if (eventName === 'error') {
           const msg =
             typeof payload === 'object' && payload && 'message' in payload
@@ -232,8 +343,10 @@ async function sendStream(text, assistantMsg) {
 
     // If the stream completed but no response event arrived, the placeholder stays empty.
     // The caller (send) will detect this and remove the empty placeholder.
+    const wasStopped = stoppedByEvent || assistantMsg.stopped || userStopped
     lastResult.value = {
-      success: true,
+      success: !wasStopped,
+      stopped: wasStopped,
       response: assistantMsg.content,
       turns: 0,
       toolCalls: assistantMsg.toolCalls || [],
@@ -247,8 +360,6 @@ async function sendStream(text, assistantMsg) {
       citations: finalCitations
     }
   } finally {
-    clearTimeout(timeoutId)
-    if (activeController === controller) activeController = null
     if (reader) {
       try {
         await reader.cancel()
@@ -277,7 +388,7 @@ function finishAssistant(data) {
       })
     }
   } else {
-    errorMsg.value = data?.error || '模型返回失败'
+    toast.err(data?.error || '模型返回失败')
     if (last && last.role === 'ASSISTANT') {
       last.citations = citations
       if (!last.content) {
@@ -297,6 +408,15 @@ function onKey(e) {
 onMounted(loadSessions)
 
 onBeforeUnmount(() => {
+  if (loading.value) {
+    // Ask the backend to stop the in-flight run as well, so it does not keep generating.
+    // Suppress any error/stop toast since the view is going away.
+    userStopped = true
+    stopNoticeShown = true
+    if (sessionId.value) {
+      stopChatStream(sessionId.value).catch(() => {})
+    }
+  }
   if (activeController) {
     activeController.abort()
     activeController = null
@@ -350,6 +470,7 @@ onBeforeUnmount(() => {
                 🔧 {{ tc.name }}
               </span>
             </div>
+            <div v-if="m.stopped" class="stopped-mark mono">■ 已停止</div>
             <CitationsPanel v-if="m.citations?.length" :citations="m.citations" />
           </div>
         </article>
@@ -366,15 +487,13 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <div v-if="errorMsg" class="notice notice-err" role="alert">{{ errorMsg }}</div>
-
     <details v-if="lastResult" class="card last-result" open>
       <summary>
-        本轮详情：{{ lastResult.success ? '成功' : '失败' }} · 轮次 {{ lastResult.turns }} ·
+        本轮详情：{{ lastResult.success ? '成功' : (lastResult.stopped ? '已停止' : '失败') }} · 轮次 {{ lastResult.turns }} ·
         合计 {{ formatNumber(lastResult.tokenUsage?.totalTokens) }} tokens ·
         {{ formatCost(lastResult.tokenUsage?.cost) }} · 引用 {{ lastResult.citations?.length || 0 }}
       </summary>
-      <div v-if="lastResult.error" class="notice notice-err last-error">{{ lastResult.error }}</div>
+      <div v-if="lastResult.error" class="last-error" role="alert">{{ lastResult.error }}</div>
       <div v-if="lastResult.citations?.length" class="last-citations">
         <div class="last-citations-title mono">REFERENCES · {{ lastResult.citations.length }}</div>
         <ul class="last-citations-list">
@@ -419,6 +538,16 @@ onBeforeUnmount(() => {
         </button>
         <span class="composer-hint mono">CTRL/⌘ + ENTER</span>
         <span class="grow"></span>
+        <button
+          v-if="loading"
+          type="button"
+          class="btn btn-danger-solid stop-btn"
+          :disabled="stopping"
+          aria-label="停止生成"
+          @click="stop"
+        >
+          {{ stopping ? '停止中…' : '■ 停止生成' }}
+        </button>
         <button type="button" class="btn btn-primary" :disabled="loading || !prompt.trim()" @click="send">
           {{ loading ? '运行中…' : '发送' }}
         </button>
@@ -553,6 +682,13 @@ onBeforeUnmount(() => {
   margin-top: 8px;
 }
 
+.stopped-mark {
+  margin-top: 8px;
+  font-size: 10px;
+  letter-spacing: .08em;
+  color: var(--text-muted);
+}
+
 .typing {
   animation: pulse-soft 1.2s ease-in-out infinite;
 }
@@ -573,6 +709,14 @@ onBeforeUnmount(() => {
 
 .last-error {
   margin-top: 9px;
+  padding: 9px 12px;
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .last-citations {
@@ -676,6 +820,10 @@ onBeforeUnmount(() => {
   font-size: 9px;
   letter-spacing: .1em;
   color: var(--text-faint);
+}
+
+.stop-btn {
+  min-width: 104px;
 }
 
 @media (max-width: 640px) {

@@ -3,14 +3,15 @@ import { computed, shallowRef } from 'vue'
 import { migrateLegacyKnowledge } from '@/api/client'
 import { apiErrorMessage, shortId } from '@/utils/display'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const emit = defineEmits(['migrated'])
 
 const limit = shallowRef(100)
 const dryRun = shallowRef(false)
 const running = shallowRef(false)
 const result = shallowRef(null)
-const error = shallowRef('')
 const confirmOpen = shallowRef(false)
 
 const actionLabel = computed(() => {
@@ -69,7 +70,7 @@ const hasPartialErrors = computed(() => {
 function validateLimit() {
   const value = Number(limit.value)
   if (!Number.isInteger(value) || value < 1 || value > 500) {
-    error.value = 'limit 必须为 1..500 的整数'
+    toast.err('limit 必须为 1..500 的整数')
     return null
   }
   return value
@@ -80,14 +81,27 @@ async function run() {
   const value = validateLimit()
   if (value == null) return
   running.value = true
-  error.value = ''
   result.value = null
   try {
     const res = await migrateLegacyKnowledge({ limit: value, dryRun: dryRun.value })
     result.value = res
-    if (res?.ok) emit('migrated', res)
+    if (res?.ok) {
+      const partial = (res.failed ?? 0) > 0 || (Array.isArray(res.errors) && res.errors.length > 0)
+      if (partial) {
+        toast.warn('部分旧行未完成迁移或旧行清理失败，详情见错误明细')
+      } else if (res.dryRun) {
+        toast.ok(`预演完成：将迁移 ${res.migrated ?? 0} 条`)
+      } else {
+        toast.ok(`迁移完成：已迁移 ${res.migrated ?? 0} 条`)
+      }
+      emit('migrated', res)
+    } else {
+      toast.err(`迁移失败：${res?.error || '未知错误'}`)
+    }
   } catch (e) {
-    error.value = apiErrorMessage(e, '迁移请求失败')
+    toast.err(apiErrorMessage(e, '迁移请求失败'), {
+      action: { label: '重试', onClick: run }
+    })
   } finally {
     running.value = false
   }
@@ -162,7 +176,7 @@ function cancelConfirm() {
             {{ actionLabel }}
           </button>
 
-          <div v-if="running" class="notice notice-warn pulse" role="status" aria-live="polite">
+          <div v-if="running" class="migrator-busy pulse" role="status" aria-live="polite">
             正在逐行迁移并调用 Ollama embedding（批量较大时可能需要数分钟），请保持页面打开…
           </div>
         </div>
@@ -190,10 +204,6 @@ function cancelConfirm() {
         </ul>
       </div>
 
-      <div v-if="error" class="notice notice-err migrator-notice" role="alert">
-        请求失败：{{ error }}
-      </div>
-
       <section v-if="result" class="result-block" aria-live="polite">
         <template v-if="result.ok">
           <header class="result-head">
@@ -210,10 +220,10 @@ function cancelConfirm() {
             </div>
           </div>
 
-          <p v-if="result.dryRun" class="notice migrator-notice">
+          <p v-if="result.dryRun" class="result-note">
             预演模式：本次仅返回统计，MySQL 与旧 <code>vector_store</code> 均未修改；关闭 dryRun 后可正式执行。
           </p>
-          <p v-if="hasPartialErrors" class="notice notice-warn migrator-notice">
+          <p v-if="hasPartialErrors" class="result-warn">
             部分旧行未完成迁移或旧行清理失败：失败的 ingest 已保留旧行可再次重试，详情见下方错误明细。
           </p>
 
@@ -231,7 +241,7 @@ function cancelConfirm() {
           </div>
           <p v-else class="no-errors mono">errors · 0 条</p>
         </template>
-        <div v-else class="notice notice-err" role="alert">
+        <div v-else class="result-error" role="alert">
           迁移失败：{{ result.error || '未知错误' }}
         </div>
       </section>
@@ -347,8 +357,40 @@ function cancelConfirm() {
   color: var(--text-muted);
 }
 
-.migrator-notice {
-  margin-top: 12px;
+.migrator-busy {
+  padding: 8px 10px;
+  border: 1px solid var(--warning-line);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.result-note,
+.result-warn,
+.result-error {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-soft);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.result-warn {
+  border-color: var(--warning-line);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.result-error {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .result-block {

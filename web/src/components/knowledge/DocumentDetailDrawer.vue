@@ -1,10 +1,12 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import AppDrawer from '@/components/ui/AppDrawer.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { formatTime } from '@/utils/format'
 import { documentStatusClass, shortId } from '@/utils/display'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const props = defineProps({
   open: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
@@ -21,6 +23,13 @@ const detailChunks = computed(() => (Array.isArray(props.detail?.chunks) ? props
 const drawerTitle = computed(() => detailDocument.value?.title || '文档详情')
 const reindexing = computed(() => props.busy && props.busyAction === 'reindex')
 const deleting = computed(() => props.busy && props.busyAction === 'delete')
+
+watch(
+  () => props.error,
+  (message) => {
+    if (message) toast.err(message, { action: { label: '重试', onClick: () => emit('retry') } })
+  }
+)
 </script>
 
 <template>
@@ -34,10 +43,17 @@ const deleting = computed(() => props.busy && props.busyAction === 'delete')
     <template #default>
       <EmptyState v-if="loading" tone="loading" title="正在加载文档详情…" />
 
-      <div v-else-if="error" class="notice notice-err" role="alert">
-        <span>{{ error }}</span>
-        <button type="button" class="btn btn-sm btn-ghost" @click="emit('retry')">重试</button>
-      </div>
+      <EmptyState
+        v-else-if="error"
+        tone="error"
+        icon="!"
+        title="加载文档详情失败"
+        :description="error"
+      >
+        <template #action>
+          <button type="button" class="btn btn-primary btn-sm" @click="emit('retry')">重试</button>
+        </template>
+      </EmptyState>
 
       <template v-else-if="detailDocument">
         <dl class="meta-grid">

@@ -1,11 +1,13 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import AppDrawer from '@/components/ui/AppDrawer.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import Markdown from '@/components/Markdown.vue'
 import { formatTime } from '@/utils/format'
 import { shortId, wikiStatusClass, wikiStatusNote } from '@/utils/display'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const props = defineProps({
   open: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
@@ -25,6 +27,13 @@ const detailStatusClass = computed(() => wikiStatusClass(props.detail?.status))
 const detailStatusNote = computed(() => wikiStatusNote(props.detail?.status))
 const rebuilding = computed(() => props.busy && props.busyAction === 'rebuild')
 const archiving = computed(() => props.busy && props.busyAction === 'archive')
+
+watch(
+  () => props.error,
+  (message) => {
+    if (message) toast.err(message, { action: { label: '重试', onClick: () => emit('retry') } })
+  }
+)
 </script>
 
 <template>
@@ -38,10 +47,17 @@ const archiving = computed(() => props.busy && props.busyAction === 'archive')
     <template #default>
       <EmptyState v-if="loading" tone="loading" title="正在加载 Wiki 页面…" />
 
-      <div v-else-if="error" class="notice notice-err" role="alert">
-        <span>{{ error }}</span>
-        <button type="button" class="btn btn-sm btn-ghost" @click="emit('retry')">重试</button>
-      </div>
+      <EmptyState
+        v-else-if="error"
+        tone="error"
+        icon="!"
+        title="加载 Wiki 详情失败"
+        :description="error"
+      >
+        <template #action>
+          <button type="button" class="btn btn-primary btn-sm" @click="emit('retry')">重试</button>
+        </template>
+      </EmptyState>
 
       <template v-else-if="detail">
         <dl class="meta-grid">

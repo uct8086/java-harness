@@ -1,6 +1,6 @@
 import { nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 
-// Shared overlay accessibility behavior for AppModal / AppDrawer:
+// Shared overlay accessibility behavior for AppModal / AppDrawer / ConfirmDialog:
 // - keeps a stack so nested overlays only let the topmost handle ESC / Tab
 // - locks body scroll while any overlay is open (restores previous overflow)
 // - moves focus into the panel on open and restores it to the trigger on close
@@ -54,11 +54,13 @@ export function useOverlayBehavior({
   panelRef,
   onClose,
   isPersistent = () => false,
-  initialFocus = null
+  initialFocus = null,
+  lockScroll = true
 }) {
   const token = Symbol('overlay')
   let active = false
   let restoreTarget = null
+  let scrollLocked = false
 
   function focusInitial() {
     const panel = panelRef.value
@@ -115,7 +117,10 @@ export function useOverlayBehavior({
     active = true
     restoreTarget = document.activeElement instanceof HTMLElement ? document.activeElement : null
     overlayStack.push(token)
-    lockBodyScroll()
+    if (lockScroll) {
+      lockBodyScroll()
+      scrollLocked = true
+    }
     window.addEventListener('keydown', onKeydown, true)
     nextTick(focusInitial)
   }
@@ -125,7 +130,10 @@ export function useOverlayBehavior({
     active = false
     const index = overlayStack.indexOf(token)
     if (index >= 0) overlayStack.splice(index, 1)
-    unlockBodyScroll()
+    if (scrollLocked) {
+      unlockBodyScroll()
+      scrollLocked = false
+    }
     window.removeEventListener('keydown', onKeydown, true)
     if (restoreTarget && document.contains(restoreTarget) && typeof restoreTarget.focus === 'function') {
       restoreTarget.focus()

@@ -14,19 +14,18 @@ import PageHeader from '@/components/ui/PageHeader.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const entries = ref([])
 const loading = shallowRef(false)
 const keyword = shallowRef('')
-const error = shallowRef('')
-const notice = shallowRef('')
 const consolidating = shallowRef(false)
 
 const formOpen = shallowRef(false)
 const editingId = shallowRef(null)
 const form = reactive({ category: '', content: '' })
 const saving = shallowRef(false)
-const formError = shallowRef('')
 
 const deleteOpen = shallowRef(false)
 const deleteTarget = shallowRef(null)
@@ -42,12 +41,13 @@ const deleteMessage = computed(() => {
 
 async function load() {
   loading.value = true
-  error.value = ''
   try {
     const list = await listMemory()
     entries.value = Array.isArray(list) ? list : []
   } catch (e) {
-    error.value = apiErrorMessage(e, '加载记忆失败')
+    toast.err(apiErrorMessage(e, '加载记忆失败'), {
+      action: { label: '重试', onClick: load }
+    })
   } finally {
     loading.value = false
   }
@@ -55,13 +55,14 @@ async function load() {
 
 async function search() {
   loading.value = true
-  error.value = ''
   try {
     const key = keyword.value.trim()
     const list = key ? await searchMemory(key) : await listMemory()
     entries.value = Array.isArray(list) ? list : []
   } catch (e) {
-    error.value = apiErrorMessage(e, '搜索记忆失败')
+    toast.err(apiErrorMessage(e, '搜索记忆失败'), {
+      action: { label: '重试', onClick: search }
+    })
   } finally {
     loading.value = false
   }
@@ -75,14 +76,12 @@ async function showAll() {
 async function doConsolidate() {
   if (consolidating.value) return
   consolidating.value = true
-  notice.value = ''
-  error.value = ''
   try {
     const r = await consolidateMemory()
-    notice.value = `已从最近对话总结出 ${r?.saved ?? 0} 条记忆`
+    toast.ok(`已从最近对话总结出 ${r?.saved ?? 0} 条记忆`)
     await load()
   } catch (e) {
-    error.value = apiErrorMessage(e, '总结失败')
+    toast.err(apiErrorMessage(e, '总结失败'))
   } finally {
     consolidating.value = false
   }
@@ -92,7 +91,6 @@ function openCreate() {
   editingId.value = null
   form.category = ''
   form.content = ''
-  formError.value = ''
   formOpen.value = true
 }
 
@@ -100,7 +98,6 @@ function openEdit(entry) {
   editingId.value = entry.id
   form.category = entry.category || ''
   form.content = entry.content || ''
-  formError.value = ''
   formOpen.value = true
 }
 
@@ -110,9 +107,8 @@ function closeForm() {
 }
 
 async function submitForm() {
-  formError.value = ''
   if (!form.content.trim()) {
-    formError.value = '内容为必填'
+    toast.err('内容为必填')
     return
   }
   saving.value = true
@@ -122,17 +118,17 @@ async function submitForm() {
       const updated = await updateMemory(editingId.value, category, form.content)
       const idx = entries.value.findIndex((x) => x.id === editingId.value)
       if (idx >= 0) entries.value[idx] = updated
-      notice.value = '记忆已更新'
+      toast.ok('记忆已更新')
     } else {
       const created = await addMemory(category, form.content)
       entries.value.unshift(created)
-      notice.value = '已新增记忆'
+      toast.ok('已新增记忆')
     }
     formOpen.value = false
     form.category = ''
     form.content = ''
   } catch (e) {
-    formError.value = apiErrorMessage(e, '保存失败')
+    toast.err(apiErrorMessage(e, '保存失败'))
   } finally {
     saving.value = false
   }
@@ -153,13 +149,12 @@ async function confirmDelete() {
   const target = deleteTarget.value
   if (!target || deleting.value) return
   deleting.value = true
-  error.value = ''
   try {
     await deleteMemory(target.id)
     entries.value = entries.value.filter((x) => x.id !== target.id)
-    notice.value = '已删除记忆'
+    toast.ok('已删除记忆')
   } catch (e) {
-    error.value = apiErrorMessage(e, '删除失败')
+    toast.err(apiErrorMessage(e, '删除失败'))
   } finally {
     deleting.value = false
     deleteOpen.value = false
@@ -195,12 +190,6 @@ onMounted(load)
         </button>
       </template>
     </PageHeader>
-
-    <div v-if="notice" class="notice notice-ok" role="status" aria-live="polite">
-      <span>{{ notice }}</span>
-      <button type="button" class="notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
-    </div>
-    <div v-if="error" class="notice notice-err" role="alert">{{ error }}</div>
 
     <EmptyState v-if="loading && !entries.length" tone="loading" title="正在加载记忆…" />
     <EmptyState
@@ -261,7 +250,6 @@ onMounted(load)
             :disabled="saving"
           ></textarea>
         </div>
-        <div v-if="formError" class="notice notice-err" role="alert">{{ formError }}</div>
       </form>
       <template #footer>
         <button type="button" class="btn" :disabled="saving" @click="closeForm">取消</button>

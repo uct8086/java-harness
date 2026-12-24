@@ -15,7 +15,9 @@ import AppTabs from '@/components/ui/AppTabs.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const MCP_TYPES = [
   { value: 'streamable-http', label: 'Streamable HTTP' },
   { value: 'sse', label: 'SSE（旧配置兼容）' }
@@ -24,8 +26,6 @@ const MCP_TYPES = [
 const servers = ref([])
 const mcpTools = ref([])
 const loading = shallowRef(false)
-const error = shallowRef('')
-const notice = shallowRef('')
 const tab = shallowRef('servers')
 const refreshing = shallowRef(false)
 const togglingId = shallowRef('')
@@ -33,7 +33,6 @@ const togglingId = shallowRef('')
 const formOpen = shallowRef(false)
 const editingId = shallowRef(null)
 const saving = shallowRef(false)
-const formError = shallowRef('')
 const form = reactive({ name: '', type: 'streamable-http', url: '' })
 
 const deleteOpen = shallowRef(false)
@@ -62,13 +61,14 @@ const deleteMessage = computed(() => {
 
 async function load() {
   loading.value = true
-  error.value = ''
   try {
     const [s, t] = await Promise.all([listMcpServers(), listMcpTools()])
     servers.value = Array.isArray(s) ? s : []
     mcpTools.value = Array.isArray(t) ? t : []
   } catch (e) {
-    error.value = apiErrorMessage(e, '加载 MCP 配置失败')
+    toast.err(apiErrorMessage(e, '加载 MCP 配置失败'), {
+      action: { label: '重试', onClick: load }
+    })
   } finally {
     loading.value = false
   }
@@ -79,7 +79,6 @@ function openAdd() {
   form.name = ''
   form.type = 'streamable-http'
   form.url = ''
-  formError.value = ''
   formOpen.value = true
 }
 
@@ -88,7 +87,6 @@ function openEdit(server) {
   form.name = server.name || ''
   form.type = server.type || 'streamable-http'
   form.url = server.url || ''
-  formError.value = ''
   formOpen.value = true
 }
 
@@ -98,13 +96,12 @@ function closeForm() {
 }
 
 async function submit() {
-  formError.value = ''
   if (!form.name.trim()) {
-    formError.value = '名称不能为空'
+    toast.err('名称不能为空')
     return
   }
   if ((form.type === 'streamable-http' || form.type === 'sse') && !form.url.trim()) {
-    formError.value = form.type === 'sse' ? 'SSE 模式需要填写 URL' : 'Streamable HTTP 模式需要填写 URL'
+    toast.err(form.type === 'sse' ? 'SSE 模式需要填写 URL' : 'Streamable HTTP 模式需要填写 URL')
     return
   }
   const name = form.name.trim()
@@ -114,15 +111,15 @@ async function submit() {
   try {
     if (editingId.value) {
       await updateMcpServer(editingId.value, { name, type, url })
-      notice.value = `已更新 MCP 服务器「${name}」`
+      toast.ok(`已更新 MCP 服务器「${name}」`)
     } else {
       await addMcpServer(name, type, url)
-      notice.value = `已添加 MCP 服务器「${name}」`
+      toast.ok(`已添加 MCP 服务器「${name}」`)
     }
     formOpen.value = false
     await load()
   } catch (e) {
-    formError.value = apiErrorMessage(e, '保存失败')
+    toast.err(apiErrorMessage(e, '保存失败'))
   } finally {
     saving.value = false
   }
@@ -131,12 +128,11 @@ async function submit() {
 async function doToggle(server) {
   if (togglingId.value) return
   togglingId.value = server.id
-  error.value = ''
   try {
     await toggleMcpServer(server.id)
     await load()
   } catch (e) {
-    error.value = apiErrorMessage(e, '切换启用状态失败')
+    toast.err(apiErrorMessage(e, '切换启用状态失败'))
   } finally {
     togglingId.value = ''
   }
@@ -157,13 +153,12 @@ async function confirmDelete() {
   const target = deleteTarget.value
   if (!target || deleting.value) return
   deleting.value = true
-  error.value = ''
   try {
     await deleteMcpServer(target.id)
-    notice.value = `已删除 MCP 服务器「${target.name}」`
+    toast.ok(`已删除 MCP 服务器「${target.name}」`)
     await load()
   } catch (e) {
-    error.value = apiErrorMessage(e, '删除失败')
+    toast.err(apiErrorMessage(e, '删除失败'))
   } finally {
     deleting.value = false
     deleteOpen.value = false
@@ -174,13 +169,12 @@ async function confirmDelete() {
 async function doRefresh() {
   if (refreshing.value) return
   refreshing.value = true
-  error.value = ''
   try {
     await refreshMcp()
     await load()
-    notice.value = `已重新连接 MCP 服务器（${connectedCount.value} 已连接）`
+    toast.ok(`已重新连接 MCP 服务器（${connectedCount.value} 已连接）`)
   } catch (e) {
-    error.value = apiErrorMessage(e, '重连失败')
+    toast.err(apiErrorMessage(e, '重连失败'))
   } finally {
     refreshing.value = false
   }
@@ -202,15 +196,6 @@ onMounted(load)
         <button type="button" class="btn btn-primary" @click="openAdd">＋ 添加服务器</button>
       </template>
     </PageHeader>
-
-    <div v-if="notice" class="notice notice-ok" role="status" aria-live="polite">
-      <span>{{ notice }}</span>
-      <button type="button" class="notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
-    </div>
-    <div v-if="error" class="notice notice-err" role="alert">
-      <span>{{ error }}</span>
-      <button type="button" class="btn btn-sm btn-ghost" @click="load">重试</button>
-    </div>
 
     <AppTabs v-model="tab" :items="tabItems" aria-label="MCP 视图" />
 
@@ -266,7 +251,7 @@ onMounted(load)
               </div>
             </div>
             <div class="server-url mono" :title="s.url">{{ s.url || '—' }}</div>
-            <div v-if="s.error" class="notice notice-err server-error" role="alert">{{ s.error }}</div>
+            <div v-if="s.error" class="server-error" role="alert">{{ s.error }}</div>
             <div class="server-actions">
               <button type="button" class="btn btn-sm" @click="openEdit(s)">编辑</button>
               <button type="button" class="btn btn-sm btn-danger" @click="askDelete(s)">删除</button>
@@ -351,7 +336,6 @@ onMounted(load)
             :disabled="saving"
           />
         </div>
-        <div v-if="formError" class="notice notice-err" role="alert">{{ formError }}</div>
         <p class="field-hint">添加/修改服务器后，点击「重新连接」即可生效，无需重启。</p>
       </form>
       <template #footer>
@@ -477,6 +461,14 @@ onMounted(load)
 
 .server-error {
   margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .server-actions {

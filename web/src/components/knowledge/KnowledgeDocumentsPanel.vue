@@ -13,7 +13,9 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DocumentIngestForm from './DocumentIngestForm.vue'
 import DocumentDetailDrawer from './DocumentDetailDrawer.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const props = defineProps({
   refreshToken: { type: Number, default: 0 }
 })
@@ -28,7 +30,6 @@ const documents = ref([])
 const hasMore = shallowRef(false)
 const loading = shallowRef(false)
 const listError = shallowRef('')
-const feedback = shallowRef(null)
 const busyId = shallowRef('')
 const busyAction = shallowRef('')
 
@@ -96,7 +97,9 @@ async function loadDocuments() {
     emit('loaded', { count: documents.value.length, collection })
   } catch (error) {
     if (seq !== listSeq) return
-    listError.value = apiErrorMessage(error, '加载文档失败')
+    const message = apiErrorMessage(error, '加载文档失败')
+    listError.value = message
+    toast.err(message, { action: { label: '重试', onClick: loadDocuments } })
   } finally {
     if (seq === listSeq) loading.value = false
   }
@@ -135,10 +138,7 @@ function openIngest() {
 
 function onIngested(res) {
   ingestOpen.value = false
-  feedback.value = {
-    type: 'ok',
-    text: `已写入「${res?.title || shortId(res?.documentId)}」，文档列表已刷新`
-  }
+  toast.ok(`已写入「${res?.title || shortId(res?.documentId)}」，文档列表已刷新`)
   offset.value = 0
   loadDocuments()
   emit('mutated', { action: 'ingest', documentId: res?.documentId })
@@ -210,22 +210,18 @@ async function reindexDocument(doc) {
   if (!id || busyId.value) return
   busyId.value = id
   busyAction.value = 'reindex'
-  feedback.value = null
   try {
     const res = await reindexKnowledgeDocument(id)
     if (res?.success) {
-      feedback.value = {
-        type: 'ok',
-        text: `重建完成：${res.chunks ?? 0} 个分块 · 状态 ${res.status || 'active'}`
-      }
+      toast.ok(`重建完成：${res.chunks ?? 0} 个分块 · 状态 ${res.status || 'active'}`)
     } else {
-      feedback.value = { type: 'err', text: `重建失败：${res?.error || '未知错误'}` }
+      toast.err(`重建失败：${res?.error || '未知错误'}`)
     }
     await loadDocuments()
     emit('mutated', { action: 'reindex', documentId: id })
     if (detailOpen.value && detailId.value === id) await loadDetail(id)
   } catch (error) {
-    feedback.value = { type: 'err', text: `重建失败：${apiErrorMessage(error, '请求失败')}` }
+    toast.err(`重建失败：${apiErrorMessage(error, '请求失败')}`)
   } finally {
     busyId.value = ''
     busyAction.value = ''
@@ -237,10 +233,9 @@ async function removeDocument(doc) {
   if (!id || busyId.value) return
   busyId.value = id
   busyAction.value = 'delete'
-  feedback.value = null
   try {
     await deleteKnowledgeDocument(id)
-    feedback.value = { type: 'ok', text: `已删除文档 ${shortId(id)}` }
+    toast.ok(`已删除文档 ${shortId(id)}`)
     if (detailOpen.value && detailId.value === id) closeDetail()
     if (documents.value.length <= 1 && offset.value > 0) {
       offset.value = Math.max(0, offset.value - pageSize.value)
@@ -248,7 +243,7 @@ async function removeDocument(doc) {
     await loadDocuments()
     emit('mutated', { action: 'delete', documentId: id })
   } catch (error) {
-    feedback.value = { type: 'err', text: `删除失败：${apiErrorMessage(error, '请求失败')}` }
+    toast.err(`删除失败：${apiErrorMessage(error, '请求失败')}`)
   } finally {
     busyId.value = ''
     busyAction.value = ''
@@ -296,29 +291,18 @@ onMounted(loadDocuments)
       <button v-if="collectionFilter" type="button" class="btn btn-ghost" @click="clearFilter">清除</button>
     </form>
 
-    <div
-      v-if="feedback"
-      class="notice"
-      :class="feedback.type === 'ok' ? 'notice-ok' : 'notice-err'"
-      role="status"
-      aria-live="polite"
-    >
-      <span>{{ feedback.text }}</span>
-      <button type="button" class="notice-close" aria-label="关闭提示" @click="feedback = null">×</button>
-    </div>
-    <div v-if="listError" class="notice notice-err" role="alert">
-      <span>{{ listError }}</span>
-      <button type="button" class="btn btn-sm btn-ghost" @click="refresh">重试</button>
-    </div>
-
     <div class="list-scroll">
       <EmptyState v-if="loading && !documents.length" tone="loading" title="正在翻找档案…" />
       <EmptyState
         v-else-if="!documents.length"
         icon="∅"
         :title="listError ? '文档列表加载失败' : '当前筛选下没有文档。'"
-        :description="listError ? '请点击上方「重试」。' : '点击「新增文档」写入第一篇知识，或清除 Collection 过滤。'"
-      />
+        :description="listError ? '请重试加载文档列表。' : '点击「新增文档」写入第一篇知识，或清除 Collection 过滤。'"
+      >
+        <template v-if="listError" #action>
+          <button type="button" class="btn btn-primary btn-sm" @click="refresh">重试</button>
+        </template>
+      </EmptyState>
       <ul v-else class="doc-list" :class="{ 'is-loading': loading }">
         <li
           v-for="(doc, i) in documents"

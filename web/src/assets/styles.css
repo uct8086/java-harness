@@ -119,6 +119,8 @@
   --z-sidebar: 1100;
   --z-drawer: 1200;
   --z-modal: 1300;
+  --z-tooltip: 1360;
+  --z-confirm: 1380;
   --z-toast: 1400;
 }
 
@@ -1177,6 +1179,61 @@ input[type="radio"]:focus-visible {
 
 .table tr:hover td {
   background: rgba(248, 243, 232, .55);
+}
+
+/* ---------- Evaluation ledger primitives (/eval workbench) ---------- */
+
+.eval-ledger-wrap {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+  overflow-x: auto;
+}
+
+.eval-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.eval-table th {
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: bottom;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  background: var(--panel-soft);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.eval-table td {
+  padding: 8px 10px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.eval-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.eval-table tbody tr:hover td {
+  background: rgba(248, 243, 232, .55);
+}
+
+.eval-table .num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.eval-ledger-wrap.is-loading {
+  opacity: .62;
+  transition: opacity .15s ease;
 }
 
 /* ---------- Detail metadata (drawers / panels) ---------- */

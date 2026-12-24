@@ -13,7 +13,9 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import WikiBuilderForm from './WikiBuilderForm.vue'
 import WikiDetailDrawer from './WikiDetailDrawer.vue'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const props = defineProps({
   refreshToken: { type: Number, default: 0 }
 })
@@ -32,7 +34,6 @@ const topicFilter = shallowRef('')
 const pages = ref([])
 const loading = shallowRef(false)
 const listError = shallowRef('')
-const feedback = shallowRef(null)
 const busyId = shallowRef('')
 const busyAction = shallowRef('')
 
@@ -101,7 +102,9 @@ async function loadPages() {
     emit('loaded', { count: pages.value.length, status: statusFilter.value, collection })
   } catch (error) {
     if (seq !== listSeq) return
-    listError.value = apiErrorMessage(error, '加载 Wiki 列表失败')
+    const message = apiErrorMessage(error, '加载 Wiki 列表失败')
+    listError.value = message
+    toast.err(message, { action: { label: '重试', onClick: loadPages } })
   } finally {
     if (seq === listSeq) loading.value = false
   }
@@ -131,7 +134,7 @@ async function onBuilt(wiki) {
   statusFilter.value = ''
   collectionFilter.value = ''
   topicFilter.value = ''
-  feedback.value = { type: 'ok', text: 'Wiki 页已构建并加入列表' }
+  toast.ok('Wiki 页已构建并加入列表')
   await loadPages()
   emit('mutated', { action: 'build', wikiId: wiki?.wikiId || wiki?.id })
   if (wiki && (wiki.wikiId || wiki.id)) {
@@ -209,18 +212,16 @@ async function rebuildPage(page) {
   if (!id || busyId.value) return
   busyId.value = id
   busyAction.value = 'rebuild'
-  feedback.value = null
   try {
     const result = await rebuildWikiPage(id)
-    feedback.value = {
-      type: 'ok',
-      text: `重建完成：${result?.title || shortId(id)} · v${result?.version ?? '?'} · ${result?.status || 'active'}`
-    }
+    toast.ok(
+      `重建完成：${result?.title || shortId(id)} · v${result?.version ?? '?'} · ${result?.status || 'active'}`
+    )
     if (detailOpen.value && detailId.value === id) detail.value = result
     await loadPages()
     emit('mutated', { action: 'rebuild', wikiId: id })
   } catch (error) {
-    feedback.value = { type: 'err', text: `重建失败：${apiErrorMessage(error, '请求失败')}` }
+    toast.err(`重建失败：${apiErrorMessage(error, '请求失败')}`)
   } finally {
     busyId.value = ''
     busyAction.value = ''
@@ -232,15 +233,14 @@ async function archivePage(page) {
   if (!id || busyId.value) return
   busyId.value = id
   busyAction.value = 'archive'
-  feedback.value = null
   try {
     await deleteWikiPage(id)
-    feedback.value = { type: 'ok', text: `已归档 Wiki 页 ${shortId(id)}` }
+    toast.ok(`已归档 Wiki 页 ${shortId(id)}`)
     if (detailOpen.value && detailId.value === id) closeDetail()
     await loadPages()
     emit('mutated', { action: 'archive', wikiId: id })
   } catch (error) {
-    feedback.value = { type: 'err', text: `归档失败：${apiErrorMessage(error, '请求失败')}` }
+    toast.err(`归档失败：${apiErrorMessage(error, '请求失败')}`)
   } finally {
     busyId.value = ''
     busyAction.value = ''
@@ -260,7 +260,7 @@ onMounted(loadPages)
 
 <template>
   <section class="wiki-panel" aria-labelledby="wiki-list-heading">
-    <div class="notice notice-info wiki-hint">
+    <div class="wiki-hint">
       <p>
         综合类问题（总结 / 对比 / 演变 / 关系…）会自动优先使用 <strong>active</strong> Wiki 页；
         <strong>stale</strong> 页不参与自动注入但可查看与重建；定时自动刷新默认已启用
@@ -309,26 +309,11 @@ onMounted(loadPages)
 
     <div
       v-if="busyId && busyAction === 'rebuild'"
-      class="notice notice-warn pulse"
+      class="wiki-busy pulse"
       role="status"
       aria-live="polite"
     >
       正在调用 LLM 重建 Wiki 页（最长约 30 秒），请稍候…
-    </div>
-
-    <div
-      v-if="feedback"
-      class="notice"
-      :class="feedback.type === 'ok' ? 'notice-ok' : 'notice-err'"
-      role="status"
-      aria-live="polite"
-    >
-      <span>{{ feedback.text }}</span>
-      <button type="button" class="notice-close" aria-label="关闭提示" @click="feedback = null">×</button>
-    </div>
-    <div v-if="listError" class="notice notice-err" role="alert">
-      <span>{{ listError }}</span>
-      <button type="button" class="btn btn-sm btn-ghost" @click="refresh">重试</button>
     </div>
 
     <div class="list-scroll">
@@ -337,8 +322,12 @@ onMounted(loadPages)
         v-else-if="!pages.length"
         icon="∅"
         :title="listError ? 'Wiki 列表加载失败' : '没有符合条件的 Wiki 页。'"
-        :description="listError ? '请点击上方「重试」。' : '点击「构建 Wiki 页」编译第一张主题页，或清除筛选条件。'"
-      />
+        :description="listError ? '请重试加载 Wiki 列表。' : '点击「构建 Wiki 页」编译第一张主题页，或清除筛选条件。'"
+      >
+        <template v-if="listError" #action>
+          <button type="button" class="btn btn-primary btn-sm" @click="refresh">重试</button>
+        </template>
+      </EmptyState>
       <ul v-else class="wiki-list" :class="{ 'is-loading': loading }">
         <li
           v-for="(page, i) in pages"
@@ -443,7 +432,13 @@ onMounted(loadPages)
 
 .wiki-hint {
   flex-shrink: 0;
+  padding: 8px 11px;
+  border: 1px solid var(--info-line);
+  border-radius: var(--radius-sm);
+  background: var(--info-soft);
+  color: var(--info);
   font-size: 12px;
+  line-height: 1.55;
 }
 
 .wiki-hint p {
@@ -452,6 +447,17 @@ onMounted(loadPages)
 
 .wiki-hint strong {
   color: var(--accent);
+}
+
+.wiki-busy {
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--warning-line);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .panel-head {
