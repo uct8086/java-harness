@@ -9,6 +9,7 @@
 # - Knowledge/RAG v2 tables: the three harness_knowledge_* tables are created via
 #   migration_add_knowledge_v2.sql (CREATE TABLE IF NOT EXISTS, idempotent) when missing.
 # - Trace table: harness_trace_event is created via migration_add_trace_v1.sql when missing.
+# - Eval tables: eval_run / eval_trial are created via migration_add_eval_v1.sql when missing.
 # ============================================================
 set -eu
 
@@ -133,4 +134,25 @@ if ! table_exists harness_trace_event; then
     exit 1
 fi
 
-echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event present)."
+# 6) agent evaluation tables (migration_add_eval_v1.sql, idempotent CREATE TABLE IF NOT EXISTS)
+need_eval_migration=0
+for table in eval_run eval_trial; do
+    if ! table_exists "$table"; then
+        need_eval_migration=1
+    fi
+done
+
+if [ "$need_eval_migration" = "1" ]; then
+    apply_migration migration_add_eval_v1.sql
+else
+    echo "[migrate] skip migration_add_eval_v1.sql (eval_run/eval_trial already exist)"
+fi
+
+for table in eval_run eval_trial; do
+    if ! table_exists "$table"; then
+        echo "[migrate] ERROR: table '${table}' is still missing after migration" >&2
+        exit 1
+    fi
+done
+
+echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables present)."

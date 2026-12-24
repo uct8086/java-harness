@@ -292,7 +292,7 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d -
 
 ## 6. 已有数据库升级（迁移脚本）
 
-迁移脚本位于 `docker/mysql/init/`。`init.sql` 为完整 schema（已包含 `state_json`、记忆 v2 列与历史表、技能 v2 列、知识库 v2 表与 trace 表），新库直接执行即可；已有旧库按缺失情况执行增量脚本：
+迁移脚本位于 `docker/mysql/init/`。`init.sql` 为完整 schema（已包含 `state_json`、记忆 v2 列与历史表、技能 v2 列、知识库 v2 表、trace 表与 `eval_run`/`eval_trial` 评测表），新库直接执行即可；已有旧库按缺失情况执行增量脚本：
 
 - `migration_add_user_id.sql`（`harness_session`/`harness_message` 的 `user_id` 列与索引）
 - `migration_add_internal.sql`（`harness_session.internal` 列）
@@ -301,6 +301,7 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d -
 - `migration_add_skills_v2.sql`（技能 v2 列）
 - `migration_add_knowledge_v2.sql`（知识库三张表，`CREATE TABLE IF NOT EXISTS`，幂等）
 - `migration_add_trace_v1.sql`（`harness_trace_event` 表，`CREATE TABLE IF NOT EXISTS`，幂等）
+- `migration_add_eval_v1.sql`（`eval_run` / `eval_trial` 评测表，`CREATE TABLE IF NOT EXISTS`，幂等；宿主机/外部 MySQL 需手工执行一次）
 
 注意：MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，`migration_add_user_id/internal/session_state/memory_v2/skills_v2` 中的 `ALTER` 只在确认缺列时执行一次，重复执行会报 `Duplicate column name`；`knowledge_v2` / `trace_v1` 为幂等建表。
 
@@ -327,9 +328,10 @@ mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_a
 mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_skills_v2.sql
 mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_knowledge_v2.sql
 mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_trace_v1.sql
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v1.sql
 
 # 验证关键列/表已存在
-mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai -e "SHOW COLUMNS FROM harness_session LIKE 'state_json'; SHOW TABLES LIKE 'harness_knowledge_%'; SHOW TABLES LIKE 'harness_trace_event';"
+mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai -e "SHOW COLUMNS FROM harness_session LIKE 'state_json'; SHOW TABLES LIKE 'harness_knowledge_%'; SHOW TABLES LIKE 'harness_trace_event'; SHOW TABLES LIKE 'eval_%';"
 ```
 
 > SQL 执行到哪个库由连接参数与命令行指定的库名决定：请显式使用 `-h 127.0.0.1 -P 3306` 与 `uct8086_ai`，避免误连旧的容器 MySQL（`127.0.0.1:3307`）。执行前可用 `SELECT DATABASE();` 或 `SHOW VARIABLES LIKE 'port';` 确认目标实例。
@@ -345,9 +347,9 @@ mysql -h 127.0.0.1 -P 3306 -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%
 使用 `-BundledMysql` / `--bundled-mysql` 或叠加 override 文件启动时，`mysql-migrate` 服务会在 `mysql` 健康后运行 `docker/mysql/migrate.sh`：
 
 1. 查询 `information_schema.COLUMNS` / `TABLES` 判断缺列、缺表；
-2. 按顺序执行缺失的迁移：`migration_add_user_id.sql` → `migration_add_internal.sql` → `migration_add_session_state.sql` → `migration_add_knowledge_v2.sql` → `migration_add_trace_v1.sql`（`state_json` 建在 `internal` 之后）；`migration_add_memory_v2.sql` / `migration_add_skills_v2.sql` 若旧卷缺失需手动执行；
+2. 按顺序执行缺失的迁移：`migration_add_user_id.sql` → `migration_add_internal.sql` → `migration_add_session_state.sql` → `migration_add_knowledge_v2.sql` → `migration_add_trace_v1.sql` → `migration_add_eval_v1.sql`（`state_json` 建在 `internal` 之后）；`migration_add_memory_v2.sql` / `migration_add_skills_v2.sql` 若旧卷缺失需手动执行；
 3. 已存在则打印 `skip ...`，全部存在时不做 DDL，幂等；
-4. 校验 `harness_session.state_json`、知识库三表与 `harness_trace_event` 最终存在，否则以非 0 退出，后端不会在 schema 不完整时启动。
+4. 校验 `harness_session.state_json`、知识库三表、`harness_trace_event` 与 `eval_run`/`eval_trial` 最终存在，否则以非 0 退出，后端不会在 schema 不完整时启动。
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d

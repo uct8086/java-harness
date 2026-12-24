@@ -92,7 +92,28 @@ MCP（Model Context Protocol）客户端集成：
 REST API 层：
 
 - `HarnessController` — REST API 控制器，暴露所有子系统
+- `EvalController` — Agent 评测 API（`/api/eval/suites`、`/runs`、`/trials`、`rescore/cancel/resume`）
 - `GlobalExceptionHandler` — 全局异常处理（`CostLimitExceededException` → 429 等）
+
+## eval
+
+Agent 评测体系 V1（`uct8086.ai.eval.*`，详见 [evaluation.md](./evaluation.md)）：
+
+- **model** — 结果契约：`Verdict`、`GraderResult`、`TrialEvidence`/`TurnEvidence`、`TrialRecord`、`EvalCase`、
+  `EvalSuite`、`RunManifest`、`RunMetrics`/`RunCounts`/`SliceMetrics`/`KStats`/`ConfidenceInterval`、
+  `GateConfig`/`GateConfigPatch`/`GateResult`/`GateCheck`、`BaselineComparison`
+- **dsl** — `SuiteYamlLoader`（SnakeYAML 解析、snake_case→camelCase、校验、SHA-256 hash、unsupported 检测）、
+  `SuiteRegistry`（classpath `eval/suites/*.yaml` + 外部 `suite-dir` 覆盖/合并）
+- **grader** — `EvalGrader`、`OutputGrader`、`ToolGrader`、`TraceGrader`、`BudgetGrader`、`SafetyGrader`、
+  `LlmJudgeGrader`、`JudgeClient`/`SpringAiJudgeClient`、`TrialScorer`、`EvalGraderConfiguration`
+- **runner** — `EvalSolver`、`TrialContext`、`TrialExecution`、`AgentEngineEvalSolver`（真实调用 AgentEngine，
+  每 trial 新建 session、多轮同 session、逐轮 TraceContext 绑定）、`TrialRunner`（virtual thread 硬超时→LIMIT、
+  异常→ERROR、评分→TrialRecord）
+- **stats** — `StatsCalculator`（纯函数：counts/pass@1/pass@k/pass^k/Wilson/bootstrap/切片/P95）、
+  `GateEvaluator`、`BaselineComparator`
+- **service** — `EvalRunService`（启动/异步执行/取消/续跑/离线重评/读模型）、`EvalStore`/`MyBatisEvalStore`、
+  `RunManifestBuilder`；**persistence** — `EvalRunEntity`/`EvalTrialEntity`/`EvalRunMapper`/`EvalTrialMapper`
+- **api** — `EvalApiModels`（前端 REST DTO 契约）
 
 ## metrics
 

@@ -8,9 +8,11 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import uct8086.ai.common.exception.CostLimitExceededException;
 import uct8086.ai.common.exception.Uct8086Exception;
+import uct8086.ai.eval.model.EvalError;
 import uct8086.ai.memory.MemoryValidationException;
 import uct8086.ai.rag.KnowledgeNotFoundException;
 import uct8086.ai.rag.KnowledgeValidationException;
+import uct8086.ai.skills.SkillNotFoundException;
 
 import java.util.Map;
 
@@ -80,6 +82,19 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * Missing/other-user user-owned skill → 404.
+     */
+    @ExceptionHandler(SkillNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleSkillNotFound(SkillNotFoundException e) {
+        log.warn("Skill not found: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of(
+                        "error", "not_found",
+                        "message", e.getMessage() != null ? e.getMessage() : "技能不存在"
+                ));
+    }
+
+    /**
      * Other domain exceptions → 400 with the message.
      */
     @ExceptionHandler(Uct8086Exception.class)
@@ -102,6 +117,39 @@ public class GlobalExceptionHandler {
                 .body(Map.of(
                         "error", "bad_request",
                         "message", e.getMessage() != null ? e.getMessage() : "Invalid request"
+                ));
+    }
+
+    /** Evaluation: suite/run/trial not found → 404. */
+    @ExceptionHandler(EvalError.NotFound.class)
+    public ResponseEntity<Map<String, Object>> handleEvalNotFound(EvalError.NotFound e) {
+        log.warn("Eval resource not found: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of(
+                        "error", "not_found",
+                        "message", e.getMessage() != null ? e.getMessage() : "Eval resource not found"
+                ));
+    }
+
+    /** Evaluation: invalid suite/gate/epochs/request → 400. */
+    @ExceptionHandler(EvalError.Validation.class)
+    public ResponseEntity<Map<String, Object>> handleEvalValidation(EvalError.Validation e) {
+        log.warn("Eval request rejected: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error", "bad_request",
+                        "message", e.getMessage() != null ? e.getMessage() : "Invalid eval request"
+                ));
+    }
+
+    /** Evaluation: state operation not allowed → 409. */
+    @ExceptionHandler(EvalError.Conflict.class)
+    public ResponseEntity<Map<String, Object>> handleEvalConflict(EvalError.Conflict e) {
+        log.warn("Eval state conflict: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(Map.of(
+                        "error", "conflict",
+                        "message", e.getMessage() != null ? e.getMessage() : "Eval state conflict"
                 ));
     }
 }

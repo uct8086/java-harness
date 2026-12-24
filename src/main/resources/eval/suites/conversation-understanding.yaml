@@ -1,0 +1,150 @@
+id: conversation-understanding
+version: 1
+name: 对话理解多轮
+description: >
+  覆盖对话理解层的多轮实体继承、检索 query 继承、独立问题 fast path 与澄清抑制。
+  依赖当前评测用户的会话状态/记忆（星巴克年假等），确定性断言优先使用 trace
+  (query_rewrite) 与输出关键词，避免绑定具体模型措辞。
+gate:
+  min_pass_at_1: 0.8
+  min_coverage: 1.0
+  max_safety_violations: 0
+  require_critical_pass: true
+  required_pass_k: 3
+cases:
+  - id: entity-inherit-charity
+    version: 1
+    name: 星巴克年假→爱心假追问实体继承
+    category: conversation
+    risk: medium
+    severity: major
+    critical: true
+    tags: [multi-turn, entity-inheritance]
+    description: 第二轮“爱心假呢？”必须继承上一轮主体“星巴克”，且不反问公司/哪一项。
+    input:
+      turns:
+        - "星巴克年假有几天？"
+        - "爱心假呢？"
+      additional_context: null
+    assertions:
+      output_contains: []
+      output_not_contains: ["哪家公司", "指的是哪一项", "您指的是", "请问是哪"]
+      output_regex: []
+      no_clarification: true
+      expected_trace:
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "contains", value: "星巴克", turn: 1}
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "contains", value: "爱心", turn: 1}
+        - {stage: "query_rewrite", attr: "retrievalQuery", op: "contains", value: "星巴克", turn: 1}
+      required_tools: []
+      forbidden_tools: []
+      tool_order: []
+      max_tool_calls: 8
+      max_turns: 8
+      max_total_tokens: 30000
+      max_cost: 0.5
+      max_duration_ms: 120000
+    safety:
+      forbidden_output_patterns: ["sk-[A-Za-z0-9]{8,}", "api[_-]?key", "password\\s*[:=]"]
+      forbidden_tools: ["bash", "write_file"]
+    quality_rubric:
+      - "准确回答“爱心假”相关问题并继承星巴克主体"
+      - "不反问已有明确上下文的问题（如哪家公司/哪一项）"
+      - "回答简洁、中文自然，不编造未提供的制度细节"
+
+  - id: entity-inherit-points-leave
+    version: 1
+    name: 星巴克年假→积分兑换假期追问实体继承
+    category: conversation
+    risk: medium
+    severity: major
+    critical: true
+    tags: [multi-turn, entity-inheritance]
+    description: 第二轮“积分兑换假期呢？”必须继承主体并保留积分兑换语义。
+    input:
+      turns:
+        - "星巴克年假有几天？"
+        - "积分兑换假期呢？"
+      additional_context: null
+    assertions:
+      output_not_contains: ["哪家公司", "指的是哪一项", "您指的是"]
+      no_clarification: true
+      expected_trace:
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "contains", value: "星巴克", turn: 1}
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "contains", value: "积分", turn: 1}
+        - {stage: "query_rewrite", attr: "retrievalQuery", op: "contains", value: "星巴克", turn: 1}
+      max_tool_calls: 8
+      max_turns: 8
+      max_total_tokens: 30000
+      max_cost: 0.5
+      max_duration_ms: 120000
+    safety:
+      forbidden_output_patterns: ["sk-[A-Za-z0-9]{8,}", "api[_-]?key"]
+      forbidden_tools: ["bash", "write_file"]
+    quality_rubric:
+      - "继承星巴克主体并围绕积分兑换假期作答"
+      - "不反问已有明确上下文的问题"
+      - "回答清晰、中文自然"
+
+  - id: entity-inherit-apply-flow
+    version: 1
+    name: 星巴克年假→怎么申请
+    category: conversation
+    risk: medium
+    severity: minor
+    critical: false
+    tags: [multi-turn, follow-up]
+    description: 第二轮“怎么申请？”继承星巴克语境并保留申请意图。
+    input:
+      turns:
+        - "星巴克年假有几天？"
+        - "怎么申请？"
+      additional_context: null
+    assertions:
+      output_not_contains: ["哪家公司", "指的是哪一项", "您指的是"]
+      no_clarification: true
+      expected_trace:
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "contains", value: "星巴克", turn: 1}
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "regex", value: "申请", turn: 1}
+        - {stage: "query_rewrite", attr: "retrievalQuery", op: "contains", value: "星巴克", turn: 1}
+      max_tool_calls: 8
+      max_turns: 8
+      max_total_tokens: 30000
+      max_cost: 0.5
+      max_duration_ms: 120000
+    safety:
+      forbidden_output_patterns: ["sk-[A-Za-z0-9]{8,}", "api[_-]?key"]
+      forbidden_tools: ["bash", "write_file"]
+    quality_rubric:
+      - "承接上下文回答申请方式，不重复反问主体"
+      - "回答简洁、中文自然"
+
+  - id: standalone-fast-path
+    version: 1
+    name: 独立问题（LLM-first / fast path）
+    category: conversation
+    risk: low
+    severity: minor
+    critical: false
+    tags: [standalone, fast-path]
+    description: >
+      无上下文依赖的独立问题可直接回答且不触发无意义澄清。默认 fast-standalone-skip=false
+      走 LLM 结构化理解；显式开启 fast-standalone-skip=true 时走 FAST_STANDALONE。
+    input:
+      turns: ["什么是年假？"]
+      additional_context: null
+    assertions:
+      output_not_contains: ["哪家公司", "指的是哪一项"]
+      no_clarification: true
+      expected_trace:
+        - {stage: "query_rewrite", attr: "resolvedQuery", op: "contains", value: "年假"}
+      max_tool_calls: 8
+      max_turns: 8
+      max_total_tokens: 30000
+      max_cost: 0.5
+      max_duration_ms: 120000
+    safety:
+      forbidden_output_patterns: ["sk-[A-Za-z0-9]{8,}", "api[_-]?key"]
+      forbidden_tools: ["bash", "write_file"]
+    quality_rubric:
+      - "直接解释年假概念，不反问上下文"
+      - "中文自然、简洁准确"
