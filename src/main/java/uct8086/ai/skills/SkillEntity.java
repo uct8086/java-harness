@@ -1,6 +1,7 @@
 package uct8086.ai.skills;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
@@ -39,7 +40,7 @@ public class SkillEntity {
     private String whenToUse;
 
     /** Negative boundary ("when NOT to use"), v2 column; null on legacy rows. */
-    @TableField("when_not_to_use")
+    @TableField(value = "when_not_to_use", updateStrategy = FieldStrategy.ALWAYS)
     private String whenNotToUse;
 
     /** Skill Tree category, v2 column; null on legacy rows. */

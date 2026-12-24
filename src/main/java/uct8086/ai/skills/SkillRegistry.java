@@ -81,6 +81,70 @@ public class SkillRegistry {
         return normalized;
     }
 
+    /**
+     * Partially update a user-owned skill's metadata (description / routing fields).
+     *
+     * <p>Patch semantics: {@code null} in the patch leaves the existing value unchanged;
+     * an explicit empty string is normalized by {@link SkillNormalizer} (category /
+     * subcategory → {@value Skill#UNCATEGORIZED}, whenNotToUse → {@code null},
+     * whenToUse → current description, description → empty allowed). The skill's
+     * {@code name}, {@code content}, {@code metadata}, {@code id} and {@code createdAt}
+     * are always preserved. {@code "大类/子类"} shorthand in category still goes through
+     * {@link Skill#splitCategory}.
+     *
+     * @return the updated normalized skill, or {@link Optional#empty()} when the user
+     *         has no skill with that name (never creates a skill or touches another user)
+     */
+    public Optional<Skill> updateMetadata(Long userId, String name, SkillMetadataPatch patch) {
+        if (userId == null || name == null || name.isBlank()) {
+            return Optional.empty();
+        }
+        String trimmedName = name.trim();
+        SkillEntity existing = findByUserAndName(userId, trimmedName);
+        if (existing == null) {
+            return Optional.empty();
+        }
+
+        Skill current = toSkill(existing);
+        SkillMetadataPatch effective = patch != null ? patch : SkillMetadataPatch.empty();
+
+        String description = effective.description() != null
+                ? effective.description() : current.description();
+        String whenToUse = effective.whenToUse() != null
+                ? effective.whenToUse() : current.whenToUse();
+        String whenNotToUse = effective.whenNotToUse() != null
+                ? effective.whenNotToUse() : current.whenNotToUse();
+        String category = effective.category() != null
+                ? effective.category() : current.category();
+        String subcategory = effective.subcategory() != null
+                ? effective.subcategory() : resolveSubcategory(current, effective);
+
+        Skill raw = new Skill(
+                current.name(),
+                description,
+                existing.getContent(),
+                null,
+                current.metadata(),
+                whenToUse,
+                whenNotToUse,
+                category,
+                subcategory);
+        Skill normalized = SkillNormalizer.normalize(raw);
+
+        LocalDateTime now = LocalDateTime.now();
+        SkillEntity entity = toEntity(userId, normalized);
+        entity.setId(existing.getId());
+        entity.setCreatedAt(existing.getCreatedAt());
+        entity.setUpdatedAt(now);
+        // Preserve content and metadata_json verbatim (no re-serialization drift).
+        entity.setContent(existing.getContent());
+        entity.setMetadataJson(existing.getMetadataJson());
+        skillMapper.updateById(entity);
+        log.info("[SKILL-UPDATE] userId={} name={} category={} subcategory={}",
+                userId, normalized.name(), normalized.category(), normalized.subcategory());
+        return Optional.of(normalized);
+    }
+
     public Optional<Skill> getSkill(Long userId, String name) {
         SkillEntity entity = findByUserAndName(userId, name);
         return entity != null ? Optional.of(toSkill(entity)) : Optional.empty();
@@ -165,6 +229,21 @@ public class SkillRegistry {
 
     private SkillEntity findByUserAndName(Long userId, String name) {
         return skillMapper.findByUserIdAndName(userId, name);
+    }
+
+    /**
+     * When the patch supplies a category with a slash shorthand ("大类/子类") and does
+     * not supply a subcategory, let {@link Skill#splitCategory} derive the subcategory
+     * from the shorthand instead of keeping the previous subcategory. Otherwise keep
+     * the existing subcategory (patch semantics).
+     */
+    private static String resolveSubcategory(Skill current, SkillMetadataPatch patch) {
+        String patchCategory = patch.category();
+        if (patchCategory != null
+                && (patchCategory.indexOf('/') >= 0 || patchCategory.indexOf('／') >= 0)) {
+            return "";
+        }
+        return current.subcategory();
     }
 
     private SkillEntity toEntity(Long userId, Skill skill) {

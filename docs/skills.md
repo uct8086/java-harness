@@ -226,6 +226,28 @@ System Prompt 中只注入「技能目录区块」：
   - `category: "领域/子类"` 自动拆分；
   - `description` 过泛仅打 WARN 日志，不拒绝请求。
 - `GET /api/skills/{name}`：旧行为不变（按当前用户查询），返回结构兼容。
+- `PATCH /api/skills/{name}`（`PUT` 同语义别名）：只更新当前用户某条用户技能的元数据/分类，请求体字段全部可选：
+  - 字段：`description`、`whenToUse`、`whenNotToUse`、`category`、`subcategory`；`name`、`content`、`metadata` 不可通过该接口修改（始终保留原值）。
+  - **部分更新（patch）语义**：字段缺省 / `null` = 不修改原值；显式传空字符串则按规范化规则处理：
+    - `category` / `subcategory` 为空 → 「未分类」；
+    - `whenNotToUse` 为空 → `null`（不指定排除边界）；
+    - `whenToUse` 为空 → 回退为当前/更新后的 `description`；
+    - `description` 为空 → 允许（空描述）。
+  - 只传 `category` 时保留原 `description` / `content` / `whenToUse` / `whenNotToUse` / `subcategory` / `metadata`；`category` 传入 `"大类/子类"` 简写仍由 `Skill.splitCategory` 拆分（未显式提供 `subcategory` 时，简写中的子类覆盖原有子类）。
+  - 保留 `id`、`createdAt`、原 `content` 与 `metadata_json`，`updatedAt` 更新为当前时间；日志输出 `[SKILL-UPDATE]`（userId/name/category/subcategory）。
+  - 成功返回更新后的 `Skill`（200）；按 `(userId, name)` 查找，不创建新技能、不跨用户。
+  - 技能不存在（或属于其他用户）→ `404 {"error":"not_found","message":"技能不存在: <name>"}`；空请求体 / name 非法（空或超过 128 字符）→ `400 {"error":"bad_request","message":"..."}`。
+  - `POST /api/skills` 契约不变（仍可 upsert 完整技能），`whenToUse` 读取现有值回退 `metadata` / `description` 的规则保持。
+
+### 7.1 Web 前端（技能分类/元数据编辑）
+
+`web/src/views/SkillsView.vue` + `web/src/components/skills/SkillEditDialog.vue` 提供分类与结构化元数据的完整编辑入口：
+
+- **卡片**：展示 `category / subcategory`（「未分类」弱化显示；子类与类别相同或为「未分类」时只显示一次，不重复「未分类 / 未分类」），并可按分类筛选（下拉选项由当前列表 computed 派生，筛选失效时自动回退全部分类）。每张卡片带「编辑」按钮（`@click.stop`，不触发打开详情）。
+- **编辑弹窗**（`AppModal`，标题「编辑技能分类与路由」）：技能名只读等宽展示；可编辑 `category`、`subcategory`、`description`、`whenToUse`、`whenNotToUse`；`content` 只读保留，不在本次编辑范围。已有分类/子类通过 `<datalist>` 建议，可自由输入；支持在 `category` 输入 `大类/子类` 简写（失焦/提交时自动拆分到两栏）。提交调用 `PATCH /api/skills/{name}`（只发送上述 5 个字段），成功用返回的 `Skill` 替换列表项与抽屉选中项并 Toast「已更新技能分类/信息」；失败 Toast 显示后端 `message`，404 时提供「刷新列表」动作。
+- **详情抽屉**：新增元数据区块（name 等宽、分类/子类、description、whenToUse、whenNotToUse，空值有占位说明），下方保留 Markdown 正文预览；底部提供「编辑分类/信息」按钮。
+- **新增技能弹窗**：在原有 name/description/content 基础上补齐可选字段 `category`、`subcategory`、`whenToUse`、`whenNotToUse`（含 `datalist` 建议与简写拆分提示），提交给 `POST /api/skills`；旧字段调用保持兼容。
+- **前端 API**（`web/src/api/client.js`）：新增 `updateSkillMeta(name, payload)`（`PATCH /api/skills/{name}`，payload 仅含要修改的字段），`addSkill(name, description, content, extra?)` 向后兼容旧三参数调用。
 
 ---
 

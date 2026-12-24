@@ -23,6 +23,7 @@ UCT8086-AI（Open Agent Harness）是一个用 Java 技术栈实现的 AI Agent 
 | **RAG Knowledge Base** | 基于 pgvector + Ollama 的语义检索，与记忆按 userId/type 隔离 |
 | **MCP Client** | Model Context Protocol 客户端集成（Streamable HTTP，超时 + 自动连接） |
 | **Metrics** | Actuator + Prometheus 指标（请求、Token、耗时） |
+| **Agent Evaluation** | 原生 Java 评测后端：YAML Suite/Case、Trial Runner（独立 session/epochs/超时/取消/续跑）、四类证据、确定性 Grader + 可选 LLM Judge、离线重评、pass@1/pass@k/pass^k/Wilson/bootstrap、切片、门禁与基线对比（`/api/eval/*`；V1 不含 Outcome/环境隔离） |
 | **REST API** | 全功能 HTTP API，暴露所有子系统 |
 
 ## 技术栈
@@ -56,6 +57,7 @@ uct8086-ai/
 ├── coordinator/              # 协调模块：多 Agent 协作
 ├── mcp/                      # MCP 模块：Model Context Protocol 客户端
 ├── metrics/                  # 指标：ChatMetrics（Actuator/Prometheus）
+├── eval/                     # Agent 评测：model/dsl/grader/runner/stats/service/api（YAML 套件在 resources/eval/suites）
 ├── config/                   # 配置：RedisConfig、PgVectorConfig 等
 ├── api/                      # REST API：HarnessController、全局异常处理
 └── web/                      # 前端模块：Vue 3 + Vite Web UI
@@ -183,11 +185,12 @@ Wiki（阶段 B）：
 - `GET /api/knowledge/documents`、`GET /api/knowledge/documents/{id}`、`DELETE /api/knowledge/documents/{id}`、`POST /api/knowledge/documents/{id}/reindex`
 - `POST /api/knowledge/migrate-legacy`（旧 `public.vector_store` 历史知识批量迁移：可选 `{"limit":100,"dryRun":false}`；返回 `ok/dryRun/scanned/migrated/duplicate/skippedEmpty/failed/deletedLegacy/errors`）
 - 聊天引用返回：同步 `/api/chat`、`/api/chat-with-context` 的 `AgentLoopResult.citations` 与流式 `/api/chat/stream` 的 `done` 事件 `citations` 字段（`RagCitation` 列表，空时为 `[]`）
+- 停止生成：`POST /api/chat/stream/stop`（body `{"sessionId":"..."}`，需登录，幂等返回 `{stopped,sessionId}`）真正取消该会话活跃的流式运行——dispose 上游 Reactor 订阅并停止后续 token/工具/done，保存已生成的部分 assistant 回复（仅一次）、记录 cancelled trace/估算成本并清理按 sessionId 索引的活跃 run registry；流式取消后会向 SSE 发送 `cancelled` 事件；同步 `/api/chat`、`/api/chat-with-context` 也注册可取消句柄（best-effort：标记取消 + 线程 interrupt + 检查点中止，阻塞中的 `chatModel.call()` 无法瞬时中断，返回后丢弃结果不保存）；详见 [docs/web-frontend.md](./docs/web-frontend.md)
 - Wiki（阶段 B）：`GET /api/knowledge/wiki`、`GET/DELETE /api/knowledge/wiki/{id}`、`POST /api/knowledge/wiki/build`、`POST /api/knowledge/wiki/{id}/rebuild`（LLM 严选来源编译主题页；文档 ingest/delete/reindex 自动把引用它的 wiki 置 stale；定时自动刷新默认开启）
 - Agent 工具：`knowledge_search`、`knowledge_read`（`uct8086.ai.rag.enabled && tools-enabled` 时注册）；`wiki_search`、`wiki_read`（`rag.enabled && wiki-enabled && wiki-tools-enabled` 时注册）
 - 配置：`uct8086.ai.rag.*`（见 [docs/configuration.md](./docs/configuration.md) 与 [docs/rag.md](./docs/rag.md)）
 - 可观测 / Trace：每次 HTTP/Agent 请求生成/透传 `X-Trace-Id`，全流程 stage 事件（`request.start/complete`、`query_rewrite`、`skill_route`、`memory_retrieve`、`rag_route`、`rag_retrieve` + `vector_recall/sparse_recall/fusion/rerank/context_build`、`llm_call`、`knowledge_*`、`knowledge_tool.*`、`wiki_search/wiki_read/wiki_build/wiki_stale`）best-effort 写入 MySQL `harness_trace_event`，日志带 `[traceId]`；工具回调（含流式 `boundedElastic` 线程）继承父请求 trace/user/session（工具内 `knowledge_tool.*`/`wiki_*`/`vector_recall`/`sparse_recall` 同 trace_id 且带 userId/sessionId）；`request.complete` 的 `turns` 为真实模型调用轮次、`toolCallCount` 为工具回调执行次数（同步/流式/异常路径一致）；`llm_call.attributes.model` 始终非空（取 `uct8086.ai.model` 或 `spring.ai.openai.chat.options.model` / `SPRING_AI_MODEL`，否则 fallback）；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`；配置 `uct8086.ai.observability.*`，详见 [docs/rag.md](./docs/rag.md) 第 10 节
-- 查询改写：规则快路径 + LLM 兜底；空 state/无历史/无依赖信号的独立完整问题跳过 LLM（`reason=standalone_query`），有上下文/依赖信号仍调用 LLM；LLM 超时由 `uct8086.ai.rewrite-timeout-ms`（默认 `8000`）保护并降级为规则结果；其余配置 `rewrite-llm-enabled` / `rewrite-confidence-threshold` / `rewrite-history-messages` 见 [docs/configuration.md](./docs/configuration.md)
+- 对话理解 / 查询改写：LLM 结构化理解为主、规则只做领域无关规范化与快路径（无 state/无历史/无依赖信号的独立问题走 `FAST_STANDALONE` 跳过 LLM）；`slots` 任意 key/value、无假期/公司等业务词表；LLM 超时（`conversation.timeout-ms`，默认 `4000`）/异常/非法 JSON/低置信一律 PASSTHROUGH（保留规范化原问题与上一轮状态、绝不规则澄清），并自动用上一轮 `subject` 补 `retrievalQuery` 供 Memory/RAG 使用；`query_rewrite` trace 增加 source/model/confidence/degraded/errorReason/slots/retrievalQuery；配置 `uct8086.ai.conversation.*`（旧 `rewrite-*` 已 deprecated），详见 [docs/conversation.md](./docs/conversation.md) 与 [docs/configuration.md](./docs/configuration.md)
 
 ### 内置工具
 
@@ -270,7 +273,7 @@ mysql -u root -p uct8086_ai < docker/mysql/init/init.sql
 mysql -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harness.2026'; GRANT ALL PRIVILEGES ON uct8086_ai.* TO 'harness'@'%'; FLUSH PRIVILEGES;"
 ```
 
-> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_memory_v2.sql`、`migration_add_skills_v2.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
+> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_memory_v2.sql`、`migration_add_skills_v2.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`、`migration_add_eval_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
 > PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store`（Memory）与 `knowledge_chunk_vec`（知识库）表由 `PgVectorStore` 启动时自动创建（1024 维）。
 > 旧 `vector_store` 中无 `type=knowledge` 的历史知识向量可调用 `POST /api/knowledge/migrate-legacy` 迁移（支持 `dryRun` 与 `limit` 分批）。
 
@@ -281,6 +284,7 @@ mysql -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harn
 - `harness_memory` — 用户长期记忆（MySQL 真相源）
 - `harness_knowledge_document` / `harness_knowledge_chunk` — 知识库文档与分块（RAG 真相源）；`harness_knowledge_wiki` — LLM Wiki 预编译主题页（派生层，含 source_refs_json/version/stale 状态）
 - `harness_trace_event` — 全流程 Trace 事件（append-only，评测/排查）
+- `eval_run` / `eval_trial` — Agent 评测运行清单/聚合指标/门禁/基线 与 trial 不可变证据/评分（V1）
 - `cost_usage` — 成本使用明细（配额熔断依据）
 - `harness_skill` — 用户自定义技能
 
@@ -506,6 +510,9 @@ description: Git 操作指南和最佳实践
 > **配置参考**：全部配置项说明详见 [docs/configuration.md](./docs/configuration.md)。
 >
 > **Skills 体系**：渐进加载、触发场景描述、Skill Tree、负样本与召回+重排详见 [docs/skills.md](./docs/skills.md)。
+>
+> **Agent 评测体系**：YAML Suite/Case DSL、Trial Runner、四类证据、Grader、多态 Verdict、pass@1/pass@k/pass^k、
+> Wilson/bootstrap、切片、门禁、基线、离线重评与 REST API 详见 [docs/evaluation.md](./docs/evaluation.md)。
 
 ## License
 

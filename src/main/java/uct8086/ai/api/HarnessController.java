@@ -13,6 +13,8 @@ import uct8086.ai.core.permission.PermissionChecker;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.ToolRegistry;
 import uct8086.ai.skills.Skill;
+import uct8086.ai.skills.SkillMetadataPatch;
+import uct8086.ai.skills.SkillNotFoundException;
 import uct8086.ai.skills.SkillNormalizer;
 import uct8086.ai.skills.SkillRegistry;
 import uct8086.ai.mcp.McpClientService;
@@ -56,6 +58,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 /**
@@ -186,6 +189,31 @@ public class HarnessController {
         return emitter;
     }
 
+    /**
+     * Stop an in-flight chat run of one session (streaming or best-effort synchronous).
+     * Idempotent: returns {@code stopped=false} when there is no active run owned by the
+     * current user. The endpoint itself is authenticated by the default security rule
+     * ({@code anyRequest().authenticated()}); {@code /api/chat/stream} is an exact match
+     * and does not cover this sub-path.
+     */
+    @PostMapping("/chat/stream/stop")
+    public ResponseEntity<Map<String, Object>> stopChatStream(
+            @RequestBody(required = false) StopStreamRequest request) {
+        Long userId = CurrentUser.requireId();
+        String sessionId = request == null ? null : request.sessionId();
+        if (sessionId == null || sessionId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "bad_request",
+                    "message", "sessionId 不能为空"));
+        }
+        String trimmed = sessionId.trim();
+        boolean stopped = agentEngine.cancelStream(userId, trimmed);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("stopped", stopped);
+        body.put("sessionId", trimmed);
+        return ResponseEntity.ok(body);
+    }
+
     // ========== Sessions ==========
 
     @GetMapping("/sessions")
@@ -268,6 +296,46 @@ public class HarnessController {
     @GetMapping("/skills/{name}")
     public Skill getSkill(@PathVariable String name) {
         return skillRegistry.getSkill(CurrentUser.requireId(), name).orElse(null);
+    }
+
+    /**
+     * Partially update a user-owned skill's metadata/category fields.
+     * Only the fields present (non-null) in the body are changed; content is preserved.
+     */
+    @PatchMapping("/skills/{name}")
+    public Skill patchSkill(@PathVariable String name,
+                            @RequestBody(required = false) UpdateSkillRequest request) {
+        return updateSkillMetadata(name, request);
+    }
+
+    /** PUT alias with identical partial-update semantics to {@link #patchSkill}. */
+    @PutMapping("/skills/{name}")
+    public Skill putSkill(@PathVariable String name,
+                          @RequestBody(required = false) UpdateSkillRequest request) {
+        return updateSkillMetadata(name, request);
+    }
+
+    private Skill updateSkillMetadata(String name, UpdateSkillRequest request) {
+        Long userId = CurrentUser.requireId();
+        if (request == null) {
+            throw new IllegalArgumentException("请求体不能为空");
+        }
+        String trimmedName = name == null ? "" : name.trim();
+        if (trimmedName.isEmpty()) {
+            throw new IllegalArgumentException("技能 name 不能为空");
+        }
+        if (trimmedName.length() > SkillNormalizer.MAX_NAME_CHARS) {
+            throw new IllegalArgumentException("技能 name 长度不能超过 "
+                    + SkillNormalizer.MAX_NAME_CHARS + " 字符");
+        }
+        SkillMetadataPatch patch = new SkillMetadataPatch(
+                request.description(),
+                request.whenToUse(),
+                request.whenNotToUse(),
+                request.category(),
+                request.subcategory());
+        return skillRegistry.updateMetadata(userId, trimmedName, patch)
+                .orElseThrow(() -> new SkillNotFoundException("技能不存在: " + trimmedName));
     }
 
     // ========== Memory ==========
@@ -812,6 +880,8 @@ public class HarnessController {
 
     public record ChatWithContextRequest(String prompt, String sessionId, String additionalContext) {}
 
+    public record StopStreamRequest(String sessionId) {}
+
     public record AddMemoryRequest(String category, String content) {}
 
     /**
@@ -821,6 +891,16 @@ public class HarnessController {
     public record AddSkillRequest(String name, String description, String content,
                                   String whenToUse, String whenNotToUse,
                                   String category, String subcategory) {}
+
+    /**
+     * Skill metadata patch payload for {@code PATCH /api/skills/{name}}. Every field is
+     * optional: {@code null} leaves the existing value unchanged; an explicit empty string
+     * is normalized by the backend (category/subcategory → 未分类, whenNotToUse → null,
+     * whenToUse → current description).
+     */
+    public record UpdateSkillRequest(String description, String whenToUse,
+                                     String whenNotToUse, String category,
+                                     String subcategory) {}
 
     public record AddMcpServerRequest(String name, String type, String command,
                                        List<String> args, String url) {}

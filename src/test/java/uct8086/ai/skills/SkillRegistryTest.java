@@ -14,6 +14,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -126,6 +127,201 @@ class SkillRegistryTest {
         assertThat(updated.getCreatedAt()).isEqualTo(created);
         assertThat(updated.getContent()).isEqualTo("new body");
         assertThat(updated.getWhenNotToUse()).isEqualTo("不适用时不要使用");
+    }
+
+    @Test
+    void updateMetadataUpdatesDescriptionWhenFieldsAndClearsEmptyValues() {
+        LocalDateTime created = LocalDateTime.of(2026, 1, 2, 3, 4, 5);
+        LocalDateTime oldUpdated = LocalDateTime.of(2026, 1, 3, 3, 4, 5);
+        SkillEntity existing = entity("router", "旧描述", "old body", "{\"source\":\"test\"}",
+                "旧触发", "旧排除", "旧类", "旧子");
+        existing.setCreatedAt(created);
+        existing.setUpdatedAt(oldUpdated);
+        when(skillMapper.findByUserIdAndName(7L, "router")).thenReturn(existing);
+
+        Skill updated = registry.updateMetadata(7L, "router", new SkillMetadataPatch(
+                "当用户要求制作汇报材料与演示文稿时使用", "", "", null, null)).orElseThrow();
+
+        assertThat(updated.description()).isEqualTo("当用户要求制作汇报材料与演示文稿时使用");
+        assertThat(updated.whenToUse()).isEqualTo(updated.description());
+        assertThat(updated.whenNotToUse()).isNull();
+        assertThat(updated.category()).isEqualTo("旧类");
+        assertThat(updated.subcategory()).isEqualTo("旧子");
+
+        ArgumentCaptor<SkillEntity> captor = ArgumentCaptor.forClass(SkillEntity.class);
+        verify(skillMapper).updateById(captor.capture());
+        SkillEntity saved = captor.getValue();
+        assertThat(saved.getId()).isEqualTo(1L);
+        assertThat(saved.getCreatedAt()).isEqualTo(created);
+        assertThat(saved.getUpdatedAt()).isAfter(oldUpdated);
+        assertThat(saved.getDescription()).isEqualTo("当用户要求制作汇报材料与演示文稿时使用");
+        assertThat(saved.getWhenToUse()).isEqualTo("当用户要求制作汇报材料与演示文稿时使用");
+        assertThat(saved.getWhenNotToUse()).isNull();
+        assertThat(saved.getContent()).isEqualTo("old body");
+        assertThat(saved.getMetadataJson()).isEqualTo("{\"source\":\"test\"}");
+    }
+
+    @Test
+    void updateMetadataWithOnlyCategoryPreservesOtherFieldsAndExistingSubcategory() {
+        LocalDateTime created = LocalDateTime.of(2026, 1, 2, 3, 4, 5);
+        SkillEntity existing = entity("partial", "旧描述", "old body", "{\"k\":\"v\"}",
+                "旧触发", "旧排除", "旧类", "旧子");
+        existing.setCreatedAt(created);
+        when(skillMapper.findByUserIdAndName(7L, "partial")).thenReturn(existing);
+
+        Skill updated = registry.updateMetadata(7L, "partial",
+                new SkillMetadataPatch(null, null, null, "研发", null)).orElseThrow();
+
+        assertThat(updated.category()).isEqualTo("研发");
+        assertThat(updated.subcategory()).isEqualTo("旧子");
+        assertThat(updated.description()).isEqualTo("旧描述");
+        assertThat(updated.content()).isEqualTo("old body");
+        assertThat(updated.whenToUse()).isEqualTo("旧触发");
+        assertThat(updated.whenNotToUse()).isEqualTo("旧排除");
+        assertThat(updated.metadata()).containsEntry("k", "v");
+
+        ArgumentCaptor<SkillEntity> captor = ArgumentCaptor.forClass(SkillEntity.class);
+        verify(skillMapper).updateById(captor.capture());
+        SkillEntity saved = captor.getValue();
+        assertThat(saved.getCreatedAt()).isEqualTo(created);
+        assertThat(saved.getDescription()).isEqualTo("旧描述");
+        assertThat(saved.getContent()).isEqualTo("old body");
+        assertThat(saved.getWhenToUse()).isEqualTo("旧触发");
+        assertThat(saved.getWhenNotToUse()).isEqualTo("旧排除");
+        assertThat(saved.getMetadataJson()).isEqualTo("{\"k\":\"v\"}");
+        verify(skillMapper, never()).insert(any(SkillEntity.class));
+    }
+
+    @Test
+    void updateMetadataSplitsCategoryShorthandOverridingExistingSubcategory() {
+        SkillEntity existing = entity("shorthand", "旧描述", "body", null,
+                "旧触发", null, "旧类", "旧子");
+        existing.setCreatedAt(LocalDateTime.of(2026, 1, 1, 0, 0));
+        when(skillMapper.findByUserIdAndName(7L, "shorthand")).thenReturn(existing);
+
+        Skill updated = registry.updateMetadata(7L, "shorthand",
+                new SkillMetadataPatch(null, null, null, "办公/演示文稿", null)).orElseThrow();
+
+        assertThat(updated.category()).isEqualTo("办公");
+        assertThat(updated.subcategory()).isEqualTo("演示文稿");
+        assertThat(updated.description()).isEqualTo("旧描述");
+        assertThat(updated.content()).isEqualTo("body");
+
+        ArgumentCaptor<SkillEntity> captor = ArgumentCaptor.forClass(SkillEntity.class);
+        verify(skillMapper).updateById(captor.capture());
+        assertThat(captor.getValue().getCategory()).isEqualTo("办公");
+        assertThat(captor.getValue().getSubcategory()).isEqualTo("演示文稿");
+    }
+
+    @Test
+    void updateMetadataClearsCategoryAndSubcategoryToUncategorized() {
+        SkillEntity existing = entity("legacy", "旧描述", "old body", null,
+                "旧触发", "旧排除", "办公", "演示文稿");
+        existing.setCreatedAt(LocalDateTime.of(2026, 1, 1, 0, 0));
+        when(skillMapper.findByUserIdAndName(7L, "legacy")).thenReturn(existing);
+
+        Skill updated = registry.updateMetadata(7L, "legacy",
+                new SkillMetadataPatch(null, null, null, "", "")).orElseThrow();
+
+        assertThat(updated.category()).isEqualTo("未分类");
+        assertThat(updated.subcategory()).isEqualTo("未分类");
+        assertThat(updated.whenToUse()).isEqualTo("旧触发");
+        assertThat(updated.whenNotToUse()).isEqualTo("旧排除");
+
+        ArgumentCaptor<SkillEntity> captor = ArgumentCaptor.forClass(SkillEntity.class);
+        verify(skillMapper).updateById(captor.capture());
+        assertThat(captor.getValue().getCategory()).isEqualTo("未分类");
+        assertThat(captor.getValue().getSubcategory()).isEqualTo("未分类");
+    }
+
+    @Test
+    void updateMetadataClearingWhenToUseFallsBackToCurrentDescription() {
+        SkillEntity existing = entity("fallback", "现有描述", "body", null,
+                "旧触发", null, "旧类", "旧子");
+        existing.setCreatedAt(LocalDateTime.of(2026, 1, 1, 0, 0));
+        when(skillMapper.findByUserIdAndName(7L, "fallback")).thenReturn(existing);
+
+        Skill updated = registry.updateMetadata(7L, "fallback",
+                new SkillMetadataPatch(null, "", null, null, null)).orElseThrow();
+
+        assertThat(updated.whenToUse()).isEqualTo("现有描述");
+        ArgumentCaptor<SkillEntity> captor = ArgumentCaptor.forClass(SkillEntity.class);
+        verify(skillMapper).updateById(captor.capture());
+        assertThat(captor.getValue().getWhenToUse()).isEqualTo("现有描述");
+    }
+
+    @Test
+    void updateMetadataAllowsEmptyDescriptionAndKeepsWhenToUseWhenNotProvided() {
+        SkillEntity existing = entity("desc", "旧描述", "body", null,
+                "旧触发", null, "旧类", "旧子");
+        existing.setCreatedAt(LocalDateTime.of(2026, 1, 1, 0, 0));
+        when(skillMapper.findByUserIdAndName(7L, "desc")).thenReturn(existing);
+
+        Skill updated = registry.updateMetadata(7L, "desc",
+                new SkillMetadataPatch("", null, null, null, null)).orElseThrow();
+
+        assertThat(updated.description()).isEmpty();
+        assertThat(updated.whenToUse()).isEqualTo("旧触发");
+        assertThat(updated.content()).isEqualTo("body");
+    }
+
+    @Test
+    void updateMetadataReturnsEmptyForMissingOrOtherUsersSkillWithoutWriting() {
+        when(skillMapper.findByUserIdAndName(7L, "missing")).thenReturn(null);
+        when(skillMapper.findByUserIdAndName(8L, "owned-by-7")).thenReturn(null);
+
+        assertThat(registry.updateMetadata(7L, "missing",
+                new SkillMetadataPatch("新描述", null, null, "研发", "后端"))).isEmpty();
+        assertThat(registry.updateMetadata(8L, "owned-by-7",
+                new SkillMetadataPatch(null, null, null, "研发", "后端"))).isEmpty();
+        assertThat(registry.updateMetadata(7L, "   ",
+                new SkillMetadataPatch(null, null, null, "研发", "后端"))).isEmpty();
+        verify(skillMapper, never()).updateById(any(SkillEntity.class));
+        verify(skillMapper, never()).insert(any(SkillEntity.class));
+    }
+
+    @Test
+    void updateMetadataIsVisibleThroughListAndGetSkill() {
+        LocalDateTime created = LocalDateTime.of(2026, 2, 3, 4, 5, 6);
+        SkillEntity stored = entity("stateful", "旧描述", "stateful body", "{\"source\":\"db\"}",
+                "旧触发", "旧排除", "旧类", "旧子");
+        stored.setCreatedAt(created);
+        stored.setUpdatedAt(LocalDateTime.of(2026, 2, 4, 0, 0));
+        when(skillMapper.findByUserIdAndName(7L, "stateful")).thenAnswer(invocation -> stored);
+        when(skillMapper.findByUserIdOrderByNameAsc(7L)).thenAnswer(invocation -> List.of(stored));
+        doAnswer(invocation -> {
+            SkillEntity updated = invocation.getArgument(0);
+            stored.setId(updated.getId());
+            stored.setDescription(updated.getDescription());
+            stored.setContent(updated.getContent());
+            stored.setMetadataJson(updated.getMetadataJson());
+            stored.setWhenToUse(updated.getWhenToUse());
+            stored.setWhenNotToUse(updated.getWhenNotToUse());
+            stored.setCategory(updated.getCategory());
+            stored.setSubcategory(updated.getSubcategory());
+            stored.setCreatedAt(updated.getCreatedAt());
+            stored.setUpdatedAt(updated.getUpdatedAt());
+            return 1;
+        }).when(skillMapper).updateById(any(SkillEntity.class));
+
+        registry.updateMetadata(7L, "stateful", new SkillMetadataPatch(
+                "当用户需要更新技能分类时使用", "当用户需要更新技能分类时使用",
+                "闲聊时不要使用", "研发", "后端"));
+
+        Skill listed = registry.listSkills(7L).get(0);
+        Skill fetched = registry.getSkill(7L, "stateful").orElseThrow();
+        assertThat(listed.description()).isEqualTo("当用户需要更新技能分类时使用");
+        assertThat(listed.whenToUse()).isEqualTo("当用户需要更新技能分类时使用");
+        assertThat(listed.whenNotToUse()).isEqualTo("闲聊时不要使用");
+        assertThat(listed.category()).isEqualTo("研发");
+        assertThat(listed.subcategory()).isEqualTo("后端");
+        assertThat(fetched.category()).isEqualTo("研发");
+        assertThat(fetched.subcategory()).isEqualTo("后端");
+        assertThat(fetched.content()).isEqualTo("stateful body");
+        assertThat(fetched.metadata()).containsEntry("source", "db");
+        assertThat(stored.getCreatedAt()).isEqualTo(created);
+        assertThat(stored.getContent()).isEqualTo("stateful body");
+        assertThat(stored.getMetadataJson()).isEqualTo("{\"source\":\"db\"}");
     }
 
     @Test
