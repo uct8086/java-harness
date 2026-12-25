@@ -80,6 +80,7 @@ public class EvalRunService {
     private final RunManifestBuilder manifestBuilder;
     private final HarnessProperties properties;
     private final ObjectMapper objectMapper;
+    private final EvalAccessService evalAccessService;
     private final Executor runExecutor;
     private final ExecutorService ownedExecutor;
 
@@ -96,9 +97,21 @@ public class EvalRunService {
                           TrialRunner trialRunner,
                           RunManifestBuilder manifestBuilder,
                           HarnessProperties properties,
+                          ObjectMapper objectMapper,
+                          EvalAccessService evalAccessService) {
+        this(store, suiteRegistry, trialRunner, manifestBuilder, properties, objectMapper,
+                Executors.newVirtualThreadPerTaskExecutor(), true, evalAccessService);
+    }
+
+    /** Spring-less constructor without eval-user resolution (legacy). */
+    public EvalRunService(EvalStore store,
+                          SuiteRegistry suiteRegistry,
+                          TrialRunner trialRunner,
+                          RunManifestBuilder manifestBuilder,
+                          HarnessProperties properties,
                           ObjectMapper objectMapper) {
         this(store, suiteRegistry, trialRunner, manifestBuilder, properties, objectMapper,
-                Executors.newVirtualThreadPerTaskExecutor(), true);
+                Executors.newVirtualThreadPerTaskExecutor(), true, null);
     }
 
     /** Constructor for tests (inject a direct/synchronous or custom executor). */
@@ -110,18 +123,33 @@ public class EvalRunService {
                           ObjectMapper objectMapper,
                           Executor runExecutor) {
         this(store, suiteRegistry, trialRunner, manifestBuilder, properties, objectMapper,
-                runExecutor, false);
+                runExecutor, false, null);
+    }
+
+    /** Constructor for tests that also exercise eval-user resolution. */
+    public EvalRunService(EvalStore store,
+                          SuiteRegistry suiteRegistry,
+                          TrialRunner trialRunner,
+                          RunManifestBuilder manifestBuilder,
+                          HarnessProperties properties,
+                          ObjectMapper objectMapper,
+                          EvalAccessService evalAccessService,
+                          Executor runExecutor) {
+        this(store, suiteRegistry, trialRunner, manifestBuilder, properties, objectMapper,
+                runExecutor, false, evalAccessService);
     }
 
     private EvalRunService(EvalStore store, SuiteRegistry suiteRegistry, TrialRunner trialRunner,
                            RunManifestBuilder manifestBuilder, HarnessProperties properties,
-                           ObjectMapper objectMapper, Executor runExecutor, boolean owned) {
+                           ObjectMapper objectMapper, Executor runExecutor, boolean owned,
+                           EvalAccessService evalAccessService) {
         this.store = store;
         this.suiteRegistry = suiteRegistry;
         this.trialRunner = trialRunner;
         this.manifestBuilder = manifestBuilder;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.evalAccessService = evalAccessService;
         this.runExecutor = runExecutor;
         this.ownedExecutor = owned && runExecutor instanceof ExecutorService es ? es : null;
     }
@@ -150,7 +178,8 @@ public class EvalRunService {
             }
             out.add(new SuiteSummary(suite.id(), suite.name(), suite.version(), suite.description(),
                     suite.cases().size(), List.copyOf(categories), List.copyOf(risks),
-                    suite.hash(), suite.valid(), suite.errors(), suite.source()));
+                    suite.hash(), suite.valid(), suite.errors(), suite.source(),
+                    suite.customCaseCount(), suite.customCaseIds()));
         }
         return out;
     }
@@ -201,8 +230,9 @@ public class EvalRunService {
         }
         int planned = cases.size() * epochs;
         Instant started = Instant.now();
+        Long evalUserId = resolveEvalUserId(createdBy);
         String manifestJson = writeJson(manifestBuilder.build(suite, cases, epochs, planned, gate,
-                createdBy, started, trialRunner.graderDescriptors()));
+                createdBy, evalUserId, started, trialRunner.graderDescriptors()));
 
         EvalRunEntity run = new EvalRunEntity();
         run.setId(UUID.randomUUID().toString());
@@ -229,8 +259,14 @@ public class EvalRunService {
         run.setCreatedAt(LocalDateTime.now());
         store.insertRun(run);
         cancelFlags.put(run.getId(), new AtomicBoolean(false));
-        submitExecution(run.getId(), cases, epochs, gate, createdBy);
+        submitExecution(run.getId(), cases, epochs, gate, createdBy, evalUserId);
         return toSummary(store.findRun(run.getId()).orElse(run));
+    }
+
+    private Long resolveEvalUserId(Long callerUserId) {
+        return evalAccessService != null
+                ? evalAccessService.resolveEvalUserId(callerUserId)
+                : callerUserId;
     }
 
     private List<EvalCase> selectCases(EvalSuite suite, List<String> requestedIds) {
@@ -259,18 +295,19 @@ public class EvalRunService {
     }
 
     private void submitExecution(String runId, List<EvalCase> cases, int epochs,
-                                 GateConfig gate, Long createdBy) {
+                                 GateConfig gate, Long createdBy, Long evalUserId) {
         long generation = generationSeq.incrementAndGet();
         runGenerations.put(runId, generation);
         try {
-            runExecutor.execute(() -> executeRun(runId, generation, cases, epochs, gate, createdBy));
+            runExecutor.execute(() -> executeRun(runId, generation, cases, epochs, gate,
+                    createdBy, evalUserId));
         } catch (RejectedExecutionException e) {
             markFailed(runId, "execution rejected: " + e.getMessage());
         }
     }
 
     private void executeRun(String runId, long generation, List<EvalCase> cases,
-                            int epochs, GateConfig gate, Long createdBy) {
+                            int epochs, GateConfig gate, Long createdBy, Long evalUserId) {
         if (!activeRuns.add(runId)) {
             log.warn("[EVAL] duplicate execution attempt ignored for run {}", runId);
             return;
@@ -308,7 +345,8 @@ public class EvalRunService {
                     aborted = true;
                     String reason = cancelReasons.getOrDefault(runId, "run cancelled by operator");
                     for (int j = i; j < planned.size(); j++) {
-                        ensureCancelledTrial(runId, planned.get(j), reason, createdBy);
+                        ensureCancelledTrial(runId, planned.get(j), reason,
+                                evalUserId != null ? evalUserId : createdBy);
                     }
                     break;
                 }
@@ -320,8 +358,8 @@ public class EvalRunService {
                 long timeoutMs = resolveTimeoutMs(p.caseDef());
                 String trialId = existing.map(EvalTrialEntity::getId)
                         .orElse(UUID.randomUUID().toString());
-                TrialRecord record = trialRunner.runTrial(runId, p.caseDef(), p.epoch(), createdBy,
-                        timeoutMs, Instant.now(), trialId);
+                TrialRecord record = trialRunner.runTrial(runId, p.caseDef(), p.epoch(),
+                        evalUserId != null ? evalUserId : createdBy, timeoutMs, Instant.now(), trialId);
                 EvalTrialEntity entity = toTrialEntity(record);
                 if (existing.isPresent()) {
                     entity.setCreatedAt(existing.get().getCreatedAt() == null
@@ -577,7 +615,9 @@ public class EvalRunService {
             latest.setFinishedAt(null);
             store.updateRun(latest);
         }
-        submitExecution(runId, cases, epochs, gate, run.getCreatedBy());
+        Long evalUserId = manifest.evalUserId() != null
+                ? manifest.evalUserId() : resolveEvalUserId(run.getCreatedBy());
+        submitExecution(runId, cases, epochs, gate, run.getCreatedBy(), evalUserId);
         return toSummary(store.findRun(runId).orElse(run));
     }
 
@@ -653,8 +693,8 @@ public class EvalRunService {
                     LlmJudgeGrader.PROMPT_VERSION, manifest.appVersion(), manifest.gitCommit(),
                     manifest.javaVersion(), manifest.os(), trialRunner.graderDescriptors(),
                     manifest.caseIds(), manifest.concurrency(), manifest.trialTimeoutMs(),
-                    manifest.maxTurns(), manifest.createdBy(), manifest.startedAt(),
-                    Instant.now(), manifest.gate(), snapshot);
+                    manifest.maxTurns(), manifest.createdBy(), manifest.evalUserId(),
+                    manifest.startedAt(), Instant.now(), manifest.gate(), snapshot);
             run.setManifestJson(writeJson(updated));
         }
         applyMetrics(run, metrics, gateResult);

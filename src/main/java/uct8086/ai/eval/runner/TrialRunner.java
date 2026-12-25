@@ -1,14 +1,22 @@
 package uct8086.ai.eval.runner;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import uct8086.ai.eval.grader.EvalGrader;
 import uct8086.ai.eval.grader.TrialScorer;
 import uct8086.ai.eval.model.EvalCase;
+import uct8086.ai.eval.model.EvalFixture;
+import uct8086.ai.eval.model.FixtureEvidence;
 import uct8086.ai.eval.model.GraderResult;
+import uct8086.ai.eval.model.OutcomeEvidence;
 import uct8086.ai.eval.model.TrialEvidence;
 import uct8086.ai.eval.model.TrialRecord;
 import uct8086.ai.eval.model.Verdict;
+import uct8086.ai.eval.service.EvalAccessService;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -25,16 +33,49 @@ import java.util.concurrent.TimeoutException;
  * Executes one trial with a hard timeout on a virtual thread, builds the immutable
  * evidence snapshot, grades it and returns a {@link TrialRecord}. Solver exceptions map
  * to ERROR, hard timeouts map to LIMIT (never silently dropped).
+ *
+ * <p>P1 environment orchestration around the solver (in order):
+ * <ol>
+ *   <li>resolve the dedicated eval user via {@link EvalAccessService#resolveEvalUserId};</li>
+ *   <li>create an independent workspace sandbox ({@link TrialWorkspaceManager});</li>
+ *   <li>seed the effective case fixture ({@link EvalFixtureService}) — any seed failure
+ *       produces trial ERROR {@code fixture_seed_failed: ...};</li>
+ *   <li>run the solver with the sandbox path in {@link TrialContext#workspace()};</li>
+ *   <li>collect Outcome evidence ({@link OutcomeCollector}) when the case declares
+ *       {@code assertions.outcome};</li>
+ *   <li>in {@code finally}: best-effort fixture cleanup + sandbox deletion so cleanup
+ *       happens on normal/error/timeout paths alike.</li>
+ * </ol>
  */
 @Component
 public class TrialRunner {
 
+    private static final Logger log = LoggerFactory.getLogger(TrialRunner.class);
+
     private final EvalSolver solver;
     private final List<EvalGrader> graders;
+    private final EvalAccessService accessService;
+    private final EvalFixtureService fixtureService;
+    private final TrialWorkspaceManager workspaceManager;
+    private final OutcomeCollector outcomeCollector;
 
-    public TrialRunner(EvalSolver solver, List<EvalGrader> graders) {
+    @Autowired
+    public TrialRunner(EvalSolver solver, List<EvalGrader> graders,
+                       EvalAccessService accessService,
+                       EvalFixtureService fixtureService,
+                       TrialWorkspaceManager workspaceManager,
+                       OutcomeCollector outcomeCollector) {
         this.solver = solver;
         this.graders = graders == null ? List.of() : List.copyOf(graders);
+        this.accessService = accessService;
+        this.fixtureService = fixtureService;
+        this.workspaceManager = workspaceManager;
+        this.outcomeCollector = outcomeCollector;
+    }
+
+    /** Legacy/lightweight constructor (no fixture, sandbox, outcome or eval-user resolution). */
+    public TrialRunner(EvalSolver solver, List<EvalGrader> graders) {
+        this(solver, graders, null, null, null, null);
     }
 
     public List<EvalGrader> graders() {
@@ -55,40 +96,96 @@ public class TrialRunner {
     public TrialRecord runTrial(String runId, EvalCase caseDef, int epoch, Long userId,
                                 long timeoutMs, Instant createdAt, String trialId) {
         Instant startedAt = Instant.now();
+        Long effectiveUserId = accessService != null
+                ? accessService.resolveEvalUserId(userId) : userId;
         List<TrialEvidence.TurnEvidence> sink = Collections.synchronizedList(new ArrayList<>());
-        TrialContext ctx = new TrialContext(runId, caseDef.id(), epoch, userId,
-                (int) Math.min(Integer.MAX_VALUE, Math.max(1, timeoutMs)), sink);
+        EvalFixture fixture = caseDef.fixture() == null ? EvalFixture.empty() : caseDef.fixture();
+        boolean hasFixture = !fixture.isEmpty();
+        Path workspace = null;
+        EvalFixtureService.SeedOutcome seed = EvalFixtureService.SeedOutcome.empty();
+        EvalFixtureService.CleanupOutcome cleanup = new EvalFixtureService.CleanupOutcome(true, List.of());
+        OutcomeEvidence outcomeEvidence = null;
+        boolean seedFailed = false;
+        String seedError = null;
         TrialExecution execution;
         long startNanos = System.nanoTime();
-        if (solver == null) {
-            execution = TrialExecution.error("no EvalSolver configured", List.of(), null, List.of(), 0);
-        } else {
-            ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-            Future<TrialExecution> future = executor.submit(() -> solver.execute(caseDef, ctx));
-            try {
-                execution = future.get(Math.max(1, timeoutMs), TimeUnit.MILLISECONDS);
-                if (execution == null) {
-                    execution = TrialExecution.error("solver returned null", List.of(), null, List.of(),
-                            elapsedMs(startNanos));
+
+        try {
+            if (workspaceManager != null) {
+                try {
+                    workspace = workspaceManager.create(runId, caseDef.id(), epoch);
+                } catch (Exception e) {
+                    seedFailed = true;
+                    seedError = "workspace_create_failed: " + message(e);
                 }
-            } catch (TimeoutException e) {
-                future.cancel(true);
-                execution = TrialExecution.limit("trial timeout after " + timeoutMs + "ms (hard limit)",
-                        snapshot(sink), null, List.of(), elapsedMs(startNanos));
-            } catch (ExecutionException e) {
-                Throwable cause = e.getCause() == null ? e : e.getCause();
-                execution = TrialExecution.error("solver exception: "
-                                + (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage()),
-                        snapshot(sink), null, List.of(), elapsedMs(startNanos));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                execution = TrialExecution.error("trial interrupted", snapshot(sink), null, List.of(),
+            }
+            if (!seedFailed && hasFixture) {
+                if (fixtureService == null) {
+                    seedFailed = true;
+                    seedError = "fixture_seed_failed: fixture service unavailable";
+                } else {
+                    seed = fixtureService.seed(effectiveUserId, fixture, workspace);
+                    if (!seed.ok()) {
+                        seedFailed = true;
+                        seedError = "fixture_seed_failed: " + seed.error();
+                    }
+                }
+            }
+            if (seedFailed) {
+                execution = TrialExecution.error(seedError, List.of(), null, List.of(),
                         elapsedMs(startNanos));
-            } finally {
-                executor.shutdownNow();
+            } else {
+                TrialContext ctx = new TrialContext(runId, caseDef.id(), epoch, effectiveUserId,
+                        (int) Math.min(Integer.MAX_VALUE, Math.max(1, timeoutMs)), sink, workspace);
+                execution = executeSolver(caseDef, ctx, timeoutMs, sink, startNanos);
+                if (outcomeCollector != null && caseDef.assertions().hasOutcomeRules()) {
+                    try {
+                        outcomeEvidence = outcomeCollector.collect(caseDef, workspace);
+                    } catch (Exception e) {
+                        log.warn("[EVAL] outcome collection failed for case {} e{}: {}",
+                                caseDef.id(), epoch, e.getMessage());
+                        outcomeEvidence = null;
+                    }
+                }
+            }
+        } finally {
+            try {
+                cleanup = fixtureService != null
+                        ? fixtureService.cleanup(effectiveUserId, seed)
+                        : new EvalFixtureService.CleanupOutcome(true, List.of());
+            } catch (Exception e) {
+                cleanup = new EvalFixtureService.CleanupOutcome(false,
+                        List.of("fixture cleanup threw: " + message(e)));
+            }
+            if (workspaceManager != null) {
+                try {
+                    workspaceManager.cleanup(workspace);
+                } catch (Exception e) {
+                    log.warn("[EVAL] workspace cleanup failed for case {} e{}: {}",
+                            caseDef.id(), epoch, e.getMessage());
+                }
             }
         }
         Instant finishedAt = Instant.now();
+
+        FixtureEvidence fixtureEvidence = null;
+        if (hasFixture) {
+            List<String> fixtureErrors = new ArrayList<>(seed.errors());
+            fixtureErrors.addAll(cleanup.errors());
+            String seedStatus = seedFailed ? FixtureEvidence.STATUS_FAILED
+                    : FixtureEvidence.STATUS_OK;
+            String cleanupStatus;
+            if (!cleanup.ok()) {
+                cleanupStatus = FixtureEvidence.STATUS_FAILED;
+            } else if (seed.hasCreatedResources()) {
+                cleanupStatus = FixtureEvidence.STATUS_OK;
+            } else {
+                cleanupStatus = FixtureEvidence.STATUS_SKIPPED;
+            }
+            fixtureEvidence = new FixtureEvidence(seedStatus, cleanupStatus,
+                    seed.memoryIds(), seed.knowledgeIds(), seed.mcpServerIds(),
+                    seed.workspaceFiles(), List.copyOf(fixtureErrors));
+        }
 
         List<TrialEvidence.TurnEvidence> turns = execution.turns().isEmpty()
                 ? snapshot(sink) : execution.turns();
@@ -114,7 +211,7 @@ public class TrialRunner {
                 caseDef.version(),
                 epoch,
                 execution.sessionId(),
-                userId,
+                effectiveUserId,
                 caseDef,
                 turns,
                 transcript(turns),
@@ -126,7 +223,8 @@ public class TrialRunner {
                 cost,
                 toolCalls,
                 traceIds,
-                null);
+                outcomeEvidence,
+                fixtureEvidence);
 
         Verdict verdict;
         List<GraderResult> scores = new ArrayList<>();
@@ -178,6 +276,37 @@ public class TrialRunner {
                 createdAt == null ? Instant.now() : createdAt);
     }
 
+    private TrialExecution executeSolver(EvalCase caseDef, TrialContext ctx, long timeoutMs,
+                                         List<TrialEvidence.TurnEvidence> sink, long startNanos) {
+        if (solver == null) {
+            return TrialExecution.error("no EvalSolver configured", List.of(), null, List.of(), 0);
+        }
+        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        Future<TrialExecution> future = executor.submit(() -> solver.execute(caseDef, ctx));
+        try {
+            TrialExecution execution = future.get(Math.max(1, timeoutMs), TimeUnit.MILLISECONDS);
+            if (execution == null) {
+                return TrialExecution.error("solver returned null", List.of(), null, List.of(),
+                        elapsedMs(startNanos));
+            }
+            return execution;
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            return TrialExecution.limit("trial timeout after " + timeoutMs + "ms (hard limit)",
+                    snapshot(sink), null, List.of(), elapsedMs(startNanos));
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            return TrialExecution.error("solver exception: " + message(cause),
+                    snapshot(sink), null, List.of(), elapsedMs(startNanos));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return TrialExecution.error("trial interrupted", snapshot(sink), null, List.of(),
+                    elapsedMs(startNanos));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private static List<TrialEvidence.TurnEvidence> snapshot(List<TrialEvidence.TurnEvidence> sink) {
         synchronized (sink) {
             return List.copyOf(sink);
@@ -199,5 +328,13 @@ public class TrialRunner {
 
     private static long elapsedMs(long startNanos) {
         return Math.max(0, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+    }
+
+    private static String message(Throwable e) {
+        if (e == null) {
+            return "unknown";
+        }
+        return e.getMessage() == null || e.getMessage().isBlank()
+                ? e.getClass().getSimpleName() : e.getMessage();
     }
 }

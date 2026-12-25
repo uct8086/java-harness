@@ -5,12 +5,14 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import uct8086.ai.auth.entity.AuthUserPrincipal;
 import uct8086.ai.auth.service.AuthService;
 import uct8086.ai.auth.service.AuthTokenService;
+import uct8086.ai.eval.service.EvalAccessService;
 
 import java.util.Map;
 import java.util.Optional;
@@ -26,10 +28,19 @@ public class AuthController {
 
     private final AuthService authService;
     private final AuthTokenService tokenService;
+    private final EvalAccessService evalAccessService;
 
-    public AuthController(AuthService authService, AuthTokenService tokenService) {
+    @Autowired
+    public AuthController(AuthService authService, AuthTokenService tokenService,
+                          EvalAccessService evalAccessService) {
         this.authService = authService;
         this.tokenService = tokenService;
+        this.evalAccessService = evalAccessService;
+    }
+
+    /** Backward-compatible constructor (no eval access info -> canEvaluate=false). */
+    public AuthController(AuthService authService, AuthTokenService tokenService) {
+        this(authService, tokenService, null);
     }
 
     /**
@@ -57,7 +68,8 @@ public class AuthController {
                 "id", user.id(),
                 "username", user.username(),
                 "displayName", user.displayName() == null ? user.username() : user.displayName(),
-                "roles", user.roles()
+                "roles", user.roles(),
+                "canEvaluate", canEvaluate(user.username())
         ));
     }
 
@@ -91,8 +103,13 @@ public class AuthController {
                 "id", principal.id(),
                 "username", principal.username(),
                 "displayName", principal.displayName() == null ? principal.username() : principal.displayName(),
-                "roles", principal.roles()
+                "roles", principal.roles(),
+                "canEvaluate", canEvaluate(principal.username())
         ));
+    }
+
+    private boolean canEvaluate(String username) {
+        return evalAccessService != null && evalAccessService.canEvaluate(username);
     }
 
     private String extractToken(HttpServletRequest request) {

@@ -1,8 +1,11 @@
 package uct8086.ai.eval.api;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import uct8086.ai.eval.model.BaselineComparison;
 import uct8086.ai.eval.model.ConfidenceInterval;
+import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.EvalSuite;
 import uct8086.ai.eval.model.GateResult;
 import uct8086.ai.eval.model.GraderResult;
@@ -17,6 +20,7 @@ import uct8086.ai.eval.model.TrialEvidence;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 /** Stable REST DTO contract for the evaluation API (frontend-facing, no internal entities). */
 public final class EvalApiModels {
@@ -36,7 +40,9 @@ public final class EvalApiModels {
             String hash,
             boolean valid,
             List<String> errors,
-            String source
+            String source,
+            int customCaseCount,
+            List<String> customCaseIds
     ) {
     }
 
@@ -47,16 +53,87 @@ public final class EvalApiModels {
             String name,
             int version,
             String description,
-            List<uct8086.ai.eval.model.EvalCase> cases,
+            List<EvalCase> cases,
             String hash,
             boolean valid,
             List<String> errors,
-            String source
+            String source,
+            int customCaseCount,
+            List<String> customCaseIds
     ) {
         public static SuiteDetail from(EvalSuite suite) {
             return new SuiteDetail(suite.id(), suite.name(), suite.version(), suite.description(),
-                    suite.cases(), suite.hash(), suite.valid(), suite.errors(), suite.source());
+                    suite.cases(), suite.hash(), suite.valid(), suite.errors(), suite.source(),
+                    suite.customCaseCount(), suite.customCaseIds());
         }
+    }
+
+    // ========== B1: production-failure backfill drafts & custom cases ==========
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record EvalCaseDraftRequest(String trialId, String traceId, String sessionId) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record DraftRedaction(Map<String, Integer> counts, int total) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record DraftSource(
+            String type,
+            String trialId,
+            String traceId,
+            String sessionId,
+            String observedVerdict,
+            boolean observedClarification,
+            List<String> observedTools,
+            String observedResolvedQuery,
+            boolean truncated
+    ) {
+        public DraftSource {
+            observedTools = observedTools == null ? List.of() : List.copyOf(observedTools);
+        }
+    }
+
+    /** Response of POST /api/eval/cases/draft; {@code case} is a saveable EvalCase structure. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record EvalCaseDraft(
+            String suggestedSuiteId,
+            @JsonProperty("case") EvalCase caseDef,
+            DraftRedaction redaction,
+            DraftSource source
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record SaveCustomCaseRequest(
+            String suiteId,
+            @JsonProperty("case") @JsonAlias("caseDef") EvalCase caseDef,
+            String sourceTraceId,
+            String sourceSessionId,
+            String sourceTrialId,
+            Boolean overwrite
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record CustomCaseView(
+            String suiteId,
+            String caseId,
+            int version,
+            boolean enabled,
+            String sourceTraceId,
+            String sourceSessionId,
+            String sourceTrialId,
+            Long createdBy,
+            Instant createdAt,
+            Instant updatedAt,
+            @JsonProperty("case") @JsonAlias("caseDef") EvalCase caseDef
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record DeleteCaseResponse(boolean deleted) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

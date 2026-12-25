@@ -749,7 +749,23 @@ public class AgentEngine {
      * COORDINATOR hides the orchestration primitives from sub-agents.
      */
     public AgentLoopResult execute(Long userId, String userPrompt, String sessionId, String additionalContext, AgentScope scope) {
-        return executeInternal(userId, userPrompt, sessionId, additionalContext, scope);
+        return executeInternal(userId, userPrompt, sessionId, additionalContext, scope, null);
+    }
+
+    /**
+     * Sync entry point with an explicit per-run working directory override.
+     *
+     * <p>The override is used only to build this run's {@link ToolExecutionContext} (all
+     * file tools and path permission rules resolve relative paths against it), so each
+     * evaluation trial can run inside its own workspace sandbox without affecting chat /
+     * streaming runs. When {@code workingDirectoryOverride} is null the configured
+     * {@code uct8086.ai.working-directory} is used as before.
+     */
+    public AgentLoopResult execute(Long userId, String userPrompt, String sessionId,
+                                   String additionalContext, AgentScope scope,
+                                   Path workingDirectoryOverride) {
+        return executeInternal(userId, userPrompt, sessionId, additionalContext, scope,
+                workingDirectoryOverride);
     }
 
     /**
@@ -1216,7 +1232,9 @@ public class AgentEngine {
      * {@code ToolCallingChatOptions} at runtime.
      */
     @SuppressWarnings("unchecked")
-    private AgentLoopResult executeInternal(Long userId, String userPrompt, String sessionId, String additionalContext, AgentScope scope) {
+    private AgentLoopResult executeInternal(Long userId, String userPrompt, String sessionId,
+                                            String additionalContext, AgentScope scope,
+                                            Path workingDirectoryOverride) {
         TraceContext previous = TraceContextHolder.current().orElse(null);
         TraceContext traceContext = ensureTraceContext(userId, sessionId);
         long requestStart = System.currentTimeMillis();
@@ -1255,7 +1273,9 @@ public class AgentEngine {
         // a global singleton field, which caused concurrent requests to overwrite
         // each other's mode.
         PermissionMode permissionMode = permissionChecker.getMode();
-        Path workingDir = Path.of(properties.getWorkingDirectory());
+        Path workingDir = workingDirectoryOverride != null
+                ? workingDirectoryOverride
+                : Path.of(properties.getWorkingDirectory());
         ToolExecutionContext context = new ToolExecutionContext(
                 session.id(), workingDir, permissionMode);
 

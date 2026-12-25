@@ -8,18 +8,21 @@ import org.mockito.ArgumentCaptor;
 import uct8086.ai.auth.entity.UserEntity;
 import uct8086.ai.auth.mapper.UserMapper;
 import uct8086.ai.common.model.TokenUsage;
+import uct8086.ai.coordinator.AgentScope;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.engine.AgentEngine;
 import uct8086.ai.core.engine.AgentLoopResult;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.TrialEvidence;
+import uct8086.ai.eval.service.EvalAccessService;
 import uct8086.ai.observability.TraceContext;
 import uct8086.ai.observability.TraceContextHolder;
 import uct8086.ai.observability.TraceEventEntity;
 import uct8086.ai.observability.TraceRecorder;
 
 import java.time.Instant;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -207,5 +210,50 @@ class AgentEngineEvalSolverTest {
         TrialExecution ex = solver.execute(c, new TrialContext("r", "case-f", 1, 7L, 5000, null));
         assertThat(ex.status()).isEqualTo(TrialExecution.Status.OK);
         verify(sessionManager).createSession(eq(7L), any());
+    }
+
+    @Test
+    void workspaceOverrideIsPassedToAgentEngineWhenContextHasWorkspace() {
+        EvalCase c = caseBuilder("case-w").turns("q").build();
+        Path workspace = Path.of("target", "test-eval-ws");
+        when(sessionManager.createSession(eq(7L), any())).thenReturn(
+                new SessionManager.ConversationSession("s", "n", Instant.now(), Instant.now(), 0));
+        when(traceRecorder.startTrace(isNull(), eq(7L), eq("s")))
+                .thenReturn(new TraceContext("t", 7L, "s", "sp"));
+        when(agentEngine.execute(eq(7L), eq("q"), eq("s"), isNull(), eq(AgentScope.MAIN), eq(workspace)))
+                .thenReturn(AgentLoopResult.success("a", 1, List.of(), new TokenUsage()));
+        when(traceRecorder.findByTraceId("t")).thenReturn(List.of());
+
+        TrialExecution ex = solver.execute(c,
+                new TrialContext("r", "case-w", 1, 7L, 5000, null, workspace));
+
+        assertThat(ex.status()).isEqualTo(TrialExecution.Status.OK);
+        verify(agentEngine).execute(eq(7L), eq("q"), eq("s"), isNull(),
+                eq(AgentScope.MAIN), eq(workspace));
+        verify(agentEngine, never()).execute(eq(7L), any(), eq("s"), isNull());
+    }
+
+    @Test
+    void usesEvalAccessServiceResolvedUserWhenAvailable() {
+        EvalAccessService access = mock(EvalAccessService.class);
+        when(access.resolveEvalUserId(7L)).thenReturn(99L);
+        AgentEngineEvalSolver withAccess = new AgentEngineEvalSolver(agentEngine, sessionManager,
+                traceRecorder, userMapper, properties, objectMapper, access);
+        EvalCase c = caseBuilder("case-a").turns("q").build();
+        when(sessionManager.createSession(eq(99L), any())).thenReturn(
+                new SessionManager.ConversationSession("s", "n", Instant.now(), Instant.now(), 0));
+        when(traceRecorder.startTrace(isNull(), eq(99L), eq("s")))
+                .thenReturn(new TraceContext("t", 99L, "s", "sp"));
+        when(agentEngine.execute(eq(99L), eq("q"), eq("s"), isNull()))
+                .thenReturn(AgentLoopResult.success("a", 1, List.of(), new TokenUsage()));
+        when(traceRecorder.findByTraceId("t")).thenReturn(List.of());
+
+        TrialExecution ex = withAccess.execute(c,
+                new TrialContext("r", "case-a", 1, 7L, 5000, null));
+
+        assertThat(ex.status()).isEqualTo(TrialExecution.Status.OK);
+        verify(access).resolveEvalUserId(7L);
+        verify(sessionManager).createSession(eq(99L), any());
+        verify(agentEngine).execute(eq(99L), eq("q"), eq("s"), isNull());
     }
 }

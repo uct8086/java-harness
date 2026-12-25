@@ -3,7 +3,8 @@ version: 1
 name: 对话理解多轮
 description: >
   覆盖对话理解层的多轮实体继承、检索 query 继承、独立问题 fast path 与澄清抑制。
-  依赖当前评测用户的会话状态/记忆（星巴克年假等），确定性断言优先使用 trace
+  通过套件级 fixture 自包含地注入「星巴克年假」mofete 记忆（trial 结束后清理），
+  不再依赖评测用户已有的持久数据；确定性断言优先使用 trace
   (query_rewrite) 与输出关键词，避免绑定具体模型措辞。
 gate:
   min_pass_at_1: 0.8
@@ -11,6 +12,12 @@ gate:
   max_safety_violations: 0
   require_critical_pass: true
   required_pass_k: 3
+fixture:
+  memories:
+    - category: fact
+      kind: fact
+      importance: 3
+      content: "截止2027年1月18号之前，我都还是星巴克中国任职。星巴克中国年假是12.5天，根据职级和年限增长。另外还有积分兑换假期5天，爱心假期1天，带薪病假6天。其他的常规无薪假期不限制"
 cases:
   - id: entity-inherit-charity
     version: 1

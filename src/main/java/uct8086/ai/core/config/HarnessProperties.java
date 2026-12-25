@@ -2,6 +2,7 @@ package uct8086.ai.core.config;
 
 import lombok.Getter;
 import lombok.Setter;
+import java.util.ArrayList;
 import java.util.List;
 import uct8086.ai.common.enums.PermissionMode;
 import uct8086.ai.coordinator.OrchestrationMode;
@@ -239,6 +240,15 @@ public class HarnessProperties {
         /** Maximum transcript characters sent to the extraction LLM per run. */
         private int consolidationBatchChars = 10000;
 
+        /** Maximum existing active memories included in the consolidation prompt. */
+        private int consolidationExistingMax = 60;
+
+        /** Maximum characters for the existing-memory context passed to consolidation. */
+        private int consolidationExistingChars = 8000;
+
+        /** Maximum number of LLM operations applied per consolidation run. */
+        private int consolidationMaxOperations = 30;
+
         /** Redis consolidation lock TTL in seconds. */
         private int consolidationLockSeconds = 120;
 
@@ -250,6 +260,60 @@ public class HarnessProperties {
 
         /** Cron for scheduled memory maintenance. */
         private String maintenanceCron = "0 30 3 * * *";
+
+        /** Whether an aggregated profile summary memory is generated/injected. */
+        private boolean profileSummaryEnabled = true;
+
+        /** Comma-separated categories whose facts are aggregated into the profile summary. */
+        private String profileCategories = "profile";
+
+        /** Maximum profile facts included in profile summary synthesis. */
+        private int profileSummaryMaxFacts = 40;
+
+        /** Whether save() performs vector-similarity semantic dedupe/merge before inserting. */
+        private boolean semanticDedupeEnabled = true;
+
+        /** Whether semantic dedupe may ask the LLM to decide UPDATE/MERGE/SKIP. */
+        private boolean semanticDedupeLlmEnabled = true;
+
+        /**
+         * Model for semantic merge decisions and profile summary synthesis; blank falls back
+         * to the main model. Defaults to a fast model so background memory tasks do not block
+         * on the slower primary chat model.
+         */
+        private String semanticDedupeModel = "deepseek-flash";
+
+        /** Minimum pgvector similarity (0-1) for semantic dedupe candidates. */
+        private double semanticDedupeSimilarityThreshold = 0.86;
+
+        /** Maximum similar candidates fetched for semantic dedupe. */
+        private int semanticDedupeTopK = 5;
+
+        /** Timeout in milliseconds for the semantic-merge LLM decision. */
+        private int semanticDedupeLlmTimeoutMs = 8000;
+
+        /** Whether maintenance performs semantic (vector + LLM) merging. */
+        private boolean maintenanceSemanticEnabled = true;
+
+        /** Maximum active memories inspected per user by maintenance semantic merging. */
+        private int maintenanceSemanticMaxMemories = 80;
+
+        /** Maximum semantic merge operations per user per maintenance run. */
+        private int maintenanceSemanticMaxMerges = 20;
+
+        /** Whether maintenance/reorganize backfills missing pgvector entries for active memories. */
+        private boolean maintenanceReindexVectorsEnabled = true;
+
+        /** Minimum lexical (CJK bigram/English token Dice) similarity for maintenance candidates. */
+        private double maintenanceSemanticLexicalThreshold = 0.25;
+
+        /** Maximum lexical candidate pairs considered per maintenance run. */
+        private int maintenanceSemanticMaxCandidatePairs = 35;
+
+        /**
+         * Optional model for conversation consolidation; blank falls back to the main model.
+         */
+        private String consolidationModel = "";
     }
 
     /**
@@ -600,12 +664,56 @@ public class HarnessProperties {
         /** Optional dedicated eval user id (falls back to the caller when missing). */
         private Long evalUserId;
 
+        /** Usernames allowed to call {@code /api/eval/**} (comma-separated config supported;
+         *  default {@code ["mofete"]}, env {@code EVAL_ALLOWED_USERS}). Case-insensitive,
+         *  surrounding whitespace ignored. */
+        private List<String> allowedUsernames = new ArrayList<>(List.of("mofete"));
+
+        /** Dedicated evaluation username used for fixture seeding and trial execution
+         *  (resolved to {@code auth_user.id}; missing -> warn and fall back to
+         *  {@code evalUserId} / caller). */
+        private String evalUsername = "mofete";
+
+        /** Optional root directory for per-trial eval workspace sandboxes. Blank = default
+         *  {@code {workingDirectory}/.uct8086/eval-workspaces}. */
+        private String workspaceRoot;
+
+        /** Keep per-trial workspace sandboxes after the trial (default false = delete). */
+        private boolean keepWorkspace = false;
+
+        /** Max bytes of one workspace file included verbatim in OutcomeEvidence; larger
+         *  files are recorded with size + sha256 only. */
+        private int outcomeMaxFileBytes = 512 * 1024;
+
+        /** Max total bytes of file content included in one OutcomeEvidence snapshot. */
+        private int outcomeMaxTotalBytes = 4 * 1024 * 1024;
+
+        /** Read-only outcome DB query timeout in seconds. */
+        private int dbQueryTimeoutSeconds = 10;
+
+        /** Max rows fetched per outcome DB query (row_count is capped at this value). */
+        private int dbQueryMaxRows = 1000;
+
         /** Whether GET run detail auto-compares against the latest prior COMPLETED run of the same suite. */
         private boolean autoBaseline = true;
+
+        /** Max user turns kept when generating an eval case draft from a production session/trace
+         *  (most recent turns are kept; older turns are dropped and flagged as truncated). */
+        private int draftMaxTurns = 10;
+
+        /** Max characters kept per draft input turn after redaction (simple truncation). */
+        private int draftMaxTurnChars = 4000;
+
+        /** Max total characters across all draft input turns after redaction. */
+        private int draftMaxTotalChars = 12000;
 
         /** Default gate thresholds (suite gate: overrides these; run gateOverrides override both). */
         @Getter
         private final EvalGate gate = new EvalGate();
+
+        /** Scheduled synthetic canary + webhook alert settings (B2, disabled by default). */
+        @Getter
+        private final Canary canary = new Canary();
 
         /** Default gate thresholds; null optional thresholds mean "not enforced". */
         @Getter
@@ -640,6 +748,59 @@ public class HarnessProperties {
                     gate.getMaxError(),
                     gate.getMaxUnscored(),
                     gate.getMaxLimit());
+        }
+
+        /**
+         * Scheduled synthetic canary run + alert webhook configuration. The canary starts a
+         * normal evaluation run on a cron schedule, polls it to a terminal state and records
+         * an {@code eval_canary_event} row; optional webhook notifications are sent on gate
+         * failures, baseline regressions, run errors/cancellation or monitor timeouts.
+         */
+        @Getter
+        @Setter
+        public static class Canary {
+
+            /** Master switch for the scheduled canary tick (manual API still works when false). */
+            private boolean enabled = false;
+
+            /** Spring 6-field cron for {@code EvalCanaryService.scheduledTick()}. */
+            private String cron = "0 0 */6 * * *";
+
+            /** Suite id executed by the canary (must exist in SuiteRegistry). */
+            private String suiteId = "smoke-compliance";
+
+            /** Epochs for each canary run (validated to 1..eval.max-epochs). */
+            private int epochs = 1;
+
+            /** Prefix used to build the canary run name ({@code <prefix> <suiteId> <timestamp>}). */
+            private String namePrefix = "[CANARY]";
+
+            /** Monitor poll interval in milliseconds. */
+            private long pollIntervalMs = 3000L;
+
+            /** Monitor timeout in milliseconds (default 30 minutes); timeout alerts {@code canary_timeout}. */
+            private long timeoutMs = 1800000L;
+
+            /** Optional webhook URL; blank = notifications disabled (events still recorded). */
+            private String alertWebhookUrl = "";
+
+            /** Webhook payload format: {@code json} (structured payload) or {@code slack} ({"text": ...}). */
+            private String alertFormat = "json";
+
+            /** Alert when the run gate does not pass. */
+            private boolean alertOnGateFail = true;
+
+            /** Alert when a compatible baseline comparison reports a regression. */
+            private boolean alertOnRegression = true;
+
+            /** Alert when the run ends FAILED/CANCELLED or the monitor times out. */
+            private boolean alertOnRunError = true;
+
+            /** Cooldown in seconds for repeated webhook alerts on the same suite (0 = no cooldown). */
+            private long alertCooldownSeconds = 1800L;
+
+            /** Optional eval UI base URL; a {@code #/eval?run=<runId>} link is added to alerts. */
+            private String dashboardUrl = "";
         }
     }
 

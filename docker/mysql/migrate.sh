@@ -10,6 +10,11 @@
 #   migration_add_knowledge_v2.sql (CREATE TABLE IF NOT EXISTS, idempotent) when missing.
 # - Trace table: harness_trace_event is created via migration_add_trace_v1.sql when missing.
 # - Eval tables: eval_run / eval_trial are created via migration_add_eval_v1.sql when missing.
+# - MCP config table: harness_mcp_server is created via migration_add_mcp_v1.sql when missing.
+# - Eval V2 seed: ROLE_EVAL + eval user mofete is ensured via migration_add_eval_v2.sql
+#   (idempotent INSERT ... ON DUPLICATE KEY UPDATE) when the user or role link is missing.
+# - Eval B1 custom cases: eval_custom_case is created via migration_add_eval_v3.sql when missing.
+# - Eval B2 canary events: eval_canary_event is created via migration_add_eval_v4.sql when missing.
 # ============================================================
 set -eu
 
@@ -50,6 +55,11 @@ column_exists() {
 table_exists() {
     table="$1"
     count=$(run_mysql -N -B -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='${MYSQL_DATABASE}' AND TABLE_NAME='${table}'" | tr -d '[:space:]')
+    [ "$count" = "1" ]
+}
+
+eval_seed_exists() {
+    count=$(run_mysql -N -B -e "SELECT COUNT(*) FROM \`${MYSQL_DATABASE}\`.\`auth_user\` u JOIN \`${MYSQL_DATABASE}\`.\`auth_user_role\` ur ON ur.user_id = u.id JOIN \`${MYSQL_DATABASE}\`.\`auth_role\` r ON r.id = ur.role_id WHERE u.username = 'mofete' AND r.name = 'ROLE_EVAL'" | tr -d '[:space:]')
     [ "$count" = "1" ]
 }
 
@@ -155,4 +165,52 @@ for table in eval_run eval_trial; do
     fi
 done
 
-echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables present)."
+# 7) MCP server config table (migration_add_mcp_v1.sql, idempotent CREATE TABLE IF NOT EXISTS)
+if ! table_exists harness_mcp_server; then
+    apply_migration migration_add_mcp_v1.sql
+else
+    echo "[migrate] skip migration_add_mcp_v1.sql (harness_mcp_server already exists)"
+fi
+
+if ! table_exists harness_mcp_server; then
+    echo "[migrate] ERROR: table 'harness_mcp_server' is still missing after migration" >&2
+    exit 1
+fi
+
+# 8) eval V2 seed: ROLE_EVAL + mofete user (migration_add_eval_v2.sql, idempotent seed)
+if ! eval_seed_exists; then
+    apply_migration migration_add_eval_v2.sql
+else
+    echo "[migrate] skip migration_add_eval_v2.sql (ROLE_EVAL / mofete already present)"
+fi
+
+if ! eval_seed_exists; then
+    echo "[migrate] ERROR: eval user 'mofete' with ROLE_EVAL is still missing after migration" >&2
+    exit 1
+fi
+
+# 9) eval B1 custom cases table (migration_add_eval_v3.sql, idempotent CREATE TABLE IF NOT EXISTS)
+if ! table_exists eval_custom_case; then
+    apply_migration migration_add_eval_v3.sql
+else
+    echo "[migrate] skip migration_add_eval_v3.sql (eval_custom_case already exists)"
+fi
+
+if ! table_exists eval_custom_case; then
+    echo "[migrate] ERROR: table 'eval_custom_case' is still missing after migration" >&2
+    exit 1
+fi
+
+# 10) eval B2 canary events table (migration_add_eval_v4.sql, idempotent CREATE TABLE IF NOT EXISTS)
+if ! table_exists eval_canary_event; then
+    apply_migration migration_add_eval_v4.sql
+else
+    echo "[migrate] skip migration_add_eval_v4.sql (eval_canary_event already exists)"
+fi
+
+if ! table_exists eval_canary_event; then
+    echo "[migrate] ERROR: table 'eval_canary_event' is still missing after migration" >&2
+    exit 1
+fi
+
+echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables + harness_mcp_server + eval_custom_case + eval_canary_event + ROLE_EVAL/mofete seed present)."

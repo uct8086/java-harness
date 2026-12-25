@@ -116,9 +116,9 @@ uct8086:
     # When enabled, only commands whose executable name (first token) is listed below
     # may run; the blacklist still applies to their arguments afterward.
     #   command-allowlist-enabled: true
-    #   command-allowlist: ls,cat,grep,head,tail,find,echo,pwd,python,python3,node,npm,git,mvn,java,curl,wget
+    #   command-allowlist: ls,cat,grep,head,tail,find,echo,pwd,which,python,python3,node,npm,git,mvn,java,curl,wget
     command-allowlist-enabled: true
-    command-allowlist: ls,cat,grep,head,tail,find,echo,pwd,python,python3,node,npm,git,mvn,java,curl,wget
+    command-allowlist: ls,cat,grep,head,tail,find,echo,pwd,which,python,python3,node,npm,git,mvn,java,curl,wget
 
     # Maximum agent loop iterations
     max-turns: 50
@@ -206,10 +206,39 @@ uct8086:
       consolidation-min-messages: 4
       consolidation-batch-size: 200
       consolidation-batch-chars: 10000
+      # Existing active memories shown to the consolidation LLM (profile summary first,
+      # then query-relevant, then verified/important/recent); bounded by count + chars.
+      consolidation-existing-max: 60
+      consolidation-existing-chars: 8000
+      # Maximum ADD/UPDATE/MERGE/SUPERSEDE/SKIP operations applied per run.
+      consolidation-max-operations: 30
       consolidation-lock-seconds: 120
       consolidation-cron: "0 0 * * * *"
       maintenance-enabled: true
       maintenance-cron: "0 30 3 * * *"
+      # Aggregated profile summary (category in profile-categories & kind=summary).
+      profile-summary-enabled: true
+      profile-categories: profile
+      profile-summary-max-facts: 40
+      # Semantic dedupe on save(): vector similarity recall + optional LLM merge decision.
+      semantic-dedupe-enabled: true
+      semantic-dedupe-llm-enabled: true
+      # Fast model for semantic merge decisions + profile summary synthesis (blank = main model).
+      semantic-dedupe-model: ${MEMORY_MERGE_MODEL:deepseek-flash}
+      # Optional model for consolidation; blank = main model.
+      consolidation-model: ${MEMORY_CONSOLIDATION_MODEL:}
+      semantic-dedupe-similarity-threshold: 0.86
+      semantic-dedupe-top-k: 5
+      semantic-dedupe-llm-timeout-ms: 8000
+      # Scheduled maintenance: vector + LLM semantic merge (in addition to exact hash dedupe).
+      maintenance-semantic-enabled: true
+      maintenance-semantic-max-memories: 80
+      maintenance-semantic-max-merges: 20
+      # Backfill missing pgvector entries for active memories before maintenance/reorganize.
+      maintenance-reindex-vectors-enabled: true
+      # Lexical candidate supplement (CJK bigram + English token Dice similarity).
+      maintenance-semantic-lexical-threshold: 0.25
+      maintenance-semantic-max-candidate-pairs: 35
 
     # ========== Skills (progressive disclosure + Skill Tree + retrieve/rerank) ==========
     skills:
@@ -366,8 +395,26 @@ uct8086:
       judge-max-retries: 1
       # Optional dedicated eval user id (blank = calling user; see docs/evaluation.md).
       # eval-user-id: ${EVAL_USER_ID:}
+      # A1 access isolation: only these usernames may call /api/eval/** (comma-separated).
+      allowed-usernames: ${EVAL_ALLOWED_USERS:mofete}
+      # Dedicated evaluation user used for fixtures + trial execution (resolved to auth_user.id).
+      eval-username: ${EVAL_USERNAME:mofete}
+      # A3 per-trial workspace sandbox (blank = {working-directory}/.uct8086/eval-workspaces).
+      # workspace-root: ${EVAL_WORKSPACE_ROOT:}
+      # Keep sandbox directories after each trial (default false = delete in finally).
+      keep-workspace: ${EVAL_KEEP_WORKSPACE:false}
+      # Outcome evidence content limits (larger files record size+sha256 only).
+      outcome-max-file-bytes: 524288
+      outcome-max-total-bytes: 4194304
+      # Read-only outcome DB query safety limits.
+      db-query-timeout-seconds: 10
+      db-query-max-rows: 1000
       # Auto-compare GET run detail against the latest prior COMPLETED run of the same suite.
       auto-baseline: true
+      # B1 production-failure backfill draft limits (redaction patterns live in EvalRedactor).
+      draft-max-turns: 10
+      draft-max-turn-chars: 4000
+      draft-max-total-chars: 12000
       gate:
         # Defaults; suite YAML `gate:` overrides these, run `gateOverrides` overrides both.
         # min-pass-at-1: 0.8
@@ -382,6 +429,33 @@ uct8086:
         # max-error: 0
         # max-unscored: 0
         # max-limit: 0
+      # B2 scheduled synthetic canary + webhook alerts (disabled by default).
+      canary:
+        # Enable the scheduled canary tick. Manual POST /api/eval/canary/run works regardless.
+        enabled: ${EVAL_CANARY_ENABLED:false}
+        # Spring 6-field cron (second minute hour day month weekday); default every 6 hours.
+        cron: "${EVAL_CANARY_CRON:0 0 */6 * * *}"
+        # Suite executed by the canary (must exist in SuiteRegistry).
+        suite-id: ${EVAL_CANARY_SUITE:smoke-compliance}
+        # Epochs per canary run (validated against eval.max-epochs).
+        epochs: ${EVAL_CANARY_EPOCHS:1}
+        # Run name prefix; final name is "<prefix> <suiteId> <UTC timestamp>".
+        name-prefix: "${EVAL_CANARY_NAME_PREFIX:[CANARY]}"
+        # Monitor polling interval and overall timeout (milliseconds).
+        poll-interval-ms: ${EVAL_CANARY_POLL_INTERVAL_MS:3000}
+        timeout-ms: ${EVAL_CANARY_TIMEOUT_MS:1800000}
+        # Webhook URL (blank = notifications disabled; events still recorded).
+        alert-webhook-url: ${EVAL_CANARY_WEBHOOK_URL:}
+        # Payload format: json (structured payload) or slack ({"text": "..."}).
+        alert-format: ${EVAL_CANARY_ALERT_FORMAT:json}
+        # Alert conditions.
+        alert-on-gate-fail: ${EVAL_CANARY_ALERT_ON_GATE_FAIL:true}
+        alert-on-regression: ${EVAL_CANARY_ALERT_ON_REGRESSION:true}
+        alert-on-run-error: ${EVAL_CANARY_ALERT_ON_RUN_ERROR:true}
+        # Cooldown seconds per suite for repeated webhook sends (events still recorded as COOLDOWN).
+        alert-cooldown-seconds: ${EVAL_CANARY_ALERT_COOLDOWN_SECONDS:1800}
+        # Optional eval UI base URL; appended with /#/eval?run=<runId> in alert payloads.
+        dashboard-url: ${EVAL_CANARY_DASHBOARD_URL:}
 
     # ========== Cost / Budget Alerting ==========
     # Enable cost alerting (WARN/ERROR logs when budget thresholds exceeded)

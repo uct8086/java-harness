@@ -1,0 +1,102 @@
+name: Eval Gate
+
+# Evaluation / release gate workflow (B2).
+#
+# Prerequisites:
+#   - A reachable, already-deployed java-harness backend (EVAL_BASE_URL, e.g. a
+#     self-hosted runner on the same network or a publicly reachable staging URL).
+#     Hosted GitHub runners cannot reach localhost; point EVAL_BASE_URL at a deployed URL
+#     or use a self-hosted runner.
+#   - Repository secret EVAL_PASSWORD (eval user password; change the default mofete123).
+#   - Optional secrets/vars: EVAL_USERNAME (default mofete), EVAL_BASE_URL.
+#
+# The job runs bash scripts/eval-gate.sh (curl + python3 are preinstalled on
+# ubuntu-latest), fails when the gate/regression/run fails, and always uploads the
+# eval-reports/ JSON artifact (including timeout/API-error reports when a run started).
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Evaluation suite id"
+        required: false
+        default: "conversation-understanding"
+        type: string
+      epochs:
+        description: "Epochs per case"
+        required: false
+        default: "3"
+        type: string
+      base_url:
+        description: "Backend API base URL (overrides EVAL_BASE_URL secret/var)"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      suite:
+        description: "Evaluation suite id"
+        required: false
+        default: "conversation-understanding"
+        type: string
+      epochs:
+        description: "Epochs per case"
+        required: false
+        default: "3"
+        type: string
+      base_url:
+        description: "Backend API base URL (overrides EVAL_BASE_URL secret/var)"
+        required: false
+        default: ""
+        type: string
+    secrets:
+      EVAL_USERNAME:
+        description: "Evaluation username (default mofete)"
+        required: false
+      EVAL_PASSWORD:
+        description: "Evaluation user password (required)"
+        required: true
+      EVAL_BASE_URL:
+        description: "Backend API base URL reachable from the runner"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  eval-gate:
+    name: Evaluation gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run evaluation gate
+        env:
+          EVAL_BASE_URL: "${{ inputs.base_url || secrets.EVAL_BASE_URL || vars.EVAL_BASE_URL || 'http://localhost:9081/api' }}"
+          EVAL_USERNAME: "${{ secrets.EVAL_USERNAME || vars.EVAL_USERNAME || 'mofete' }}"
+          EVAL_PASSWORD: "${{ secrets.EVAL_PASSWORD }}"
+        run: |
+          if [ -z "${EVAL_PASSWORD:-}" ]; then
+            echo "::error::Set the EVAL_PASSWORD secret (evaluation user password) before running the eval gate"
+            exit 1
+          fi
+          bash scripts/eval-gate.sh \
+            --base-url "$EVAL_BASE_URL" \
+            --username "$EVAL_USERNAME" \
+            --suite "${{ inputs.suite }}" \
+            --epochs "${{ inputs.epochs }}" \
+            --timeout-seconds 1800
+
+      - name: Upload eval reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-reports
+          path: eval-reports/
+          if-no-files-found: warn
+          retention-days: 30

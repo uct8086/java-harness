@@ -35,6 +35,13 @@ public class RunManifestBuilder {
     public RunManifest build(EvalSuite suite, List<EvalCase> selectedCases, int epochs,
                              int plannedTrials, GateConfig gate, Long createdBy,
                              Instant startedAt, List<GraderDescriptor> graders) {
+        return build(suite, selectedCases, epochs, plannedTrials, gate, createdBy, createdBy,
+                startedAt, graders);
+    }
+
+    public RunManifest build(EvalSuite suite, List<EvalCase> selectedCases, int epochs,
+                             int plannedTrials, GateConfig gate, Long createdBy,
+                             Long evalUserId, Instant startedAt, List<GraderDescriptor> graders) {
         String agentModel = resolveAgentModel();
         String judgeModel = resolveJudgeModel(agentModel);
         Map<String, Object> snapshot = configSnapshot(judgeModel);
@@ -59,6 +66,7 @@ public class RunManifestBuilder {
                 properties.getEval().getTrialTimeoutMs(),
                 properties.getMaxTurns(),
                 createdBy,
+                evalUserId != null ? evalUserId : createdBy,
                 startedAt,
                 null,
                 gate,
@@ -136,6 +144,11 @@ public class RunManifestBuilder {
         evalSnap.put("bootstrapSeed", eval.getBootstrapSeed());
         evalSnap.put("autoBaseline", eval.isAutoBaseline());
         evalSnap.put("suiteDir", eval.getSuiteDir());
+        evalSnap.put("evalUsername", eval.getEvalUsername());
+        evalSnap.put("allowedUsernames", eval.getAllowedUsernames());
+        evalSnap.put("keepWorkspace", eval.isKeepWorkspace());
+        evalSnap.put("outcomeMaxFileBytes", eval.getOutcomeMaxFileBytes());
+        evalSnap.put("outcomeMaxTotalBytes", eval.getOutcomeMaxTotalBytes());
         // Deliberately no API keys/tokens/passwords.
         root.put("eval", evalSnap);
         root.put("orchestrationMode", properties.getOrchestration().getMode().name());

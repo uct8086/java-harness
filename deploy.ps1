@@ -1,5 +1,4 @@
 #!/usr/bin/env pwsh
-#requires -Version 5.1
 <#
 .SYNOPSIS
 One-click deploy for java-harness (Docker Compose): checks, builds, starts and waits for health.
@@ -17,17 +16,53 @@ Timeout (seconds) for waiting until all services are healthy. Default: 300.
 .PARAMETER BundledMysql
 Use the optional bundled MySQL container (mysql + mysql-migrate) via
 docker-compose.bundled-mysql.yml instead of a host MySQL at host.docker.internal:3306.
+
+.PARAMETER EvalGate
+After all health checks pass, run scripts/eval-gate.ps1 (default off). A failed or
+timed-out gate fails the deploy with exit code 1. Credentials come from the
+EVAL_USERNAME / EVAL_PASSWORD environment variables (or .env) with eval-gate defaults.
+
+.PARAMETER EvalSuite
+Eval gate suite id. Default: conversation-understanding.
+
+.PARAMETER EvalEpochs
+Eval gate epochs per case. Default: 3.
+
+.PARAMETER EvalBaseUrl
+Eval gate API base URL. Default: $env:EVAL_BASE_URL or http://localhost:9081/api.
+
+.PARAMETER EvalIgnoreRegression
+Do not fail the deploy on baseline regression (gate failure still fails).
+
+.PARAMETER EvalTimeoutSeconds
+Eval gate overall timeout in seconds. Default: 1800.
+
+.PARAMETER EvalReportDir
+Directory for eval gate JSON reports. Default: eval-reports.
 #>
+#requires -Version 5.1
 [CmdletBinding()]
 param(
     [switch]$NoBuild,
     [int]$TimeoutSeconds = 300,
-    [switch]$BundledMysql
+    [switch]$BundledMysql,
+    [switch]$EvalGate,
+    [string]$EvalSuite = 'conversation-understanding',
+    [int]$EvalEpochs = 3,
+    [string]$EvalBaseUrl = '',
+    [switch]$EvalIgnoreRegression,
+    [int]$EvalTimeoutSeconds = 1800,
+    [string]$EvalReportDir = 'eval-reports'
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
+
+if ([string]::IsNullOrWhiteSpace($EvalBaseUrl)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:EVAL_BASE_URL)) { $EvalBaseUrl = $env:EVAL_BASE_URL }
+    else { $EvalBaseUrl = 'http://localhost:9081/api' }
+}
 
 function Write-Info([string]$Message) {
     Write-Host "[deploy] $Message"
@@ -267,6 +302,50 @@ while ($true) {
         $lastReport = Get-Date
     }
     Start-Sleep -Seconds 3
+}
+
+# ---------- 6.5 Optional evaluation gate (after health, before success summary) ----------
+if ($EvalGate) {
+    $gateScript = Join-Path $Root 'scripts/eval-gate.ps1'
+    if (-not (Test-Path -LiteralPath $gateScript)) {
+        Fail "scripts/eval-gate.ps1 not found in $Root"
+    }
+    $evalUsername = $env:EVAL_USERNAME
+    if ([string]::IsNullOrWhiteSpace($evalUsername)) { $evalUsername = Get-EnvValue $envText 'EVAL_USERNAME' }
+    $evalPassword = $env:EVAL_PASSWORD
+    if ([string]::IsNullOrWhiteSpace($evalPassword)) { $evalPassword = Get-EnvValue $envText 'EVAL_PASSWORD' }
+    if (-not [string]::IsNullOrWhiteSpace($evalUsername)) { $env:EVAL_USERNAME = $evalUsername.Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($evalPassword)) { $env:EVAL_PASSWORD = $evalPassword.Trim() }
+
+    $hostExe = $null
+    try { $hostExe = (Get-Process -Id $PID).Path } catch { }
+    if ([string]::IsNullOrWhiteSpace($hostExe)) {
+        if ($PSVersionTable.PSVersion.Major -lt 6) { $hostExe = Join-Path $PSHOME 'powershell.exe' }
+        else { $hostExe = Join-Path $PSHOME 'pwsh' }
+    }
+    if (-not (Test-Path -LiteralPath $hostExe)) {
+        Fail "cannot locate PowerShell executable to run the evaluation gate"
+    }
+    $gateArgs = @('-NoProfile')
+    if ($PSVersionTable.PSVersion.Major -lt 6 -or $env:OS -eq 'Windows_NT') {
+        $gateArgs += @('-ExecutionPolicy', 'Bypass')
+    }
+    $gateArgs += @(
+        '-File', $gateScript,
+        '-BaseUrl', $EvalBaseUrl,
+        '-Suite', $EvalSuite,
+        '-Epochs', [string]$EvalEpochs,
+        '-TimeoutSeconds', [string]$EvalTimeoutSeconds,
+        '-ReportDir', $EvalReportDir
+    )
+    if ($EvalIgnoreRegression) { $gateArgs += '-IgnoreRegression' }
+    Write-Info "Running evaluation gate (suite $EvalSuite, epochs $EvalEpochs)..."
+    & $hostExe @gateArgs
+    $gateExit = $LASTEXITCODE
+    if ($gateExit -ne 0) {
+        Fail ("eval gate failed (exit {0})" -f $gateExit)
+    }
+    Write-Info "Evaluation gate passed."
 }
 
 # ---------- 7. Summary ----------

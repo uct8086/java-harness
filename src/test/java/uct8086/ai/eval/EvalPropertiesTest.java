@@ -28,6 +28,14 @@ class EvalPropertiesTest {
         assertThat(eval.getJudgePassThreshold()).isEqualTo(0.6);
         assertThat(eval.getJudgeMaxRetries()).isEqualTo(1);
         assertThat(eval.getEvalUserId()).isNull();
+        assertThat(eval.getAllowedUsernames()).containsExactly("mofete");
+        assertThat(eval.getEvalUsername()).isEqualTo("mofete");
+        assertThat(eval.getWorkspaceRoot()).isNull();
+        assertThat(eval.isKeepWorkspace()).isFalse();
+        assertThat(eval.getOutcomeMaxFileBytes()).isEqualTo(512 * 1024);
+        assertThat(eval.getOutcomeMaxTotalBytes()).isEqualTo(4 * 1024 * 1024);
+        assertThat(eval.getDbQueryTimeoutSeconds()).isEqualTo(10);
+        assertThat(eval.getDbQueryMaxRows()).isEqualTo(1000);
         assertThat(eval.isAutoBaseline()).isTrue();
         assertThat(eval.getGate().getMinPassAt1()).isNull();
         assertThat(eval.getGate().getMinCoverage()).isEqualTo(1.0);
@@ -41,6 +49,21 @@ class EvalPropertiesTest {
         assertThat(eval.getGate().getMaxError()).isNull();
         assertThat(eval.getGate().getMaxUnscored()).isNull();
         assertThat(eval.getGate().getMaxLimit()).isNull();
+        HarnessProperties.Eval.Canary canary = eval.getCanary();
+        assertThat(canary.isEnabled()).isFalse();
+        assertThat(canary.getCron()).isEqualTo("0 0 */6 * * *");
+        assertThat(canary.getSuiteId()).isEqualTo("smoke-compliance");
+        assertThat(canary.getEpochs()).isEqualTo(1);
+        assertThat(canary.getNamePrefix()).isEqualTo("[CANARY]");
+        assertThat(canary.getPollIntervalMs()).isEqualTo(3000L);
+        assertThat(canary.getTimeoutMs()).isEqualTo(1800000L);
+        assertThat(canary.getAlertWebhookUrl()).isEmpty();
+        assertThat(canary.getAlertFormat()).isEqualTo("json");
+        assertThat(canary.isAlertOnGateFail()).isTrue();
+        assertThat(canary.isAlertOnRegression()).isTrue();
+        assertThat(canary.isAlertOnRunError()).isTrue();
+        assertThat(canary.getAlertCooldownSeconds()).isEqualTo(1800L);
+        assertThat(canary.getDashboardUrl()).isEmpty();
     }
 
     @Test
@@ -61,6 +84,14 @@ class EvalPropertiesTest {
                 .withProperty("uct8086.ai.eval.judge-pass-threshold", "0.75")
                 .withProperty("uct8086.ai.eval.judge-max-retries", "2")
                 .withProperty("uct8086.ai.eval.eval-user-id", "99")
+                .withProperty("uct8086.ai.eval.allowed-usernames", "mofete, eval-bot")
+                .withProperty("uct8086.ai.eval.eval-username", "eval-bot")
+                .withProperty("uct8086.ai.eval.workspace-root", "/tmp/eval-ws")
+                .withProperty("uct8086.ai.eval.keep-workspace", "true")
+                .withProperty("uct8086.ai.eval.outcome-max-file-bytes", "1024")
+                .withProperty("uct8086.ai.eval.outcome-max-total-bytes", "2048")
+                .withProperty("uct8086.ai.eval.db-query-timeout-seconds", "3")
+                .withProperty("uct8086.ai.eval.db-query-max-rows", "50")
                 .withProperty("uct8086.ai.eval.auto-baseline", "false")
                 .withProperty("uct8086.ai.eval.gate.min-pass-at-1", "0.85")
                 .withProperty("uct8086.ai.eval.gate.min-coverage", "0.9")
@@ -73,7 +104,21 @@ class EvalPropertiesTest {
                 .withProperty("uct8086.ai.eval.gate.required-pass-k", "5")
                 .withProperty("uct8086.ai.eval.gate.max-error", "1")
                 .withProperty("uct8086.ai.eval.gate.max-unscored", "2")
-                .withProperty("uct8086.ai.eval.gate.max-limit", "3");
+                .withProperty("uct8086.ai.eval.gate.max-limit", "3")
+                .withProperty("uct8086.ai.eval.canary.enabled", "true")
+                .withProperty("uct8086.ai.eval.canary.cron", "0 15 * * * *")
+                .withProperty("uct8086.ai.eval.canary.suite-id", "conversation-understanding")
+                .withProperty("uct8086.ai.eval.canary.epochs", "2")
+                .withProperty("uct8086.ai.eval.canary.name-prefix", "[CANARY-TEST]")
+                .withProperty("uct8086.ai.eval.canary.poll-interval-ms", "1500")
+                .withProperty("uct8086.ai.eval.canary.timeout-ms", "60000")
+                .withProperty("uct8086.ai.eval.canary.alert-webhook-url", "https://hooks.example.test/eval")
+                .withProperty("uct8086.ai.eval.canary.alert-format", "slack")
+                .withProperty("uct8086.ai.eval.canary.alert-on-gate-fail", "false")
+                .withProperty("uct8086.ai.eval.canary.alert-on-regression", "false")
+                .withProperty("uct8086.ai.eval.canary.alert-on-run-error", "false")
+                .withProperty("uct8086.ai.eval.canary.alert-cooldown-seconds", "600")
+                .withProperty("uct8086.ai.eval.canary.dashboard-url", "https://eval.example.test");
         Binder binder = Binder.get(env);
         HarnessProperties bound = binder.bind("uct8086.ai", Bindable.of(HarnessProperties.class)).get();
         HarnessProperties.Eval eval = bound.getEval();
@@ -92,6 +137,14 @@ class EvalPropertiesTest {
         assertThat(eval.getJudgePassThreshold()).isEqualTo(0.75);
         assertThat(eval.getJudgeMaxRetries()).isEqualTo(2);
         assertThat(eval.getEvalUserId()).isEqualTo(99L);
+        assertThat(eval.getAllowedUsernames()).containsExactly("mofete", "eval-bot");
+        assertThat(eval.getEvalUsername()).isEqualTo("eval-bot");
+        assertThat(eval.getWorkspaceRoot()).isEqualTo("/tmp/eval-ws");
+        assertThat(eval.isKeepWorkspace()).isTrue();
+        assertThat(eval.getOutcomeMaxFileBytes()).isEqualTo(1024);
+        assertThat(eval.getOutcomeMaxTotalBytes()).isEqualTo(2048);
+        assertThat(eval.getDbQueryTimeoutSeconds()).isEqualTo(3);
+        assertThat(eval.getDbQueryMaxRows()).isEqualTo(50);
         assertThat(eval.isAutoBaseline()).isFalse();
         assertThat(eval.getGate().getMinPassAt1()).isEqualTo(0.85);
         assertThat(eval.getGate().getMinCoverage()).isEqualTo(0.9);
@@ -105,5 +158,20 @@ class EvalPropertiesTest {
         assertThat(eval.getGate().getMaxError()).isEqualTo(1);
         assertThat(eval.getGate().getMaxUnscored()).isEqualTo(2);
         assertThat(eval.getGate().getMaxLimit()).isEqualTo(3);
+        HarnessProperties.Eval.Canary canary = eval.getCanary();
+        assertThat(canary.isEnabled()).isTrue();
+        assertThat(canary.getCron()).isEqualTo("0 15 * * * *");
+        assertThat(canary.getSuiteId()).isEqualTo("conversation-understanding");
+        assertThat(canary.getEpochs()).isEqualTo(2);
+        assertThat(canary.getNamePrefix()).isEqualTo("[CANARY-TEST]");
+        assertThat(canary.getPollIntervalMs()).isEqualTo(1500L);
+        assertThat(canary.getTimeoutMs()).isEqualTo(60000L);
+        assertThat(canary.getAlertWebhookUrl()).isEqualTo("https://hooks.example.test/eval");
+        assertThat(canary.getAlertFormat()).isEqualTo("slack");
+        assertThat(canary.isAlertOnGateFail()).isFalse();
+        assertThat(canary.isAlertOnRegression()).isFalse();
+        assertThat(canary.isAlertOnRunError()).isFalse();
+        assertThat(canary.getAlertCooldownSeconds()).isEqualTo(600L);
+        assertThat(canary.getDashboardUrl()).isEqualTo("https://eval.example.test");
     }
 }

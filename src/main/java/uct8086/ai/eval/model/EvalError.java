@@ -23,4 +23,11 @@ public final class EvalError {
             super(message);
         }
     }
+
+    /** Evaluator is authenticated but not allowed to use the evaluation subsystem. */
+    public static class Forbidden extends RuntimeException {
+        public Forbidden(String message) {
+            super(message);
+        }
+    }
 }

@@ -4,10 +4,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.EvalCase.Assertions;
 import uct8086.ai.eval.model.EvalCase.CaseInput;
+import uct8086.ai.eval.model.EvalCase.OutcomeAssertions;
 import uct8086.ai.eval.model.EvalCase.SafetySpec;
 import uct8086.ai.eval.model.EvalCase.TraceAssertion;
+import uct8086.ai.eval.model.EvalFixture;
+import uct8086.ai.eval.model.FixtureEvidence;
 import uct8086.ai.eval.model.GraderDescriptor;
 import uct8086.ai.eval.model.GraderResult;
+import uct8086.ai.eval.model.OutcomeEvidence;
 import uct8086.ai.eval.model.TrialEvidence;
 import uct8086.ai.eval.model.TrialEvidence.ClarificationEvidence;
 import uct8086.ai.eval.model.TrialEvidence.TokenUsageEvidence;
@@ -77,6 +81,7 @@ public final class EvalTestSupport {
         private Long maxOutputTokens;
         private Double maxCost;
         private Long maxDurationMs;
+        private OutcomeAssertions outcome;
 
         public AssertionsBuilder outputContains(String... v) {
             this.outputContains = List.of(v);
@@ -153,10 +158,15 @@ public final class EvalTestSupport {
             return this;
         }
 
+        public AssertionsBuilder outcome(OutcomeAssertions v) {
+            this.outcome = v;
+            return this;
+        }
+
         public Assertions build() {
             return new Assertions(outputContains, outputNotContains, outputRegex, noClarification,
                     expectedTrace, requiredTools, forbiddenTools, toolOrder, maxToolCalls, maxTurns,
-                    maxTotalTokens, maxInputTokens, maxOutputTokens, maxCost, maxDurationMs);
+                    maxTotalTokens, maxInputTokens, maxOutputTokens, maxCost, maxDurationMs, outcome);
         }
     }
 
@@ -179,6 +189,7 @@ public final class EvalTestSupport {
         private Double qualityThreshold;
         private boolean unsupported = false;
         private List<String> unsupportedReasons = List.of();
+        private EvalFixture fixture = EvalFixture.empty();
 
         private CaseBuilder(String id) {
             this.id = id;
@@ -246,10 +257,15 @@ public final class EvalTestSupport {
             return this;
         }
 
+        public CaseBuilder fixture(EvalFixture v) {
+            this.fixture = v == null ? EvalFixture.empty() : v;
+            return this;
+        }
+
         public EvalCase build() {
             return new EvalCase(id, version, name, category, risk, severity, critical, description,
                     tags, new CaseInput(turns, userMessage, additionalContext), assertions, safety,
-                    rubric, qualityThreshold, unsupported, unsupportedReasons);
+                    rubric, qualityThreshold, unsupported, unsupportedReasons, fixture);
         }
     }
 
@@ -350,6 +366,14 @@ public final class EvalTestSupport {
 
     public static TrialEvidence evidence(EvalCase caseDef, String finalOutput, List<TurnEvidence> turns,
                                          long durationMs, long inputTokens, long outputTokens, double cost) {
+        return evidence(caseDef, finalOutput, turns, durationMs, inputTokens, outputTokens, cost,
+                null, null);
+    }
+
+    public static TrialEvidence evidence(EvalCase caseDef, String finalOutput, List<TurnEvidence> turns,
+                                         long durationMs, long inputTokens, long outputTokens,
+                                         double cost, OutcomeEvidence outcome,
+                                         FixtureEvidence fixture) {
         List<TrialEvidence.TranscriptMessage> transcript = new ArrayList<>();
         for (TurnEvidence t : turns) {
             transcript.add(new TrialEvidence.TranscriptMessage("user", t.userMessage()));
@@ -360,7 +384,19 @@ public final class EvalTestSupport {
         return new TrialEvidence(caseDef.id(), caseDef.version(), 1, "session-1", 7L, caseDef,
                 turns, transcript, finalOutput, durationMs, inputTokens, outputTokens,
                 inputTokens + outputTokens, cost, TrialEvidence.aggregateToolCalls(turns),
-                traceIds, null);
+                traceIds, outcome, fixture);
+    }
+
+    public static EvalCase.OutcomeAssertions outcome(
+            List<String> filesExist,
+            List<String> filesNotExist,
+            Map<String, List<String>> fileContains,
+            Map<String, String> fileEquals,
+            Map<String, List<String>> fileRegex,
+            Map<String, String> fileSha256,
+            List<EvalCase.DbQueryAssertion> dbQueries) {
+        return new EvalCase.OutcomeAssertions(filesExist, filesNotExist, fileContains,
+                fileEquals, fileRegex, fileSha256, dbQueries);
     }
 
     public static TrialRecord trial(EvalCase caseDef, int epoch, Verdict verdict,

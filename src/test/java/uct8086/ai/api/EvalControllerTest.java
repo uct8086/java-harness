@@ -100,7 +100,7 @@ class EvalControllerTest {
                 "abcdef", true, List.of(), "classpath:smoke-compliance.yaml");
         when(service.listSuites()).thenReturn(List.of(new EvalApiModels.SuiteSummary(
                 "smoke-compliance", "Smoke", 1, "desc", 1, List.of("test"), List.of("medium"),
-                "abcdef", true, List.of(), "classpath:smoke-compliance.yaml")));
+                "abcdef", true, List.of(), "classpath:smoke-compliance.yaml", 0, List.of())));
         when(service.getSuite("smoke-compliance")).thenReturn(EvalApiModels.SuiteDetail.from(suite));
         when(service.getSuite("missing")).thenThrow(new EvalError.NotFound("suite not found: missing"));
 

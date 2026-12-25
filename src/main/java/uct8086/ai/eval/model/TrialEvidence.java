@@ -12,8 +12,9 @@ import java.util.Map;
 /**
  * Immutable per-trial evidence snapshot (the input to deterministic scorers and to
  * offline rescoring). Four evidence categories are represented: Trace events,
- * Final Output, Operational Metrics and a reserved {@code outcome} slot (always null
- * in V1 — business Outcome collection is not implemented).
+ * Final Output, Operational Metrics and Outcome (workspace file final state + read-only
+ * DB query results; null when the case declares no {@code assertions.outcome}).
+ * {@code fixture} records fixture seed/cleanup audit when a case/suite declares fixtures.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record TrialEvidence(
@@ -33,13 +34,26 @@ public record TrialEvidence(
         double cost,
         List<ToolCallEvidence> toolCalls,
         List<String> traceIds,
-        Object outcome
+        OutcomeEvidence outcome,
+        FixtureEvidence fixture
 ) {
     public TrialEvidence {
         turns = turns == null ? List.of() : List.copyOf(turns);
         transcript = transcript == null ? List.of() : List.copyOf(transcript);
         toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
         traceIds = traceIds == null ? List.of() : List.copyOf(traceIds);
+    }
+
+    /** Backward-compatible constructor (pre-fixture evidence): fixture=null. */
+    public TrialEvidence(String caseId, int caseVersion, int epoch, String sessionId, Long userId,
+                         EvalCase evalCase, List<TurnEvidence> turns,
+                         List<TranscriptMessage> transcript, String finalOutput,
+                         long totalDurationMs, long inputTokens, long outputTokens,
+                         long totalTokens, double cost, List<ToolCallEvidence> toolCalls,
+                         List<String> traceIds, OutcomeEvidence outcome) {
+        this(caseId, caseVersion, epoch, sessionId, userId, evalCase, turns, transcript,
+                finalOutput, totalDurationMs, inputTokens, outputTokens, totalTokens, cost,
+                toolCalls, traceIds, outcome, null);
     }
 
     public boolean hasUnsupportedOutcome() {

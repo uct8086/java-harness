@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.eval.model.EvalCase;
+import uct8086.ai.eval.model.EvalFixture;
 import uct8086.ai.eval.model.EvalSuite;
 
 import java.nio.charset.StandardCharsets;
@@ -221,6 +222,179 @@ class SuiteYamlLoaderTest {
         assertThat(c.unsupportedReasons()).anyMatch(r -> r.contains("expected_outcome"));
         assertThat(c.unsupportedReasons()).anyMatch(r -> r.contains("forbidden_outcome"));
         assertThat(c.unsupportedReasons()).anyMatch(r -> r.contains("workspace_result"));
+    }
+
+    @Test
+    void fixtureParsesSnakeCaseAndMergesSuiteDefaultsWithCaseOverrides() {
+        String yaml = """
+                id: fixture-suite
+                version: 1
+                fixture:
+                  memories:
+                    - {category: fact, content: "星巴克年假 12.5 天", kind: fact, importance: 3}
+                  knowledge:
+                    - {title: "假期制度", content: "年假 12.5 天", collection: hr}
+                  mcp_servers:
+                    - {name: "eval-stub", type: streamable-http, url: "http://host.docker.internal:9083/mcp"}
+                  workspace_files:
+                    "input/a.txt": "from-suite"
+                    "input/common_file.txt": "suite-value"
+                cases:
+                  - id: c1
+                    version: 1
+                    input: {user_message: "q"}
+                    fixture:
+                      memories:
+                        - {category: rule, content: "case memory"}
+                      knowledge:
+                        - {title: "case doc", content: "case knowledge", visibility: private}
+                      mcp_servers:
+                        - {name: "case-stub", url: "http://localhost:9999/mcp"}
+                      workspace_files:
+                        "input/common_file.txt": "case-value"
+                        "input/case_file.txt": "case-only"
+                    assertions:
+                      output_contains: ["OK"]
+                """;
+        EvalSuite suite = loader.parse(yaml, "fixture.yaml", "fixture");
+        assertThat(suite.valid()).isTrue();
+        assertThat(suite.errors()).isEmpty();
+        assertThat(suite.fixture().memories()).hasSize(1);
+        assertThat(suite.fixture().workspaceFiles()).containsEntry("input/common_file.txt", "suite-value");
+
+        EvalCase c = suite.cases().get(0);
+        EvalFixture effective = c.fixture();
+        assertThat(effective.memories()).hasSize(2)
+                .extracting(EvalFixture.MemoryFixture::content)
+                .containsExactly("星巴克年假 12.5 天", "case memory");
+        assertThat(effective.memories().get(0).importance()).isEqualTo(3);
+        assertThat(effective.knowledge()).hasSize(2);
+        assertThat(effective.knowledge().get(1).visibility()).isEqualTo("private");
+        assertThat(effective.mcpServers()).hasSize(2);
+        assertThat(effective.mcpServers().get(0).type()).isEqualTo("streamable-http");
+        assertThat(effective.workspaceFiles())
+                .containsEntry("input/a.txt", "from-suite")
+                .containsEntry("input/common_file.txt", "case-value")
+                .containsEntry("input/case_file.txt", "case-only");
+    }
+
+    @Test
+    void defaultConversationSuiteHasSelfContainedStarbucksMemoryFixture() throws Exception {
+        EvalSuite suite = loader.parse(resource("eval/suites/conversation-understanding.yaml"),
+                "test", "fallback");
+        assertThat(suite.valid()).isTrue();
+        assertThat(suite.fixture().memories()).hasSize(1);
+        EvalFixture.MemoryFixture memory = suite.fixture().memories().get(0);
+        assertThat(memory.category()).isEqualTo("fact");
+        assertThat(memory.kind()).isEqualTo("fact");
+        assertThat(memory.importance()).isEqualTo(3);
+        assertThat(memory.content()).contains("星巴克中国年假是12.5天")
+                .contains("截止2027年1月18号之前");
+        assertThat(suite.cases()).allSatisfy(c ->
+                assertThat(c.fixture().memories()).hasSize(1));
+    }
+
+    @Test
+    void outcomeAssertionsParseAndCountAsExecutable() {
+        String yaml = """
+                id: outcome-p1
+                version: 1
+                cases:
+                  - id: write-report
+                    version: 1
+                    input: {user_message: "写报告到 out/report.md"}
+                    assertions:
+                      outcome:
+                        files_exist: ["out/report.md"]
+                        files_not_exist: ["tmp/dirty.txt"]
+                        file_contains:
+                          "out/report.md": ["结论", "12.5"]
+                        file_equals:
+                          "out/exact.txt": "exact content"
+                        file_regex:
+                          "out/result.json": ["\\"status\\"\\\\s*:\\\\s*\\"ok\\""]
+                        file_sha256:
+                          "out/report.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        db_queries:
+                          - name: session-created
+                            sql: "SELECT COUNT(*) FROM harness_session WHERE user_id = 3"
+                            expected: 1
+                          - name: rows
+                            sql: "SELECT id FROM harness_session"
+                            mode: row_count
+                            expected: 2
+                """;
+        EvalSuite suite = loader.parse(yaml, "outcome.yaml", "outcome");
+        assertThat(suite.valid()).isTrue();
+        assertThat(suite.errors()).isEmpty();
+        EvalCase c = suite.cases().get(0);
+        assertThat(c.unsupported()).isFalse();
+        EvalCase.OutcomeAssertions o = c.assertions().outcome();
+        assertThat(c.assertions().hasOutcomeRules()).isTrue();
+        assertThat(o.filesExist()).containsExactly("out/report.md");
+        assertThat(o.filesNotExist()).containsExactly("tmp/dirty.txt");
+        assertThat(o.fileContains().get("out/report.md")).containsExactly("结论", "12.5");
+        assertThat(o.fileEquals()).containsEntry("out/exact.txt", "exact content");
+        assertThat(o.fileRegex()).containsKey("out/result.json");
+        assertThat(o.fileSha256()).containsKey("out/report.md");
+        assertThat(o.dbQueries()).hasSize(2);
+        assertThat(o.dbQueries().get(0).mode()).isEqualTo("scalar");
+        assertThat(o.dbQueries().get(0).expected()).isEqualTo(1);
+        assertThat(o.dbQueries().get(1).mode()).isEqualTo("row_count");
+    }
+
+    @Test
+    void outcomeOnlyCaseIsExecutableAndInvalidFixtureOutcomeConfigIsRejected() {
+        String outcomeOnly = """
+                id: only-outcome
+                version: 1
+                cases:
+                  - id: c1
+                    version: 1
+                    input: {user_message: "q"}
+                    assertions:
+                      outcome:
+                        files_exist: ["out/report.md"]
+                """;
+        assertThat(loader.parse(outcomeOnly, "o.yaml", "o").valid()).isTrue();
+
+        String unsafePath = """
+                id: bad-fixture
+                version: 1
+                fixture:
+                  workspace_files:
+                    "../escape.txt": "x"
+                cases:
+                  - id: c1
+                    version: 1
+                    input: {user_message: "q"}
+                    assertions: {output_contains: ["OK"]}
+                """;
+        EvalSuite badFixture = loader.parse(unsafePath, "bad.yaml", "bad");
+        assertThat(badFixture.valid()).isFalse();
+        assertThat(badFixture.errors()).anyMatch(e -> e.contains("workspace_files")
+                && e.contains("relative path"));
+
+        String badOutcome = """
+                id: bad-outcome
+                version: 1
+                cases:
+                  - id: c1
+                    version: 1
+                    input: {user_message: "q"}
+                    assertions:
+                      outcome:
+                        files_exist: ["/abs/report.md"]
+                        db_queries:
+                          - {name: q1, sql: "SELECT 1", expected: 1, mode: weird}
+                          - {name: q2, sql: ""}
+                """;
+        EvalSuite bad = loader.parse(badOutcome, "bad.yaml", "bad");
+        assertThat(bad.valid()).isFalse();
+        assertThat(bad.errors()).anyMatch(e -> e.contains("relative path"));
+        assertThat(bad.errors()).anyMatch(e -> e.contains("mode 'weird'"));
+        assertThat(bad.errors()).anyMatch(e -> e.contains(".sql is required"));
+        assertThat(bad.errors()).anyMatch(e -> e.contains(".expected is required"));
     }
 
     @Test

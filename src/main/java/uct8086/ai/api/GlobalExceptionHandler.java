@@ -152,4 +152,16 @@ public class GlobalExceptionHandler {
                         "message", e.getMessage() != null ? e.getMessage() : "Eval state conflict"
                 ));
     }
+
+    /** Evaluation: authenticated user is not an allowed evaluation user → 403. */
+    @ExceptionHandler(EvalError.Forbidden.class)
+    public ResponseEntity<Map<String, Object>> handleEvalForbidden(EvalError.Forbidden e) {
+        log.warn("Eval access forbidden: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body(Map.of(
+                        "error", "forbidden",
+                        "message", e.getMessage() != null ? e.getMessage()
+                                : "仅评测专用用户可使用评测功能"
+                ));
+    }
 }

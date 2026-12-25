@@ -43,6 +43,12 @@ public class EvalGraderConfiguration {
 
     @Bean
     @Order(6)
+    public OutcomeGrader outcomeGrader() {
+        return new OutcomeGrader();
+    }
+
+    @Bean
+    @Order(7)
     public LlmJudgeGrader llmJudgeGrader(JudgeClient judgeClient,
                                          HarnessProperties properties,
                                          ObjectMapper objectMapper,

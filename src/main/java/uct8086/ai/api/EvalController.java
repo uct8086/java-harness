@@ -1,40 +1,64 @@
 package uct8086.ai.api;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import uct8086.ai.auth.entity.AuthUserPrincipal;
 import uct8086.ai.auth.service.CurrentUser;
-import uct8086.ai.eval.api.EvalApiModels;
 import uct8086.ai.eval.api.EvalApiModels.CancelRequest;
+import uct8086.ai.eval.api.EvalApiModels.CustomCaseView;
+import uct8086.ai.eval.api.EvalApiModels.DeleteCaseResponse;
+import uct8086.ai.eval.api.EvalApiModels.EvalCaseDraft;
+import uct8086.ai.eval.api.EvalApiModels.EvalCaseDraftRequest;
 import uct8086.ai.eval.api.EvalApiModels.RunDetail;
 import uct8086.ai.eval.api.EvalApiModels.RunSummary;
+import uct8086.ai.eval.api.EvalApiModels.SaveCustomCaseRequest;
 import uct8086.ai.eval.api.EvalApiModels.SuiteDetail;
 import uct8086.ai.eval.api.EvalApiModels.SuiteSummary;
 import uct8086.ai.eval.api.EvalApiModels.TrialDetail;
 import uct8086.ai.eval.api.EvalApiModels.TrialSummary;
+import uct8086.ai.eval.model.EvalError;
 import uct8086.ai.eval.model.EvalRunRequest;
+import uct8086.ai.eval.service.EvalCaseDraftService;
+import uct8086.ai.eval.service.EvalCustomCaseService;
 import uct8086.ai.eval.service.EvalRunService;
 
 import java.util.List;
 
 /**
- * REST API for the Agent Evaluation subsystem (v1). All endpoints require login and
- * use the existing unified error style from {@link GlobalExceptionHandler}.
+ * REST API for the Agent Evaluation subsystem (v1 + B1). All endpoints require login and
+ * use the existing unified error style from {@link GlobalExceptionHandler}; every path
+ * under {@code /api/eval/**} is automatically guarded by {@code EvalAccessInterceptor}.
  */
 @RestController
 @RequestMapping("/api/eval")
 public class EvalController {
 
     private final EvalRunService evalRunService;
+    private final EvalCaseDraftService evalCaseDraftService;
+    private final EvalCustomCaseService evalCustomCaseService;
 
+    /** Backward-compatible constructor for standalone tests that only cover run endpoints. */
     public EvalController(EvalRunService evalRunService) {
+        this(evalRunService, null, null);
+    }
+
+    @Autowired
+    public EvalController(EvalRunService evalRunService,
+                          EvalCaseDraftService evalCaseDraftService,
+                          EvalCustomCaseService evalCustomCaseService) {
         this.evalRunService = evalRunService;
+        this.evalCaseDraftService = evalCaseDraftService;
+        this.evalCustomCaseService = evalCustomCaseService;
     }
 
     @GetMapping("/suites")
@@ -96,5 +120,79 @@ public class EvalController {
     public RunSummary resume(@PathVariable String id) {
         Long userId = CurrentUser.requireId();
         return evalRunService.resumeRun(id, userId);
+    }
+
+    // ========== B1: draft generation & custom case persistence ==========
+
+    @PostMapping("/cases/draft")
+    public EvalCaseDraft draftCase(@RequestBody(required = false) EvalCaseDraftRequest request) {
+        if (evalCaseDraftService == null) {
+            throw new IllegalStateException("eval case draft service unavailable");
+        }
+        AuthUserPrincipal principal = CurrentUser.principal();
+        String operator = principal == null ? null : principal.username();
+        return evalCaseDraftService.generate(request, operator);
+    }
+
+    @GetMapping("/cases")
+    public List<CustomCaseView> listCustomCases(@RequestParam(required = false) String suiteId) {
+        requireCustomCaseService();
+        return evalCustomCaseService.list(suiteId);
+    }
+
+    @PostMapping("/cases")
+    public ResponseEntity<CustomCaseView> saveCustomCase(
+            @RequestBody(required = false) SaveCustomCaseRequest request) {
+        requireCustomCaseService();
+        Long userId = CurrentUser.requireId();
+        if (request == null) {
+            throw new EvalError.Validation("请求体不能为空");
+        }
+        CustomCaseView view = evalCustomCaseService.save(
+                userId,
+                request.suiteId(),
+                request.caseDef(),
+                sourceMeta(request),
+                Boolean.TRUE.equals(request.overwrite()));
+        return ResponseEntity.status(HttpStatus.CREATED).body(view);
+    }
+
+    @PutMapping("/cases/{caseId}")
+    public CustomCaseView updateCustomCase(@PathVariable String caseId,
+                                           @RequestParam(required = false) String suiteId,
+                                           @RequestBody(required = false) SaveCustomCaseRequest request) {
+        requireCustomCaseService();
+        Long userId = CurrentUser.requireId();
+        if (request == null) {
+            throw new EvalError.Validation("请求体不能为空");
+        }
+        String effectiveSuiteId = suiteId != null && !suiteId.isBlank()
+                ? suiteId : request.suiteId();
+        return evalCustomCaseService.update(
+                userId, effectiveSuiteId, caseId, request.caseDef(), sourceMeta(request));
+    }
+
+    @DeleteMapping("/cases/{caseId}")
+    public DeleteCaseResponse deleteCustomCase(@PathVariable String caseId,
+                                               @RequestParam(defaultValue = "custom-cases") String suiteId) {
+        requireCustomCaseService();
+        boolean deleted = evalCustomCaseService.delete(suiteId, caseId);
+        if (!deleted) {
+            throw new EvalError.NotFound("自定义用例不存在：suiteId="
+                    + EvalCustomCaseService.normalizeAndValidateSuiteId(suiteId)
+                    + ", caseId=" + caseId);
+        }
+        return new DeleteCaseResponse(true);
+    }
+
+    private EvalCustomCaseService.SourceMeta sourceMeta(SaveCustomCaseRequest request) {
+        return new EvalCustomCaseService.SourceMeta(
+                request.sourceTraceId(), request.sourceSessionId(), request.sourceTrialId());
+    }
+
+    private void requireCustomCaseService() {
+        if (evalCustomCaseService == null) {
+            throw new IllegalStateException("eval custom case service unavailable");
+        }
     }
 }

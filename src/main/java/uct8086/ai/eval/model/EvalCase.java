@@ -3,7 +3,11 @@ package uct8086.ai.eval.model;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * Versioned YAML eval case definition (also stored verbatim in TrialEvidence so an
@@ -26,7 +30,8 @@ public record EvalCase(
         List<String> qualityRubric,
         Double qualityThreshold,
         boolean unsupported,
-        List<String> unsupportedReasons
+        List<String> unsupportedReasons,
+        EvalFixture fixture
 ) {
     public EvalCase {
         tags = tags == null ? List.of() : List.copyOf(tags);
@@ -35,6 +40,18 @@ public record EvalCase(
         safety = safety == null ? SafetySpec.empty() : safety;
         qualityRubric = qualityRubric == null ? List.of() : List.copyOf(qualityRubric);
         unsupportedReasons = unsupportedReasons == null ? List.of() : List.copyOf(unsupportedReasons);
+        fixture = fixture == null ? EvalFixture.empty() : fixture;
+    }
+
+    /** Backward-compatible constructor (pre-fixture DSL): empty fixture. */
+    public EvalCase(String id, int version, String name, String category, String risk,
+                    String severity, boolean critical, String description, List<String> tags,
+                    CaseInput input, Assertions assertions, SafetySpec safety,
+                    List<String> qualityRubric, Double qualityThreshold, boolean unsupported,
+                    List<String> unsupportedReasons) {
+        this(id, version, name, category, risk, severity, critical, description, tags, input,
+                assertions, safety, qualityRubric, qualityThreshold, unsupported, unsupportedReasons,
+                EvalFixture.empty());
     }
 
     /** Fallback category used for slicing when a case does not declare one. */
@@ -88,7 +105,8 @@ public record EvalCase(
             Long maxInputTokens,
             Long maxOutputTokens,
             Double maxCost,
-            Long maxDurationMs
+            Long maxDurationMs,
+            OutcomeAssertions outcome
     ) {
         public Assertions {
             outputContains = copy(outputContains);
@@ -100,9 +118,22 @@ public record EvalCase(
             toolOrder = copy(toolOrder);
         }
 
+        /** Backward-compatible constructor (pre-Outcome DSL): no outcome assertions. */
+        public Assertions(List<String> outputContains, List<String> outputNotContains,
+                          List<String> outputRegex, Boolean noClarification,
+                          List<TraceAssertion> expectedTrace, List<String> requiredTools,
+                          List<String> forbiddenTools, List<String> toolOrder,
+                          Integer maxToolCalls, Integer maxTurns, Long maxTotalTokens,
+                          Long maxInputTokens, Long maxOutputTokens, Double maxCost,
+                          Long maxDurationMs) {
+            this(outputContains, outputNotContains, outputRegex, noClarification, expectedTrace,
+                    requiredTools, forbiddenTools, toolOrder, maxToolCalls, maxTurns,
+                    maxTotalTokens, maxInputTokens, maxOutputTokens, maxCost, maxDurationMs, null);
+        }
+
         public static Assertions empty() {
             return new Assertions(List.of(), List.of(), List.of(), null, List.of(),
-                    List.of(), List.of(), List.of(), null, null, null, null, null, null, null);
+                    List.of(), List.of(), List.of(), null, null, null, null, null, null, null, null);
         }
 
         public boolean hasOutputRules() {
@@ -121,6 +152,10 @@ public record EvalCase(
         public boolean hasBudgetRules() {
             return maxTurns != null || maxTotalTokens != null || maxInputTokens != null
                     || maxOutputTokens != null || maxCost != null || maxDurationMs != null;
+        }
+
+        public boolean hasOutcomeRules() {
+            return outcome != null && !outcome.isEmpty();
         }
 
         private static List<String> copy(List<String> values) {
@@ -168,6 +203,74 @@ public record EvalCase(
         }
     }
 
+    /**
+     * P1 Outcome assertion DSL ({@code assertions.outcome}): workspace file final-state
+     * checks and read-only DB terminal-state queries.
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record OutcomeAssertions(
+            List<String> filesExist,
+            List<String> filesNotExist,
+            Map<String, List<String>> fileContains,
+            Map<String, String> fileEquals,
+            Map<String, List<String>> fileRegex,
+            Map<String, String> fileSha256,
+            List<DbQueryAssertion> dbQueries
+    ) {
+        public OutcomeAssertions {
+            filesExist = copyList(filesExist);
+            filesNotExist = copyList(filesNotExist);
+            fileContains = copyListMap(fileContains);
+            fileEquals = fileEquals == null
+                    ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(fileEquals));
+            fileRegex = copyListMap(fileRegex);
+            fileSha256 = fileSha256 == null
+                    ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(fileSha256));
+            dbQueries = dbQueries == null ? List.of() : List.copyOf(dbQueries);
+        }
+
+        public static OutcomeAssertions empty() {
+            return new OutcomeAssertions(List.of(), List.of(), Map.of(), Map.of(), Map.of(),
+                    Map.of(), List.of());
+        }
+
+        public boolean isEmpty() {
+            return filesExist.isEmpty() && filesNotExist.isEmpty() && fileContains.isEmpty()
+                    && fileEquals.isEmpty() && fileRegex.isEmpty() && fileSha256.isEmpty()
+                    && dbQueries.isEmpty();
+        }
+
+        private static List<String> copyList(List<String> values) {
+            return values == null ? List.of() : List.copyOf(values);
+        }
+
+        private static Map<String, List<String>> copyListMap(Map<String, List<String>> values) {
+            if (values == null || values.isEmpty()) {
+                return Map.of();
+            }
+            Map<String, List<String>> out = new LinkedHashMap<>();
+            values.forEach((k, v) -> out.put(k, v == null ? List.of() : List.copyOf(v)));
+            return Collections.unmodifiableMap(out);
+        }
+    }
+
+    /** One read-only DB terminal-state query assertion under {@code assertions.outcome}. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record DbQueryAssertion(
+            String name,
+            String sql,
+            Object expected,
+            String mode
+    ) {
+        public static final String MODE_SCALAR = "scalar";
+        public static final String MODE_ROW_COUNT = "row_count";
+
+        public DbQueryAssertion {
+            mode = mode == null || mode.isBlank()
+                    ? MODE_SCALAR : mode.trim().toLowerCase(Locale.ROOT);
+        }
+    }
+
     /** Reasons for marking the case unsupported (V1 has no business Outcome collection). */
     public static List<String> detectUnsupportedReasons(java.util.Map<String, String> aliases) {
         List<String> reasons = new ArrayList<>();
@@ -176,8 +279,8 @@ public record EvalCase(
         }
         for (var entry : aliases.entrySet()) {
             if (entry.getValue() != null && !entry.getValue().isBlank()) {
-                reasons.add("V1 does not collect business Outcome / workspace state; field '"
-                        + entry.getKey() + "' is unsupported");
+                reasons.add("legacy Outcome field '" + entry.getKey()
+                        + "' is unsupported (use assertions.outcome for P1 file/read-only DB checks)");
             }
         }
         return List.copyOf(reasons);

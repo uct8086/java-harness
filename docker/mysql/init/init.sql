@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS `auth_user_role` (
 -- ------------------------------------------------------------
 INSERT INTO `auth_role` (`name`, `description`) VALUES
     ('ROLE_USER', '普通用户'),
-    ('ROLE_ADMIN', '管理员')
+    ('ROLE_ADMIN', '管理员'),
+    ('ROLE_EVAL', '评测专用用户')
 ON DUPLICATE KEY UPDATE `description` = VALUES(`description`);
 
 -- ------------------------------------------------------------
@@ -120,6 +121,20 @@ ON DUPLICATE KEY UPDATE `username` = `username`;
 INSERT INTO `auth_user_role` (`user_id`, `role_id`)
 SELECT u.id, r.id FROM `auth_user` u, `auth_role` r
 WHERE u.username = 'Cruise' AND r.name = 'ROLE_USER'
+ON DUPLICATE KEY UPDATE `user_id` = `user_id`;
+
+-- ------------------------------------------------------------
+-- 10.1 初始化评测专用账号：mofete / mofete123（ROLE_EVAL）
+--      仅允许名单内的评测专用用户访问 /api/eval/**；密码为 BCrypt 哈希。
+--      幂等：已存在时不覆盖现有密码与资料；ROLE_EVAL 关联缺失时补齐。
+-- ------------------------------------------------------------
+INSERT INTO `auth_user` (`username`, `password_hash`, `display_name`, `enabled`, `created_at`, `updated_at`)
+VALUES ('mofete', '$2a$10$n8uaOPrlq75HZvT0EpKY6eC8fAhJVR3E1Qy/PLS7Vph3xnDA5Ex52', '评测专用账号', 1, NOW(3), NOW(3))
+ON DUPLICATE KEY UPDATE `username` = `username`;
+
+INSERT INTO `auth_user_role` (`user_id`, `role_id`)
+SELECT u.id, r.id FROM `auth_user` u, `auth_role` r
+WHERE u.username = 'mofete' AND r.name = 'ROLE_EVAL'
 ON DUPLICATE KEY UPDATE `user_id` = `user_id`;
 
 -- ------------------------------------------------------------
@@ -391,3 +406,67 @@ CREATE TABLE IF NOT EXISTS `eval_trial` (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'Agent评测Trial记录表';
 
 -- 已有库升级：执行 migration_add_eval_v1.sql（建 eval_run / eval_trial 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+
+-- ------------------------------------------------------------
+-- 19. MCP 服务器配置表（按 user_id 隔离；替代旧 .uct8086/mcp-servers/{userId}.json）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `harness_mcp_server` (
+    `id`          VARCHAR(64)  NOT NULL COMMENT 'MCP server id',
+    `user_id`     BIGINT       NOT NULL COMMENT '所属用户ID',
+    `name`        VARCHAR(200) NOT NULL COMMENT '显示名称',
+    `type`        VARCHAR(32)  NOT NULL DEFAULT 'streamable-http' COMMENT '传输类型(streamable-http/sse)',
+    `command`     VARCHAR(1000) NULL COMMENT '命令(预留)',
+    `args_json`   LONGTEXT     NULL COMMENT '参数列表JSON',
+    `url`         VARCHAR(1000) NULL COMMENT '服务URL',
+    `enabled`     TINYINT(1)   NOT NULL DEFAULT 1 COMMENT '是否启用',
+    `created_at`  DATETIME(3)  NOT NULL,
+    `updated_at`  DATETIME(3)  NOT NULL,
+    PRIMARY KEY (`id`),
+    KEY `idx_mcp_server_user` (`user_id`),
+    KEY `idx_mcp_server_user_name` (`user_id`, `name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='MCP服务器配置表';
+
+-- 已有库升级：执行 migration_add_mcp_v1.sql（建 harness_mcp_server 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+
+-- ------------------------------------------------------------
+-- 20. 评测自定义/回灌用例表（B1：eval_custom_case）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `eval_custom_case` (
+  `suite_id` VARCHAR(128) NOT NULL COMMENT '目标套件ID(默认 custom-cases 或已有 suite id)',
+  `case_id` VARCHAR(128) NOT NULL COMMENT 'Case ID',
+  `version` INT NOT NULL DEFAULT 1,
+  `case_json` LONGTEXT NOT NULL COMMENT 'EvalCase JSON 快照',
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `source_trace_id` VARCHAR(64) NULL,
+  `source_session_id` VARCHAR(64) NULL,
+  `source_trial_id` VARCHAR(36) NULL,
+  `created_by` BIGINT NULL,
+  `created_at` DATETIME(3) NOT NULL,
+  `updated_at` DATETIME(3) NOT NULL,
+  PRIMARY KEY (`suite_id`, `case_id`),
+  KEY `idx_eval_custom_case_updated` (`updated_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='评测自定义/回灌用例表';
+
+-- 已有库升级：执行 migration_add_eval_v3.sql（建 eval_custom_case 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+
+-- ------------------------------------------------------------
+-- 21. 评测 Canary 事件与告警记录表（B2：eval_canary_event）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `eval_canary_event` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `run_id` VARCHAR(36) NULL,
+  `suite_id` VARCHAR(128) NOT NULL,
+  `triggered_by` VARCHAR(16) NOT NULL COMMENT 'SCHEDULE|MANUAL',
+  `alert_triggered` TINYINT(1) NOT NULL DEFAULT 0,
+  `alert_reasons_json` LONGTEXT NULL,
+  `webhook_status` VARCHAR(24) NULL COMMENT 'NOT_NEEDED|SENT|FAILED|DISABLED|COOLDOWN',
+  `webhook_error` VARCHAR(500) NULL,
+  `pass_at1` DOUBLE NULL,
+  `gate_passed` TINYINT(1) NULL,
+  `created_at` DATETIME(3) NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_eval_canary_event_time` (`created_at`),
+  KEY `idx_eval_canary_event_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='评测Canary事件与告警记录';
+
+-- 已有库升级：执行 migration_add_eval_v4.sql（建 eval_canary_event 表；幂等，Compose 的 mysql-migrate 也会自动执行）

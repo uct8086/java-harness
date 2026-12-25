@@ -48,4 +48,26 @@ public interface MessageMapper extends BaseMapper<MessageEntity> {
     List<MessageEntity> findRecentByUserIdAndSessionId(@Param("userId") Long userId,
                                                        @Param("sessionId") String sessionId,
                                                        @Param("limit") int limit);
+
+    /**
+     * Cross-user session message lookup for the trusted evaluation backfill endpoint
+     * ({@code /api/eval/cases/draft}); callers must audit-log the operator/source ids.
+     * Rows are returned in chronological insertion order.
+     */
+    @Select("SELECT * FROM harness_message WHERE session_id = #{sessionId} ORDER BY id ASC")
+    List<MessageEntity> findBySessionIdOrderByIdAsc(@Param("sessionId") String sessionId);
+
+    /**
+     * Most recent {@code limit} messages of a session (any user), ordered ascending by id
+     * (chronological). Used to bound production-session draft generation.
+     */
+    @Select("""
+            SELECT * FROM (
+                SELECT * FROM harness_message
+                WHERE session_id = #{sessionId}
+                ORDER BY id DESC LIMIT #{limit}
+            ) t ORDER BY id ASC
+            """)
+    List<MessageEntity> findRecentBySessionId(@Param("sessionId") String sessionId,
+                                              @Param("limit") int limit);
 }

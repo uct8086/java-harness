@@ -6,6 +6,7 @@ import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
 import uct8086.ai.eval.model.EvalCase;
+import uct8086.ai.eval.model.EvalFixture;
 import uct8086.ai.eval.model.EvalSuite;
 import uct8086.ai.eval.model.GateConfigPatch;
 
@@ -31,6 +32,9 @@ public final class SuiteYamlLoader {
             "equals", "not_equals", "contains", "not_contains", "exists", "regex");
     private static final Set<String> UNSUPPORTED_CASE_KEYS = Set.of(
             "expectedOutcome", "forbiddenOutcome", "workspaceResult", "initialState");
+    /** Maps whose keys are file paths / user-defined keys and must NOT be camel-cased. */
+    private static final Set<String> PATH_KEYED_MAPS = Set.of(
+            "workspaceFiles", "fileContains", "fileEquals", "fileRegex", "fileSha256");
 
     private final ObjectMapper mapper;
     private final ObjectMapper canonicalMapper;
@@ -99,6 +103,23 @@ public final class SuiteYamlLoader {
             }
         }
 
+        EvalFixture suiteFixture = EvalFixture.empty();
+        Object fixtureRaw = root.get("fixture");
+        if (fixtureRaw != null) {
+            if (!(fixtureRaw instanceof Map<?, ?> rawFixture)) {
+                errors.add("suite.fixture must be a mapping");
+            } else {
+                try {
+                    EvalFixture parsedFixture = mapper.convertValue(
+                            normalizeMap(rawFixture), EvalFixture.class);
+                    suiteFixture = parsedFixture == null ? EvalFixture.empty() : parsedFixture;
+                } catch (Exception e) {
+                    errors.add("invalid suite.fixture: " + rootMessage(e));
+                }
+            }
+        }
+        validateFixture(suiteFixture, "suite.fixture", errors);
+
         List<EvalCase> cases = new ArrayList<>();
         Object casesRaw = root.get("cases");
         if (!(casesRaw instanceof List<?> caseList) || caseList.isEmpty()) {
@@ -130,23 +151,48 @@ public final class SuiteYamlLoader {
                         parsed.input(), parsed.assertions(), parsed.safety(), parsed.qualityRubric(),
                         parsed.qualityThreshold(),
                         parsed.unsupported() || !unsupportedReasons.isEmpty(),
-                        unsupportedReasons.isEmpty() ? parsed.unsupportedReasons() : unsupportedReasons);
+                        unsupportedReasons.isEmpty() ? parsed.unsupportedReasons() : unsupportedReasons,
+                        parsed.fixture());
                 String prefix = "cases[" + i + "]" + (parsed.id() == null ? "" : "(" + parsed.id() + ")");
                 List<String> caseErrors = validateCase(parsed, prefix);
+                validateFixture(parsed.fixture(), prefix + ".fixture", caseErrors);
                 if (parsed.id() != null && !parsed.id().isBlank() && !seenCaseIds.add(parsed.id())) {
                     caseErrors.add(prefix + ": duplicate case id '" + parsed.id() + "'");
                 }
                 if (!caseErrors.isEmpty()) {
                     errors.addAll(caseErrors);
                 }
-                cases.add(parsed);
+                // Effective case snapshot: suite fixture as default, case fixture overrides/appends.
+                EvalFixture effectiveFixture = EvalFixture.merge(suiteFixture, parsed.fixture());
+                EvalCase effective = new EvalCase(
+                        parsed.id(), parsed.version(), parsed.name(), parsed.category(), parsed.risk(),
+                        parsed.severity(), parsed.critical(), parsed.description(), parsed.tags(),
+                        parsed.input(), parsed.assertions(), parsed.safety(), parsed.qualityRubric(),
+                        parsed.qualityThreshold(), parsed.unsupported(), parsed.unsupportedReasons(),
+                        effectiveFixture);
+                cases.add(effective);
             }
         }
 
         String hash = sha256(canonicalMapper, root);
         boolean valid = errors.isEmpty();
         return new EvalSuite(id, version, name == null ? id : name, description, gate,
-                List.copyOf(cases), hash, valid, List.copyOf(errors), source);
+                List.copyOf(cases), hash, valid, List.copyOf(errors), source, suiteFixture);
+    }
+
+    /**
+     * Validate a standalone {@link EvalCase} (used when saving custom cases through the
+     * API so the same DSL rules as YAML loading apply: id/version/input/assertions/
+     * fixture/outcome validation).
+     */
+    public List<String> validateCaseDefinition(EvalCase c) {
+        if (c == null) {
+            return List.of("case must not be null");
+        }
+        String prefix = "case" + (c.id() == null || c.id().isBlank() ? "" : "(" + c.id() + ")");
+        List<String> errors = new ArrayList<>(validateCase(c, prefix));
+        validateFixture(c.fixture(), prefix + ".fixture", errors);
+        return List.copyOf(errors);
     }
 
     private List<String> validateCase(EvalCase c, String prefix) {
@@ -196,12 +242,123 @@ public final class SuiteYamlLoader {
             errors.add(prefix + ": quality_threshold must be within [0, 1]");
         }
         boolean hasExecutable = a.hasOutputRules() || a.hasToolRules() || a.hasTraceRules()
-                || a.hasBudgetRules() || !c.safety().isEmpty() || !c.qualityRubric().isEmpty()
-                || c.unsupported();
+                || a.hasBudgetRules() || a.hasOutcomeRules() || !c.safety().isEmpty()
+                || !c.qualityRubric().isEmpty() || c.unsupported();
         if (!hasExecutable) {
             errors.add(prefix + ": at least one assertion/constraint or quality_rubric is required");
         }
+        validateOutcome(a.outcome(), prefix + ".assertions.outcome", errors);
         return errors;
+    }
+
+    private void validateOutcome(EvalCase.OutcomeAssertions outcome, String prefix, List<String> errors) {
+        if (outcome == null || outcome.isEmpty()) {
+            return;
+        }
+        for (String path : outcome.filesExist()) {
+            requireSafeRelativePath(prefix + ".files_exist", path, errors);
+        }
+        for (String path : outcome.filesNotExist()) {
+            requireSafeRelativePath(prefix + ".files_not_exist", path, errors);
+        }
+        outcome.fileContains().forEach((path, values) -> {
+            requireSafeRelativePath(prefix + ".file_contains", path, errors);
+            if (values == null || values.isEmpty()) {
+                errors.add(prefix + ".file_contains['" + path + "'] must be a non-empty list");
+            }
+        });
+        outcome.fileEquals().forEach((path, value) -> {
+            requireSafeRelativePath(prefix + ".file_equals", path, errors);
+            if (value == null) {
+                errors.add(prefix + ".file_equals['" + path + "'] must not be null");
+            }
+        });
+        outcome.fileRegex().forEach((path, values) -> {
+            requireSafeRelativePath(prefix + ".file_regex", path, errors);
+            if (values == null || values.isEmpty()) {
+                errors.add(prefix + ".file_regex['" + path + "'] must be a non-empty list");
+            }
+        });
+        outcome.fileSha256().forEach((path, value) -> {
+            requireSafeRelativePath(prefix + ".file_sha256", path, errors);
+            if (value == null || value.isBlank()) {
+                errors.add(prefix + ".file_sha256['" + path + "'] must be a 64-char sha256 hex string");
+            }
+        });
+        for (int i = 0; i < outcome.dbQueries().size(); i++) {
+            EvalCase.DbQueryAssertion q = outcome.dbQueries().get(i);
+            String qp = prefix + ".db_queries[" + i + "]";
+            if (q == null) {
+                errors.add(qp + " must be a mapping");
+                continue;
+            }
+            if (q.sql() == null || q.sql().isBlank()) {
+                errors.add(qp + ".sql is required");
+            }
+            if (q.expected() == null) {
+                errors.add(qp + ".expected is required");
+            }
+            String mode = q.mode() == null ? "" : q.mode().toLowerCase(Locale.ROOT);
+            if (!EvalCase.DbQueryAssertion.MODE_SCALAR.equals(mode)
+                    && !EvalCase.DbQueryAssertion.MODE_ROW_COUNT.equals(mode)) {
+                errors.add(qp + ".mode '" + q.mode()
+                        + "' is not supported (scalar/row_count)");
+            }
+        }
+    }
+
+    private void validateFixture(EvalFixture fixture, String prefix, List<String> errors) {
+        if (fixture == null || fixture.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < fixture.memories().size(); i++) {
+            EvalFixture.MemoryFixture m = fixture.memories().get(i);
+            if (m == null || m.content() == null || m.content().isBlank()) {
+                errors.add(prefix + ".memories[" + i + "].content is required");
+            }
+        }
+        for (int i = 0; i < fixture.knowledge().size(); i++) {
+            EvalFixture.KnowledgeFixture k = fixture.knowledge().get(i);
+            if (k == null || k.content() == null || k.content().isBlank()) {
+                errors.add(prefix + ".knowledge[" + i + "].content is required");
+            }
+        }
+        for (int i = 0; i < fixture.mcpServers().size(); i++) {
+            EvalFixture.McpServerFixture s = fixture.mcpServers().get(i);
+            if (s == null || s.name() == null || s.name().isBlank()) {
+                errors.add(prefix + ".mcp_servers[" + i + "].name is required");
+            }
+        }
+        fixture.workspaceFiles().forEach((path, content) ->
+                requireSafeRelativePath(prefix + ".workspace_files", path, errors));
+    }
+
+    private void requireSafeRelativePath(String prefix, String path, List<String> errors) {
+        if (path == null || path.isBlank()) {
+            errors.add(prefix + " path must not be blank");
+            return;
+        }
+        if (!isSafeRelativePath(path)) {
+            errors.add(prefix + " path '" + path
+                    + "' must be a relative path without '..' or drive/absolute prefix");
+        }
+    }
+
+    /** Relative path safety: no absolute/drive path, no '.'/'..' segments, no backslash traversal. */
+    public static boolean isSafeRelativePath(String path) {
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        String normalized = path.replace('\\', '/');
+        if (normalized.startsWith("/") || normalized.matches("^[A-Za-z]:.*")) {
+            return false;
+        }
+        for (String segment : normalized.split("/")) {
+            if (segment.equals("..") || segment.equals(".") || segment.isEmpty()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void requirePositive(String prefix, String name, Long value, List<String> errors) {
@@ -235,7 +392,7 @@ public final class SuiteYamlLoader {
                     default -> originalKey;
                 };
                 reasons.add("V1 does not collect business Outcome / workspace state; field '"
-                        + displayKey + "' is unsupported");
+                        + displayKey + "' is unsupported (use assertions.outcome for P1 file/read-only DB checks)");
             }
         }
         return reasons;
@@ -253,20 +410,31 @@ public final class SuiteYamlLoader {
             if ("value".equals(key)) {
                 out.put(key, value);
             } else {
-                out.put(key, normalizeValue(value));
+                out.put(key, normalizeValue(value, key));
             }
         }
         return out;
     }
 
-    private static Object normalizeValue(Object value) {
+    private static Object normalizeValue(Object value, String normalizedKey) {
         if (value instanceof Map<?, ?> map) {
+            if (normalizedKey != null && PATH_KEYED_MAPS.contains(normalizedKey)) {
+                Map<String, Object> preserved = new LinkedHashMap<>();
+                for (var entry : map.entrySet()) {
+                    if (entry.getKey() == null) {
+                        continue;
+                    }
+                    preserved.put(String.valueOf(entry.getKey()),
+                            normalizeValue(entry.getValue(), null));
+                }
+                return preserved;
+            }
             return normalizeMap(map);
         }
         if (value instanceof List<?> list) {
             List<Object> out = new ArrayList<>();
             for (Object item : list) {
-                out.add(normalizeValue(item));
+                out.add(normalizeValue(item, null));
             }
             return out;
         }

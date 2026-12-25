@@ -105,4 +105,21 @@ class HarnessPropertiesTest {
                 .bind("uct8086.ai", Bindable.of(HarnessProperties.class)).get();
         assertThat(bound.getRag().getRerankModel()).isEqualTo("custom-rerank");
     }
+
+    @Test
+    void evalCanaryDefaultsAreDisabledAndBind() {
+        HarnessProperties defaults = new HarnessProperties();
+        assertThat(defaults.getEval().getCanary().isEnabled()).isFalse();
+        assertThat(defaults.getEval().getCanary().getAlertFormat()).isEqualTo("json");
+
+        MockEnvironment environment = new MockEnvironment()
+                .withProperty("uct8086.ai.eval.canary.enabled", "true")
+                .withProperty("uct8086.ai.eval.canary.suite-id", "smoke-compliance")
+                .withProperty("uct8086.ai.eval.canary.alert-format", "slack");
+        HarnessProperties bound = Binder.get(environment)
+                .bind("uct8086.ai", Bindable.of(HarnessProperties.class)).get();
+        assertThat(bound.getEval().getCanary().isEnabled()).isTrue();
+        assertThat(bound.getEval().getCanary().getSuiteId()).isEqualTo("smoke-compliance");
+        assertThat(bound.getEval().getCanary().getAlertFormat()).isEqualTo("slack");
+    }
 }

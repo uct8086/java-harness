@@ -9,15 +9,37 @@ cd "$(dirname "$0")"
 NO_BUILD=0
 TIMEOUT_SECONDS=300
 BUNDLED_MYSQL=0
+EVAL_GATE=0
+EVAL_SUITE="conversation-understanding"
+EVAL_EPOCHS=3
+EVAL_BASE_URL="${EVAL_BASE_URL:-http://localhost:9081/api}"
+EVAL_IGNORE_REGRESSION=0
+EVAL_TIMEOUT=1800
+EVAL_REPORT_DIR="eval-reports"
 
 usage() {
     cat <<'EOF'
 Usage: bash deploy.sh [--no-build] [--bundled-mysql] [--timeout SECONDS]
+                      [--eval-gate] [--eval-suite ID] [--eval-epochs N]
+                      [--eval-base-url URL] [--eval-ignore-regression]
+                      [--eval-timeout SECONDS] [--eval-report-dir DIR]
   --no-build         Use existing images (skip building)
   --bundled-mysql    Start bundled MySQL + mysql-migrate containers
                      (docker-compose.bundled-mysql.yml) instead of host MySQL
   --timeout SECONDS  Timeout for health wait (default: 300)
+  --eval-gate        After health checks pass, run scripts/eval-gate.sh
+                     (default off; failure fails the deploy with exit 1)
+  --eval-suite ID    Eval gate suite (default: conversation-understanding)
+  --eval-epochs N    Eval gate epochs per case (default: 3)
+  --eval-base-url URL  Eval gate API base URL (default: http://localhost:9081/api
+                     or $EVAL_BASE_URL)
+  --eval-ignore-regression  Do not fail the deploy on baseline regression
+  --eval-timeout SECONDS    Eval gate overall timeout (default: 1800)
+  --eval-report-dir DIR     Eval JSON report directory (default: eval-reports)
   -h, --help         Show this help
+
+Eval gate credentials: EVAL_USERNAME / EVAL_PASSWORD from shell environment (or .env),
+falling back to the eval-gate script defaults (mofete / mofete123).
 EOF
 }
 
@@ -30,6 +52,23 @@ while [ $# -gt 0 ]; do
             TIMEOUT_SECONDS="$2"
             shift 2
             ;;
+        --eval-gate) EVAL_GATE=1; shift ;;
+        --eval-suite)
+            [ $# -ge 2 ] || { echo "[deploy] ERROR: --eval-suite requires a value" >&2; exit 1; }
+            EVAL_SUITE="$2"; shift 2 ;;
+        --eval-epochs)
+            [ $# -ge 2 ] || { echo "[deploy] ERROR: --eval-epochs requires a value" >&2; exit 1; }
+            EVAL_EPOCHS="$2"; shift 2 ;;
+        --eval-base-url)
+            [ $# -ge 2 ] || { echo "[deploy] ERROR: --eval-base-url requires a value" >&2; exit 1; }
+            EVAL_BASE_URL="$2"; shift 2 ;;
+        --eval-ignore-regression) EVAL_IGNORE_REGRESSION=1; shift ;;
+        --eval-timeout)
+            [ $# -ge 2 ] || { echo "[deploy] ERROR: --eval-timeout requires a value" >&2; exit 1; }
+            EVAL_TIMEOUT="$2"; shift 2 ;;
+        --eval-report-dir)
+            [ $# -ge 2 ] || { echo "[deploy] ERROR: --eval-report-dir requires a value" >&2; exit 1; }
+            EVAL_REPORT_DIR="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "[deploy] ERROR: unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -233,6 +272,42 @@ while :; do
     fi
     sleep 3
 done
+
+# ---------- 6.5 Optional evaluation gate (after health, before success summary) ----------
+if [ "$EVAL_GATE" -eq 1 ]; then
+    [ -f scripts/eval-gate.sh ] || fail "scripts/eval-gate.sh not found in $(pwd)"
+    log "Running evaluation gate (suite ${EVAL_SUITE}, epochs ${EVAL_EPOCHS})..."
+    eval_gate_args=(
+        --base-url "$EVAL_BASE_URL"
+        --suite "$EVAL_SUITE"
+        --epochs "$EVAL_EPOCHS"
+        --timeout-seconds "$EVAL_TIMEOUT"
+        --report-dir "$EVAL_REPORT_DIR"
+    )
+    if [ "$EVAL_IGNORE_REGRESSION" -eq 1 ]; then
+        eval_gate_args+=(--ignore-regression)
+    fi
+    eval_username="${EVAL_USERNAME:-$(trim "$(get_env_value EVAL_USERNAME)")}"
+    eval_password="${EVAL_PASSWORD:-$(trim "$(get_env_value EVAL_PASSWORD)")}"
+    set +e
+    if [ -n "$eval_username" ] || [ -n "$eval_password" ]; then
+        EVAL_USERNAME="$eval_username" EVAL_PASSWORD="$eval_password" \
+            bash scripts/eval-gate.sh "${eval_gate_args[@]}"
+    else
+        bash scripts/eval-gate.sh "${eval_gate_args[@]}"
+    fi
+    gate_rc=$?
+    set -e
+    if [ "$gate_rc" -ne 0 ]; then
+        if [ "$gate_rc" -eq 2 ]; then
+            printf '[deploy] ERROR: eval gate failed (timeout, exit 2)\n' >&2
+        else
+            printf '[deploy] ERROR: eval gate failed (exit %s)\n' "$gate_rc" >&2
+        fi
+        exit 1
+    fi
+    log "Evaluation gate passed."
+fi
 
 # ---------- 7. Summary ----------
 compose_cmd="docker compose"

@@ -45,10 +45,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.when;
 import static uct8086.ai.eval.EvalTestSupport.mapper;
 import static uct8086.ai.eval.EvalTestSupport.turn;
 
@@ -496,6 +498,30 @@ class EvalRunServiceTest {
         assertThat(node.get("metrics").has("slices")).isTrue();
         assertThat(node.has("gate")).isTrue();
         assertThat(node.has("baselineComparison")).isTrue();
+    }
+
+    @Test
+    void startRunUsesResolvedEvalUserIdForTrialsWhileKeepingCreatedBy() {
+        EvalAccessService access = org.mockito.Mockito.mock(EvalAccessService.class);
+        when(access.resolveEvalUserId(7L)).thenReturn(99L);
+        List<Long> seenUsers = new ArrayList<>();
+        TrialRunner runner = new TrialRunner((caseDef, ctx) -> {
+            seenUsers.add(ctx.userId());
+            return okExecution("OK");
+        }, graders);
+        EvalRunService service = new EvalRunService(store, registry, runner, manifestBuilder,
+                properties, mapper, access, Runnable::run);
+
+        RunSummary summary = service.startRun(
+                new EvalRunRequest("test-suite", 1, null, null, null, null, List.of("c1")), 7L);
+
+        assertThat(seenUsers).containsExactly(99L);
+        RunDetail detail = service.getRunDetail(summary.id(), null);
+        assertThat(detail.manifest().createdBy()).isEqualTo(7L);
+        assertThat(detail.manifest().evalUserId()).isEqualTo(99L);
+        TrialDetail td = service.getTrial(service.listTrials(summary.id(), 10, 0, null, null)
+                .get(0).id());
+        assertThat(td.evidence().userId()).isEqualTo(99L);
     }
 
     private EvalRunEntity awaitRun(EvalRunService service, String runId,

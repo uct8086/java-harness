@@ -12,8 +12,10 @@ import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.engine.AgentEngine;
 import uct8086.ai.core.engine.AgentLoopResult;
 import uct8086.ai.core.session.SessionManager;
+import uct8086.ai.coordinator.AgentScope;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.TrialEvidence;
+import uct8086.ai.eval.service.EvalAccessService;
 import uct8086.ai.observability.TraceContext;
 import uct8086.ai.observability.TraceContextHolder;
 import uct8086.ai.observability.TraceEventEntity;
@@ -43,6 +45,7 @@ public class AgentEngineEvalSolver implements EvalSolver {
     private final UserMapper userMapper;
     private final HarnessProperties properties;
     private final ObjectMapper objectMapper;
+    private final EvalAccessService evalAccessService;
 
     @Autowired
     public AgentEngineEvalSolver(AgentEngine agentEngine,
@@ -50,13 +53,26 @@ public class AgentEngineEvalSolver implements EvalSolver {
                                  TraceRecorder traceRecorder,
                                  UserMapper userMapper,
                                  HarnessProperties properties,
-                                 ObjectMapper objectMapper) {
+                                 ObjectMapper objectMapper,
+                                 EvalAccessService evalAccessService) {
         this.agentEngine = agentEngine;
         this.sessionManager = sessionManager;
         this.traceRecorder = traceRecorder;
         this.userMapper = userMapper;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.evalAccessService = evalAccessService;
+    }
+
+    /** Legacy/lightweight constructor without {@link EvalAccessService} (uses old eval-user-id logic). */
+    public AgentEngineEvalSolver(AgentEngine agentEngine,
+                                 SessionManager sessionManager,
+                                 TraceRecorder traceRecorder,
+                                 UserMapper userMapper,
+                                 HarnessProperties properties,
+                                 ObjectMapper objectMapper) {
+        this(agentEngine, sessionManager, traceRecorder, userMapper, properties,
+                objectMapper, null);
     }
 
     @Override
@@ -97,7 +113,11 @@ public class AgentEngineEvalSolver implements EvalSolver {
             AgentLoopResult result;
             try {
                 TraceContextHolder.start(traceCtx);
-                result = agentEngine.execute(effectiveUserId, userMessage, sessionId, additionalContext);
+                result = ctx.workspace() != null
+                        ? agentEngine.execute(effectiveUserId, userMessage, sessionId,
+                        additionalContext, AgentScope.MAIN, ctx.workspace())
+                        : agentEngine.execute(effectiveUserId, userMessage, sessionId,
+                        additionalContext);
             } catch (Exception e) {
                 log.warn("[EVAL-SOLVER] turn failed for case {}: {}", caseDef.id(), e.getMessage());
                 TrialEvidence.TurnEvidence failedTurn = new TrialEvidence.TurnEvidence(
@@ -177,6 +197,9 @@ public class AgentEngineEvalSolver implements EvalSolver {
     }
 
     private Long resolveUserId(Long callerUserId) {
+        if (evalAccessService != null) {
+            return evalAccessService.resolveEvalUserId(callerUserId);
+        }
         Long configured = properties.getEval().getEvalUserId();
         if (configured != null) {
             if (userMapper == null) {

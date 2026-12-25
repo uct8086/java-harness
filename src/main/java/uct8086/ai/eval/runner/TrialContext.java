@@ -2,6 +2,7 @@ package uct8086.ai.eval.runner;
 
 import uct8086.ai.eval.model.TrialEvidence;
 
+import java.nio.file.Path;
 import java.util.List;
 
 /**
@@ -15,6 +16,12 @@ public record TrialContext(
         int epoch,
         Long userId,
         int timeoutMs,
-        List<TrialEvidence.TurnEvidence> turnSink
+        List<TrialEvidence.TurnEvidence> turnSink,
+        Path workspace
 ) {
+    /** Backward-compatible constructor (no per-trial workspace sandbox). */
+    public TrialContext(String runId, String caseId, int epoch, Long userId, int timeoutMs,
+                        List<TrialEvidence.TurnEvidence> turnSink) {
+        this(runId, caseId, epoch, userId, timeoutMs, turnSink, null);
+    }
 }

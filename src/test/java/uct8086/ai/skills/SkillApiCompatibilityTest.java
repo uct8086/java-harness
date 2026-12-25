@@ -23,6 +23,7 @@ import uct8086.ai.mcp.McpClientService;
 import uct8086.ai.mcp.McpConfigManager;
 import uct8086.ai.mcp.McpConnectionManager;
 import uct8086.ai.memory.MemoryConsolidationService;
+import uct8086.ai.memory.MemoryMaintenanceService;
 import uct8086.ai.memory.MemoryService;
 import uct8086.ai.memory.MemoryStore;
 import uct8086.ai.tasks.TaskManager;
@@ -67,6 +68,7 @@ class SkillApiCompatibilityTest {
                 mock(MemoryStore.class),
                 mock(MemoryService.class),
                 mock(MemoryConsolidationService.class),
+                mock(MemoryMaintenanceService.class),
                 mock(TaskManager.class),
                 mock(McpClientService.class),
                 mock(McpConfigManager.class),
