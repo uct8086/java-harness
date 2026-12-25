@@ -102,18 +102,21 @@ async function onSubmit() {
 <style scoped>
 .login-page {
   min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
-  grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr);
   background: var(--paper);
+  overflow-x: hidden;
 }
 
 .login-brand {
   position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 32px;
-  padding: clamp(32px, 6vw, 72px);
+  gap: clamp(24px, 5vh, 48px);
+  padding: clamp(28px, 4.6vw, 64px);
   color: var(--ink-text);
   background:
     radial-gradient(circle at 12% 8%, rgba(180, 83, 9, .24), transparent 26rem),
@@ -143,6 +146,7 @@ async function onSubmit() {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .brand-mark {
@@ -161,42 +165,53 @@ async function onSubmit() {
 }
 
 .brand-kicker {
+  min-width: 0;
   font-size: 10px;
-  letter-spacing: .2em;
+  line-height: 1.6;
+  letter-spacing: .18em;
   color: rgba(236, 231, 217, .62);
+  overflow-wrap: anywhere;
 }
 
 .brand-main {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  max-width: 34ch;
+  gap: 16px;
+  width: 100%;
+  max-width: min(100%, 34rem);
 }
 
 .brand-title {
+  margin: 0;
   font-family: var(--font-serif);
-  font-size: clamp(38px, 5.4vw, 66px);
-  line-height: 1.02;
+  font-size: clamp(40px, 4.4vw, 62px);
+  line-height: 1.06;
   font-weight: 600;
   letter-spacing: -.01em;
   color: #f8f4e8;
 }
 
 .brand-lead {
-  font-size: 13.5px;
-  line-height: 1.75;
+  margin: 0;
+  max-width: 44ch;
+  font-size: 14px;
+  line-height: 1.8;
   color: rgba(236, 231, 217, .72);
 }
 
 .brand-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 18px;
+  gap: 8px 16px;
   padding-top: 14px;
   border-top: 1px solid var(--ink-line);
   font-size: 9px;
-  letter-spacing: .16em;
+  letter-spacing: .14em;
   color: rgba(236, 231, 217, .45);
+}
+
+.brand-meta span {
+  white-space: nowrap;
 }
 
 .brand-foot {
@@ -211,17 +226,20 @@ async function onSubmit() {
 }
 
 .login-panel {
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: clamp(24px, 5vw, 64px);
+  padding: clamp(24px, 4vw, 56px);
   background:
     radial-gradient(rgba(20, 26, 46, .06) 0.7px, transparent 0.7px) 0 0 / 18px 18px,
     linear-gradient(180deg, rgba(255, 253, 248, .7), rgba(243, 237, 224, 0) 45%);
 }
 
 .login-card {
-  width: min(420px, 100%);
+  width: 100%;
+  max-width: 420px;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -268,24 +286,45 @@ async function onSubmit() {
 
 @media (max-width: 860px) {
   .login-page {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .login-brand {
-    padding: 24px 20px;
-    gap: 18px;
+    padding: 26px 20px 24px;
+    gap: 20px;
+  }
+
+  .brand-main {
+    max-width: 100%;
+    gap: 12px;
   }
 
   .brand-title {
-    font-size: clamp(30px, 8vw, 42px);
+    font-size: clamp(32px, 9vw, 44px);
+    line-height: 1.04;
   }
 
   .brand-lead {
-    max-width: 60ch;
+    max-width: 100%;
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  .brand-meta {
+    gap: 6px 12px;
+    padding-top: 10px;
+    font-size: 8.5px;
+    letter-spacing: .12em;
   }
 
   .login-panel {
-    padding: 24px 16px 36px;
+    padding: 24px 16px 32px;
+    align-items: flex-start;
+  }
+
+  .login-card {
+    max-width: 100%;
+    padding: 22px 18px;
   }
 }
 </style>

@@ -70,7 +70,7 @@
 
 | 路由 | 对接 API | 功能 |
 |------|----------|------|
-| `/login` | `POST /api/auth/login` | 登录（Cookie Token 认证）：深墨品牌分屏 + 暖纸表单卡，保留用户名/密码校验、loading、redirect 与 `autocomplete`；校验与登录失败通过全局 Toast（`toast.err`，覆盖登录页）展示 |
+| `/login` | `POST /api/auth/login` | 登录（Cookie Token 认证）：深墨品牌分屏 + 暖纸表单卡，保留用户名/密码校验、loading、redirect 与 `autocomplete`；校验与登录失败通过全局 Toast（`toast.err`，覆盖登录页）展示；左侧品牌区标题/说明最大宽度与字号响应式调整（标题两行不异常折行、meta 单行/自适应换行），≤860px 单列堆叠并修复移动端水平溢出（卡片 `box-sizing:border-box`、`minmax(0,1fr)` 与 `overflow-x:hidden`） |
 | `/` (ChatView) | `POST /api/chat/stream`, `POST /api/chat/stream/stop`, `POST /api/chat-with-context`, `GET /api/sessions/{id}/messages` | 对话界面：SSE 流式、工具调用记录、Token 消耗、参考来源引用（`done.citations` / `AgentLoopResult.citations`）；运行中显示「■ 停止生成」按钮并真正取消后端流（保留已生成部分回复）；全高布局，消息区独立滚动、输入区固定在底部；会话切换/新建/刷新，`Ctrl/⌘+Enter` 发送；卸载时调用后端 stop 并 abort 进行中的 SSE、清理超时 |
 | `/sessions` | — | 重定向到 `/`（会话切换/新建已合并进首页 ChatView） |
 | `/tools` | `GET /api/tools` | 工具注册表浏览：过滤工具栏（名称/描述/类别）+ 编号卡片网格（`components/tools/ToolCard.vue`，固定高度）；卡片第一行左侧显示工具名称（无 TOOL 前缀）+ 右侧编号，第二行类别/只读可写/可选参数 badges；描述溢出渐隐 +「显示全部」打开 `AppModal` 详情窗（完整描述/参数/名称复制），底部固定水平「查看详情 / 复制名称」按钮；空/加载/错误态保留 |
