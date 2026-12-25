@@ -1,6 +1,6 @@
 <script setup>
-import CopyPill from '@/components/ui/CopyPill.vue'
 import ClipText from '@/components/ui/ClipText.vue'
+import CopyButton from '@/components/ui/CopyButton.vue'
 
 defineProps({
   skill: { type: Object, required: true },
@@ -19,25 +19,28 @@ const emit = defineEmits(['view', 'edit', 'show-all'])
     :class="{ active }"
     :style="{ '--i': index }"
   >
-    <header class="skill-top">
+    <header class="skill-head">
+      <div class="skill-title-wrap">
+        <h2 class="skill-name mono" :title="skill.name">{{ skill.name }}</h2>
+        <CopyButton
+          :value="skill.name"
+          icon-only
+          title="复制技能名称"
+          :aria-label="`复制技能名称 ${skill.name}`"
+          success-text="已复制技能名称"
+        />
+      </div>
       <span class="skill-index mono">{{ number }}</span>
-      <span class="skill-tags">
-        <span
-          v-for="(token, ti) in tokens"
-          :key="ti"
-          class="meta-tag"
-          :class="token.muted ? 'meta-tag-muted' : 'meta-tag-accent'"
-        >{{ token.text }}</span>
-      </span>
     </header>
 
-    <CopyPill
-      :value="skill.name"
-      prefix="NAME"
-      copy-title="复制技能名称"
-      :aria-label="`复制技能名称 ${skill.name}`"
-      success-text="已复制技能名称"
-    />
+    <div class="skill-tags">
+      <span
+        v-for="(token, ti) in tokens"
+        :key="ti"
+        class="meta-tag"
+        :class="token.muted ? 'meta-tag-muted' : 'meta-tag-accent'"
+      >{{ token.text }}</span>
+    </div>
 
     <ClipText
       :text="skill.description || '（无描述）'"
@@ -79,12 +82,32 @@ const emit = defineEmits(['view', 'edit', 'show-all'])
   background: linear-gradient(180deg, var(--panel), var(--primary-soft));
 }
 
-.skill-top {
+.skill-head {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
   min-width: 0;
+}
+
+.skill-title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.skill-name {
+  margin: 0;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: .01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .skill-index {

@@ -1,7 +1,7 @@
 <script setup>
 import { formatTime } from '@/utils/format'
-import CopyPill from '@/components/ui/CopyPill.vue'
 import ClipText from '@/components/ui/ClipText.vue'
+import CopyButton from '@/components/ui/CopyButton.vue'
 
 defineProps({
   entry: { type: Object, required: true },
@@ -19,16 +19,17 @@ const emit = defineEmits(['edit', 'delete', 'show-all'])
         <span v-if="entry.kind && entry.kind !== 'fact'" class="meta-tag mono">{{ entry.kind }}</span>
         <span v-if="entry.verified" class="badge badge-success">已验证</span>
       </div>
-      <span class="memory-time mono">{{ formatTime(entry.createdAt) }}</span>
+      <div class="memory-top-right">
+        <span class="memory-time mono">{{ formatTime(entry.createdAt) }}</span>
+        <CopyButton
+          :value="entry.id"
+          label="复制ID"
+          title="复制记忆 ID"
+          :aria-label="`复制记忆 ID ${entry.id}`"
+          success-text="已复制记忆 ID"
+        />
+      </div>
     </header>
-
-    <CopyPill
-      :value="entry.id"
-      prefix="ID"
-      copy-title="复制记忆 ID"
-      :aria-label="`复制记忆 ID ${entry.id}`"
-      success-text="已复制记忆 ID"
-    />
 
     <ClipText :text="entry.content" @show-all="emit('show-all', entry)" />
 
@@ -70,6 +71,13 @@ const emit = defineEmits(['edit', 'delete', 'show-all'])
   gap: 5px;
   min-width: 0;
   overflow: hidden;
+}
+
+.memory-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .memory-time {

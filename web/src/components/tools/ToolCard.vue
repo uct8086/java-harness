@@ -1,7 +1,6 @@
 <script setup>
 import { copyToClipboard } from '@/utils/display'
 import { useToast } from '@/composables/useToast'
-import CopyPill from '@/components/ui/CopyPill.vue'
 import ClipText from '@/components/ui/ClipText.vue'
 
 const props = defineProps({
@@ -22,23 +21,17 @@ async function copyName() {
 <template>
   <article class="tool-card card stagger-item" :style="{ '--i': index }">
     <header class="tool-top">
+      <h2 class="tool-name mono" :title="tool.name">{{ tool.name }}</h2>
       <span class="tool-index mono">{{ tool.indexLabel }}</span>
-      <div class="tool-badges">
-        <span v-if="tool.category" class="badge badge-info">{{ tool.category }}</span>
-        <span class="badge" :class="tool.isReadOnly ? 'badge-success' : 'badge-warning'">
-          {{ tool.isReadOnly ? '只读' : '可写' }}
-        </span>
-        <span v-for="p in tool.paramLabels" :key="p" class="meta-tag">param · {{ p }}</span>
-      </div>
     </header>
 
-    <CopyPill
-      :value="tool.name"
-      prefix="TOOL"
-      copy-title="复制工具名称"
-      :aria-label="`复制工具名称 ${tool.name}`"
-      success-text="已复制工具名称"
-    />
+    <div class="tool-badges">
+      <span v-if="tool.category" class="badge badge-info">{{ tool.category }}</span>
+      <span class="badge" :class="tool.isReadOnly ? 'badge-success' : 'badge-warning'">
+        {{ tool.isReadOnly ? '只读' : '可写' }}
+      </span>
+      <span v-for="p in tool.paramLabels" :key="p" class="meta-tag">param · {{ p }}</span>
+    </div>
 
     <ClipText
       :text="tool.description || '（无描述）'"
@@ -83,6 +76,19 @@ async function copyName() {
   min-width: 0;
 }
 
+.tool-name {
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: .01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tool-index {
   flex-shrink: 0;
   color: var(--accent);
@@ -93,9 +99,9 @@ async function copyName() {
   display: flex;
   flex-wrap: nowrap;
   gap: 5px;
-  justify-content: flex-end;
   min-width: 0;
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .tool-badges .badge,

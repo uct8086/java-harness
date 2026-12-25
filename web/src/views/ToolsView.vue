@@ -4,7 +4,7 @@ import { listTools } from '@/api/client'
 import { apiErrorMessage } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import AppModal from '@/components/ui/AppModal.vue'
-import CopyPill from '@/components/ui/CopyPill.vue'
+import CopyButton from '@/components/ui/CopyButton.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ToolCard from '@/components/tools/ToolCard.vue'
 import { useToast } from '@/composables/useToast'
@@ -147,10 +147,10 @@ onMounted(load)
           </span>
           <span class="mono tool-detail-index">#{{ detailTool.indexLabel }}</span>
         </div>
-        <CopyPill
+        <CopyButton
           :value="detailTool.name"
-          prefix="TOOL"
-          copy-title="复制工具名称"
+          label="复制名称"
+          title="复制工具名称"
           :aria-label="`复制工具名称 ${detailTool.name}`"
           success-text="已复制工具名称"
         />

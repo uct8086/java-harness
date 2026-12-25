@@ -9,11 +9,12 @@ import {
   searchMemory
 } from '@/api/client'
 import { formatTime } from '@/utils/format'
-import { apiErrorMessage, copyToClipboard, truncateText } from '@/utils/display'
+import { apiErrorMessage, truncateText } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import CopyButton from '@/components/ui/CopyButton.vue'
 import MemoryCard from '@/components/memory/MemoryCard.vue'
 import { useToast } from '@/composables/useToast'
 
@@ -159,12 +160,6 @@ function editFromDetail() {
   openEdit(entry)
 }
 
-async function copyDetailId() {
-  const ok = await copyToClipboard(detailEntry.value?.id)
-  if (ok) toast.ok('已复制记忆 ID')
-  else toast.err('复制失败，请手动选择 ID')
-}
-
 function cancelDelete() {
   if (deleting.value) return
   deleteOpen.value = false
@@ -294,19 +289,21 @@ onMounted(load)
       @close="closeDetail"
     >
       <div v-if="detailEntry" class="memory-detail">
-        <div class="memory-detail-tags">
-          <span class="badge badge-info">{{ detailEntry.category || 'general' }}</span>
-          <span v-if="detailEntry.kind" class="meta-tag mono">{{ detailEntry.kind }}</span>
-          <span v-if="detailEntry.verified" class="badge badge-success">已验证</span>
-          <span class="meta-tag mono">status · {{ detailEntry.status || 'active' }}</span>
-          <span class="meta-tag mono">P{{ detailEntry.importance ?? '-' }}</span>
-        </div>
-        <div class="memory-detail-id">
-          <span class="memory-detail-id-label mono">ID</span>
-          <span class="memory-detail-id-value mono">{{ detailEntry.id }}</span>
-          <button type="button" class="btn btn-sm memory-detail-copy" @click="copyDetailId">
-            复制 ID
-          </button>
+        <div class="memory-detail-head">
+          <div class="memory-detail-tags">
+            <span class="badge badge-info">{{ detailEntry.category || 'general' }}</span>
+            <span v-if="detailEntry.kind" class="meta-tag mono">{{ detailEntry.kind }}</span>
+            <span v-if="detailEntry.verified" class="badge badge-success">已验证</span>
+            <span class="meta-tag mono">status · {{ detailEntry.status || 'active' }}</span>
+            <span class="meta-tag mono">P{{ detailEntry.importance ?? '-' }}</span>
+          </div>
+          <CopyButton
+            :value="detailEntry.id"
+            label="复制 ID"
+            title="复制记忆 ID"
+            :aria-label="`复制记忆 ID ${detailEntry.id}`"
+            success-text="已复制记忆 ID"
+          />
         </div>
         <div class="memory-detail-meta mono">
           <span>created · {{ formatTime(detailEntry.createdAt) }}</span>
@@ -363,36 +360,17 @@ onMounted(load)
   gap: 6px;
 }
 
-.memory-detail-id {
+.memory-detail-head {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
   min-width: 0;
-  padding: 7px 8px 7px 11px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--panel-soft);
 }
 
-.memory-detail-id-label {
-  flex-shrink: 0;
-  font-size: 10px;
-  letter-spacing: .1em;
-  color: var(--text-faint);
-}
-
-.memory-detail-id-value {
+.memory-detail-head .memory-detail-tags {
   flex: 1;
   min-width: 0;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--text-muted);
-  word-break: break-all;
-  user-select: all;
-}
-
-.memory-detail-copy {
-  flex-shrink: 0;
 }
 
 .memory-detail-meta {

@@ -7,7 +7,7 @@ import PageHeader from '@/components/ui/PageHeader.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import AppDrawer from '@/components/ui/AppDrawer.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
-import CopyPill from '@/components/ui/CopyPill.vue'
+import CopyButton from '@/components/ui/CopyButton.vue'
 import Markdown from '@/components/Markdown.vue'
 import SkillCard from '@/components/skills/SkillCard.vue'
 import SkillEditDialog from '@/components/skills/SkillEditDialog.vue'
@@ -425,10 +425,11 @@ onMounted(load)
               <div class="skill-meta-row">
                 <dt class="skill-meta-key"><span class="mono">NAME</span> 名称</dt>
                 <dd class="skill-meta-val skill-meta-name">
-                  <CopyPill
+                  <span class="skill-drawer-name mono">{{ selected.name }}</span>
+                  <CopyButton
                     :value="selected.name"
-                    prefix="NAME"
-                    copy-title="复制技能名称"
+                    icon-only
+                    title="复制技能名称"
                     :aria-label="`复制技能名称 ${selected.name}`"
                     success-text="已复制技能名称"
                   />
@@ -616,7 +617,17 @@ onMounted(load)
 }
 
 .skill-meta-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   max-width: 360px;
+}
+
+.skill-drawer-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--text);
 }
 
 .skill-meta-empty {
