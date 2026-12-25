@@ -6,9 +6,13 @@ import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTranspor
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.ToolCallback;
@@ -30,6 +34,17 @@ import java.time.Duration;
 public class McpConnectionManager implements DisposableBean {
 
     private static final Logger log = LoggerFactory.getLogger(McpConnectionManager.class);
+
+    private static final Pattern AUTH_SCHEME_PATTERN =
+            Pattern.compile("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+");
+    private static final Pattern AUTH_HEADER_PATTERN =
+            Pattern.compile("(?i)\\b(authorization)\\b(\\s*[:=]\\s*)([^\\r\\n]+)");
+    private static final Pattern URL_USERINFO_PATTERN =
+            Pattern.compile("(https?://)[^\\s/@]+@");
+    private static final Pattern URL_QUERY_PATTERN =
+            Pattern.compile("(https?://[^\\s?#]+)\\?[^\\s#]*");
+    private static final Pattern SENSITIVE_KV_PATTERN =
+            Pattern.compile("(?i)\\b(access[_-]?token|refresh[_-]?token|token|api[_-]?key|apikey|password|passwd|secret)\\b(\\s*[:=]\\s*)([^\\s,;\"'&]+)");
 
     private final McpConfigManager configManager;
     private final HarnessProperties properties;
@@ -68,7 +83,7 @@ public class McpConnectionManager implements DisposableBean {
                 log.info("MCP connected (user {}): {} ({} tools)", userId, config.name(),
                         client.listTools() != null ? client.listTools().tools().size() : 0);
             } catch (Exception e) {
-                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                String msg = describeError(e);
                 errors.put(config.id(), msg);
                 log.error("MCP connection failed (user {}): {} — {}", userId, config.name(), msg);
             }
@@ -126,6 +141,61 @@ public class McpConnectionManager implements DisposableBean {
     }
 
     // ---- internals ----
+
+    /**
+     * Build a readable error description that preserves the top-level message and appends
+     * the cause chain down to the root cause (exception type + message), e.g.
+     * {@code Client failed to initialize by explicit API call [cause: ConnectException: Connection refused]}.
+     *
+     * <p>Sensitive values (Authorization headers, Bearer/Basic tokens, URL credentials/query
+     * strings, token/password/api-key key/value pairs) are redacted so the error can be
+     * surfaced in logs and the UI safely.
+     */
+    static String describeError(Throwable error) {
+        if (error == null) {
+            return "unknown error";
+        }
+        String topMessage = sanitizeErrorText(error.getMessage());
+        StringBuilder sb = new StringBuilder();
+        sb.append(topMessage != null && !topMessage.isBlank()
+                ? topMessage : error.getClass().getSimpleName());
+
+        List<String> causes = new ArrayList<>();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        seen.add(error);
+        Throwable cause = error.getCause();
+        while (cause != null && seen.add(cause)) {
+            String msg = sanitizeErrorText(cause.getMessage());
+            String desc = cause.getClass().getSimpleName();
+            if (msg != null && !msg.isBlank()) {
+                desc += ": " + msg;
+            }
+            if (!causes.contains(desc)) {
+                causes.add(desc);
+            }
+            cause = cause.getCause();
+        }
+        if (!causes.isEmpty()) {
+            sb.append(" [cause: ").append(String.join(" <- ", causes)).append("]");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Redact credentials/tokens and URL query strings (which may carry tokens) from an
+     * error message. Host/path of URLs are kept for diagnosis.
+     */
+    static String sanitizeErrorText(String text) {
+        if (text == null) {
+            return null;
+        }
+        String sanitized = AUTH_SCHEME_PATTERN.matcher(text).replaceAll("$1 ***");
+        sanitized = AUTH_HEADER_PATTERN.matcher(sanitized).replaceAll("$1$2***");
+        sanitized = URL_USERINFO_PATTERN.matcher(sanitized).replaceAll("$1***@");
+        sanitized = URL_QUERY_PATTERN.matcher(sanitized).replaceAll("$1?***");
+        sanitized = SENSITIVE_KV_PATTERN.matcher(sanitized).replaceAll("$1$2***");
+        return sanitized;
+    }
 
     private McpSyncClient createClient(McpServerConfig config) {
         // Only Streamable HTTP is supported. The "sse" type (deprecated HTTP+SSE

@@ -9,7 +9,9 @@ import java.util.List;
  * The deprecated HTTP+SSE ("sse") type is also accepted for backward compatibility
  * and routed through the Streamable HTTP transport.
  *
- * <p>Configs are persisted per user under {@code .uct8086/mcp-servers/{userId}.json}.
+ * <p>Configs are persisted per user in MySQL ({@code harness_mcp_server} table). Legacy
+ * {@code .uct8086/mcp-servers/{userId}.json} files are imported once into the database
+ * when that user has no DB configs yet.
  */
 public record McpServerConfig(
         String id,
