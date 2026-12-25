@@ -170,7 +170,7 @@
       <div class="node"><div class="n-name">会话管理</div><div class="n-cls">core.session.SessionManager</div><div class="n-desc">内存会话 + 消息历史（⚠ 不持久化）</div></div>
       <div class="node"><div class="n-name">提示词组装</div><div class="n-cls">core.prompt.PromptAssembler</div><div class="n-desc">注入 tools/skills/memory/安全规则</div></div>
       <div class="node"><div class="n-name">成本追踪</div><div class="n-cls">core.cost.CostTracker</div><div class="n-desc">Token 用量统计</div></div>
-      <div class="node"><div class="n-name">多 Agent 协调</div><div class="n-cls">coordinator.AgentCoordinator</div><div class="n-desc">子 Agent / 团队编排</div></div>
+      <div class="node"><div class="n-name">多 Agent 协调</div><div class="n-cls">coordinator.SubagentRegistry</div><div class="n-desc">子代理状态 / 深度限制 / Redis 分布式</div></div>
     </div>
   </div>
 
@@ -343,7 +343,7 @@ memoryStore.search(keyword)
   <tr><td>core.cost</td><td><code>CostTracker</code></td><td>Token 成本统计</td></tr>
   <tr><td>core.command</td><td><code>CommandRegistry</code></td><td>斜杠命令</td></tr>
   <tr><td>core.config</td><td><code>HarnessProperties</code></td><td>配置属性绑定</td></tr>
-  <tr><td>coordinator</td><td><code>AgentCoordinator</code> / <code>TeamRegistry</code></td><td>多 Agent 协调</td></tr>
+  <tr><td>coordinator</td><td><code>SubagentRegistry</code> / <code>RedisSubagentRegistry</code> / <code>InMemorySubagentRegistry</code></td><td>多 Agent 协调（Redis 分布式/内存回退、深度限制）</td></tr>
   <tr><td>mcp</td><td><code>McpClientService</code></td><td>MCP 客户端（Stub）</td></tr>
   <tr><td>memory</td><td><code>FileMemoryStore</code> / <code>memory.uct8086.ai.MemoryEntry</code></td><td>记忆持久化</td></tr>
   <tr><td>skills</td><td><code>SkillLoader</code> / <code>SkillRegistry</code></td><td>技能加载</td></tr>

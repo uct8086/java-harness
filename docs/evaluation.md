@@ -7,7 +7,14 @@
 > 每 trial 独立 workspace 沙箱 + Outcome 文件/只读 DB 终态断言（A3，P1）、生产失败回灌（B1：脱敏草稿 +
 > 自定义 Case 持久化 + Suite 动态合并）、定时/手动 Synthetic Canary + Webhook 告警（B2）、
 > CI/发布门禁（B2：门禁脚本 + GitHub Actions + deploy 可选集成），以及仅评测用户可见的 Web 评测工作台
-> （C：`/eval` 路由守卫与导航过滤、回灌草稿弹窗、自定义 Case 删除、Canary 弹窗、指标 hover 解释）。
+> （C：`/eval` 路由守卫与导航过滤、回灌草稿弹窗、自定义 Case 编辑/删除、Canary 弹窗、指标 hover 解释）。
+> P2 阶段 A 进一步增加：RunManifest 的 system prompt / tool schema 版本指纹与 Prompt 变体记录、
+> 单 run 模型/温度/Prompt 覆盖、A/B Experiments（多变体并行建 run + 指标对比）、自定义 Case 编辑 UI、
+> 以及 Canary 运行态（currentRunId/startedAt/trigger/owner）的 Redis 共享（§4.3）。
+> P2 阶段 B 进一步增加：LLM Judge 人工复核表 `eval_judge_review`（单人复核后写覆盖）、trial 级复核
+> API 与 `GET /api/eval/calibration` 校准统计（混淆矩阵/agreement/Cohen's kappa/coverage/category·risk 切片）、
+> Trial 抽屉人工复核控件与运行详情校准摘要卡片（§15、§18）；同时 `deploy.sh`/`deploy.ps1` 增加发布审批门、
+> 镜像快照/版本化、失败自动回滚、手动 `--rollback` 与 `--dry-run`（见 [deployment.md](./deployment.md) 6.6）。
 >
 > 设计严格参考 `agent-evaluation.md` 的七部分框架/四类证据/Verdict 与分母口径/pass@1、pass@k、pass^k/
 > Wilson CI/切片/门禁/离线重评，并借用 Inspect AI（Task/Sample/Solver/Scorer/epoch/三态分数/日志）与
@@ -26,10 +33,13 @@
 | 升级项 | 解决什么问题 | 怎么用（关键 API / 命令 / UI） | 对应章节 | 关键配置 | 已知限制 |
 |---|---|---|---|---|---|
 | ① Fixture 隔离（A2） | 评测依赖共享用户记忆/知识/MCP 导致用例互相污染、不可复现 | Suite/Case YAML 声明 `fixture.{memories,knowledge,mcp_servers,workspace_files}`；suite 默认 + case 追加/覆盖；trial 开始 seed 到评测用户 `mofete` 和独立 workspace，`finally` 只清理本 trial 创建的资源（dedupe 到 baseline 的不删）；`conversation-understanding` 已自带星巴克记忆 fixture；`GET /api/eval/trials/{id}` 可查 `evidence.fixture` | §2.2、§8.1、§8.2 | `uct8086.ai.eval.eval-username`（默认 `mofete`）、`eval-user-id` 兜底 | seed 失败 trial 记 `ERROR`（`fixture_seed_failed:`）；cleanup 失败只记录不改 verdict；业务 DB 不按 trial 整体重置 |
-| ② 生产失败回灌（B1） | 生产失败样本无法沉淀成可重复运行的回归用例 | `POST /api/eval/cases/draft {trialId?/traceId?/sessionId?}`（优先级 trial > trace > session）生成脱敏草稿 → 人工编辑 → `POST /api/eval/cases` 保存到 `eval_custom_case` → `SuiteRegistry` 动态合并进 `custom-cases` 或已有 suite；UI：顶部「＋ 回灌用例」、Trial 抽屉「生成评测用例草稿」、Trials 行「转用例」；`GET/POST/PUT/DELETE /api/eval/cases` | §3、§15 | `draft-max-turns=10`、`draft-max-turn-chars=4000`、`draft-max-total-chars=12000`；`allowed-usernames` | 脱敏为正则（8 类），需人工复核；不自动把 observed `finalOutput` 写入 `output_contains`；不自动发布/审批；无已有自定义 case 编辑 UI（PUT API 可用，或删除重建） |
+| ② 生产失败回灌（B1） | 生产失败样本无法沉淀成可重复运行的回归用例 | `POST /api/eval/cases/draft {trialId?/traceId?/sessionId?}`（优先级 trial > trace > session）生成脱敏草稿 → 人工编辑 → `POST /api/eval/cases` 保存到 `eval_custom_case` → `SuiteRegistry` 动态合并进 `custom-cases` 或已有 suite；UI：顶部「＋ 回灌用例」、Trial 抽屉「生成评测用例草稿」、Trials 行「转用例」；套件抽屉自定义 case「编辑/删除」；`GET/POST/PUT/DELETE /api/eval/cases` | §3、§15 | `draft-max-turns=10`、`draft-max-turn-chars=4000`、`draft-max-total-chars=12000`；`allowed-usernames` | 脱敏为正则（8 类），需人工复核；不自动把 observed `finalOutput` 写入 `output_contains`；不自动发布/审批；编辑 UI 不重新脱敏，需人工复核 |
 | ③ Outcome / 沙箱 P1（A3） | 仅文本断言无法验证文件/数据库终态，且 trial 会污染工作目录 | 每 trial 独立 workspace；`assertions.outcome` 支持 `files_exist/files_not_exist/file_contains/file_equals/file_regex/file_sha256` 与只读 `db_queries`（单条 SELECT/WITH/SHOW/DESCRIBE/EXPLAIN；`scalar`/`row_count`，`expected` 必填）；`OutcomeGrader`（`outcome-v1`，required）仅在声明 `assertions.outcome` 时启用；trial 结束默认删除沙箱 | §2.3、§8.1、§9 | `workspace-root`（默认 `<working-directory>/.uct8086/eval-workspaces`）、`keep-workspace=false`、`outcome-max-file-bytes=524288`、`outcome-max-total-bytes=4194304`、`db-query-timeout-seconds=10`、`db-query-max-rows=1000` | 不支持业务写库副作用检测/回滚、完整业务 DB 重置、容器级隔离、写库断言；旧 `expected_outcome/forbidden_outcome/workspace_result/initial_state` 仍按 unsupported（trial UNSCORED + 门禁失败） |
-| ④ 定时 Canary + Webhook 告警（B2） | 上线后回归无法被持续、自动地发现与告警 | `uct8086.ai.eval.canary.enabled=true` 启用 `@Scheduled`（默认 false，cron 默认每 6 小时）；手动 `POST /api/eval/canary/run` 不受开关限制；`GET /api/eval/canary/status`、`GET /api/eval/canary/events?limit=`；UI：指挥条 `CANARY · ON/OFF/—` → `EvalCanaryDialog`；Webhook（json/slack）+ 冷却；事件表 `eval_canary_event` | §4.1、§15、§17 | `uct8086.ai.eval.canary.*` / `EVAL_CANARY_*`（enabled/cron/suite-id/epochs/name-prefix/poll-interval-ms/timeout-ms/alert-webhook-url/alert-format/alert-on-*/alert-cooldown-seconds/dashboard-url） | 单实例内存并发锁（多副本不互斥、重启丢运行中标记）；进程内轮询（崩溃可能缺事件）；超时不取消 run；真实执行产生 LLM 费用；默认关闭；需手工执行 v4 迁移（bundled 自动） |
+| ④ 定时 Canary + Webhook 告警（B2 + P1 分布式锁/超时取消 + P2 运行态共享） | 上线后回归无法被持续、自动地发现与告警 | `uct8086.ai.eval.canary.enabled=true` 启用 `@Scheduled`（默认 false，cron 默认每 6 小时）；手动 `POST /api/eval/canary/run` 不受开关限制；`GET /api/eval/canary/status`、`GET /api/eval/canary/events?limit=`；UI：指挥条 `CANARY · ON/OFF/—` → `EvalCanaryDialog`；Webhook（json/slack）+ 冷却；事件表 `eval_canary_event`；分布式锁 `harness:eval:canary:lock`；当前运行态 `harness:eval:canary:current`（Redis 共享 + owner/TTL）；超时调用幂等 `cancelRun` | §4.1、§15、§17 | `uct8086.ai.eval.canary.*` / `EVAL_CANARY_*`（enabled/cron/suite-id/epochs/name-prefix/poll-interval-ms/timeout-ms/alert-webhook-url/alert-format/alert-on-*/alert-cooldown-seconds/dashboard-url） | 进程内轮询（崩溃可能缺事件、无持久化调度/租约）；Redis 不可用时锁与运行态均降级内存（多副本互斥/共享失效）；真实执行产生 LLM 费用；默认关闭；需手工执行 v4/v5 迁移（bundled 自动） |
 | ⑤ CI / 发布门禁（B2） | 发布前缺少可阻断的回归门禁与可归档报告 | `scripts/eval-gate.sh`（bash+curl+python3）/ `scripts/eval-gate.ps1`（PowerShell，无 python/jq 依赖）：登录 mofete → 自动选 baseline → 起 run → 轮询 → 写 `eval-reports/<suite>-<时间>-<runId前8位>.json` → 退出码 0/1/2；`.github/workflows/eval-gate.yml`（dispatch/call + artifact）；`deploy.sh --eval-gate` / `deploy.ps1 -EvalGate`（默认关闭，健康检查后执行，失败阻断部署） | §4.2、§17、[deployment.md](./deployment.md) 6.5 | `EVAL_BASE_URL`、`EVAL_USERNAME`、`EVAL_PASSWORD`；脚本参数见 §4.2（`--suite/--epochs/--baseline-run-id/--ignore-regression/--timeout-seconds/--poll-seconds/--report-dir/--name`） | 需 runner/脚本能访问已部署后端；自动 baseline 只选同 suite COMPLETED 且非 `[CANARY]`/`[CI]` 的运行，找不到则不带 baseline；后端 `auto-baseline=true` 仍可能自动附带比较（需 `--ignore-regression` 或设 `auto-baseline=false`） |
+| ⑥ P2-A：版本指纹 / 单 run 覆盖 / A/B Experiments | 评测无法追踪 system prompt / tool schema 版本，也无法在不改服务配置的情况下对比模型/Prompt 变体 | `POST /api/eval/runs` 新增可选 `agentModel, judgeModel, temperature(0..2), systemPromptSuffix(≤2000), promptVariant(≤64), variantName(≤64)`；`RunManifest` 新增 `systemPromptHash, toolSchemasHash, promptVariant, systemPromptSuffix, systemPromptSuffixHash`；`POST /api/eval/experiments` 一次创建 1..8 个 variant run，`GET /api/eval/experiments/{experimentId}` / `GET /api/eval/experiments?suiteId=` 查询各 variant 指标与 baseline delta/regression | §4.3、§13、§15 | 无新增配置项；A/B 复用 `eval.max-epochs`、`gateOverrides`、`baselineRunId`；迁移 `migration_add_eval_v5.sql` | 覆盖仅作用于当前 run（不污染全局配置）；suffix 仅用于评测可控对比；A/B 不自动审批/发布；无自动显著性检验（仅现有 Wilson/bootstrap CI）；Redis 不可用时 Canary 运行态降级为单实例内存 |
+| ⑦ P2-B：LLM Judge 人工复核与校准统计 | 有 judge 结果但无人工标签/一致率统计，无法评估 judge 可靠性 | `POST/GET/DELETE /api/eval/trials/{trialId}/judge-review`（单 trial 单复核，后写覆盖并记录 reviewer 与 judge 快照）；`GET /api/eval/calibration?runId=&suiteId=` 返回 reviewedCount/coverage/混淆矩阵/agreementRate/Cohen's kappa/humanPassRate/judgePassRate/未复核与非可判定计数/category·risk 切片；UI：Trial 抽屉人工复核控件 + 运行详情「Judge 校准摘要」卡 | §18、§15 | 无新增配置项；迁移 `migration_add_eval_v6.sql`（新表 `eval_judge_review`） | 单人复核（无多评审/历史版本/仲裁）；校准基于 trial 当前 scores（rescore 后即时变化）；无 judge 的 SCORED trial 回退整体 verdict 并在 `judgeSource` 标明；kappa 在样本为 0/单类别退化时返回 null；小样本不稳定；无自动报警/阻断门禁 |
+| ⑧ P2-B：发布审批 / 版本化 / 自动回滚 / `--rollback` | 发布缺少审批门、版本化状态与失败自动回退，门禁失败后容器可能已替换 | `deploy.sh` / `deploy.ps1` 新增 `--require-approval`/`--approved-by`（或 env `DEPLOY_APPROVAL_ID`/`RELEASE_APPROVAL_ID`）、`--no-auto-rollback`、`--dry-run`、`--rollback`；部署前 `docker tag` 备份旧镜像、成功后打 `:<git短sha>` 版本 tag、`.deploy-state/state.json` 记录 known-good/lastAttempt/审批/eval gate；失败默认回滚并再次健康检查 | [deployment.md](./deployment.md) 6.6 | 无新增 backend 配置；env `DEPLOY_APPROVAL_ID`/`RELEASE_APPROVAL_ID`、`DEPLOY_STATE_DIR`、`DEPLOY_FAKE`（测试钩子） | 仅单机 Compose 镜像级回滚；**不回滚 DB 数据/迁移/数据卷**；无蓝绿/K8s；状态为本地文件且无并发部署锁；首次部署或镜像被清理后无快照可回滚；详见 deployment 6.6 |
 | 权限隔离 + 前端可见性（A1 + C） | 防止普通用户误用评测 API 或看到评测数据 | `mofete`（`ROLE_EVAL`，初始密码 `mofete123`，**生产务必修改**）；`uct8086.ai.eval.allowed-usernames` 默认 `["mofete"]`（`EVAL_ALLOWED_USERS`，**不按 ROLE_ADMIN 放行**）；`/api/eval/**` 由 `EvalAccessInterceptor` 保护（未登录 401 / 非名单 403 JSON）；`/api/auth/me` 与 `/api/auth/login` 返回 `canEvaluate`；前端仅 mofete 可见「评测」菜单，`/eval` 路由 `evalOnly` 守卫重定向 `/`，`EvaluationView` 403 回退 `/` | §2.1、§15 | `allowed-usernames` / `EVAL_ALLOWED_USERS`、`eval-username` / `EVAL_USERNAME` | 仅用户名 allow-list，不是通用 RBAC/多租户权限；`mofete` 为受信评测管理员，可按 sessionId/traceId 跨用户读取生产会话（有审计日志、只记 id/计数不打印原文） |
 
 ### 0.2 快速开始
@@ -50,6 +60,10 @@
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v3.sql
   # Canary 事件表：eval_canary_event
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v4.sql
+  # A/B 实验列：eval_run.experiment_id / experiment_name / variant_name + idx_eval_run_experiment
+  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v5.sql
+  # P2-B LLM Judge 人工复核表：eval_judge_review
+  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v6.sql
   # MCP 配置持久化：harness_mcp_server（fixture.mcp_servers 依赖）
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_mcp_v1.sql
   ```
@@ -185,7 +199,7 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
 
 #### 0.2.7 生产失败回灌 / 自定义 Case 操作
 
-- **UI 流程**（仅 mofete）：① 顶部「＋ 回灌用例」选择来源（Trial/Trace/Session）→ 生成草稿；或 Trial 抽屉底部「生成评测用例草稿」（预填 trialId 自动生成）；或 Trials 行「转用例」；② 草稿阶段查看来源摘要与脱敏计数（`已自动脱敏 N 处` / `未发现敏感信息` / 截断提示），编辑套件/case 字段/turns/断言/rubric，或展开「高级完整 JSON」直接编辑（保留 `fixture`/`expected_trace`/`safety`/`outcome`/预算）；③ `overwrite` 复选框 + 保存（`POST /api/eval/cases`）；409 可勾选覆盖重试；④ 保存后套件卡片显示 `自定义 +N`，套件抽屉中自定义 case 带 `自定义` badge 与「删除」（悬浮 ConfirmDialog 确认，仅删数据库自定义用例、不删 YAML）。
+- **UI 流程**（仅 mofete）：① 顶部「＋ 回灌用例」选择来源（Trial/Trace/Session）→ 生成草稿；或 Trial 抽屉底部「生成评测用例草稿」（预填 trialId 自动生成）；或 Trials 行「转用例」；② 草稿阶段查看来源摘要与脱敏计数（`已自动脱敏 N 处` / `未发现敏感信息` / 截断提示），编辑套件/case 字段/turns/断言/rubric，或展开「高级完整 JSON」直接编辑（保留 `fixture`/`expected_trace`/`safety`/`outcome`/预算）；③ `overwrite` 复选框 + 保存（`POST /api/eval/cases`）；409 可勾选覆盖重试；④ 保存后套件卡片显示 `自定义 +N`，套件抽屉中自定义 case 带 `自定义` badge 与「编辑/删除」（编辑打开同一弹窗的 edit 模式，锁定 suiteId/case.id，调用 `PUT /api/eval/cases/{caseId}` 并自增版本；删除悬浮 ConfirmDialog 确认，仅删数据库自定义用例、不删 YAML）。
 - **API 流程**（curl 示例见 §15.2）：
   ```bash
   curl -b cookies.txt -H 'Content-Type: application/json' -X POST \
@@ -207,7 +221,7 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
 - **脱敏局限**：`EvalRedactor` 为规则正则，覆盖 `EMAIL/PHONE/ID_CARD/BANK_CARD/SECRET/REDACTED/WECHAT/QQ` 8 类且幂等；不能保证识别所有自定义敏感信息（内部代号、业务敏感词、未列出格式等）；`assertions`/`safety`/`quality_rubric` 中的期望约束不脱敏、保持原样；原文**先完整脱敏再截断**（单 turn 4000、总 12000 字符、最多最近 10 个 user turn），截断/脱敏后均需人工复核。草稿默认不写 `output_contains`（避免把当前错误输出当期望）。
 - **只读 SQL 限制**：`assertions.outcome.db_queries` 只接受单条 `SELECT/WITH/SHOW/DESCRIBE(DESC)/EXPLAIN`；拒绝多语句/分号与写库/DDL/事务等关键字（含 `WITH ... DELETE` 等）；执行使用只读连接 + 事务回滚 + `db-query-timeout-seconds=10` + `db-query-max-rows=1000`；SQL 由套件管理员编写，需自行保证只读、索引与性能；**不执行写库、不重置业务 DB**。
 - **Workspace 沙箱与限额**：每 trial 独立目录 `<workspace-root>/<runId-slug>/<caseId-slug>-e<epoch>-<随机后缀>`，默认根目录 `{working-directory}/.uct8086/eval-workspaces`，默认 trial 结束删除（`keep-workspace=true` 保留用于排查，需手工清理）；`workspace_files`/outcome 路径必须为相对路径、拒绝绝对路径/盘符/`.`/`..`/越界；文件内容快照单文件上限 512KB、总量 4MB，超出只保留 size+sha256 并标 `truncated=true`（依赖内容的断言会 FAIL 并给出原因）。
-- **Canary 成本与并发**：默认关闭；开启后会按 cron 真实调用 LLM 产生费用，请按预算设置 `suite-id`/`epochs`/`cron`；并发锁与 `currentRunId` 是单实例内存状态（多副本不互斥、重启丢失进行中监控），超时不会取消 run；Webhook 失败信息会截断并脱敏 URL；冷却仅锚定同 suite `SENT`/`FAILED` 事件。
+- **Canary 成本与并发**：默认关闭；开启后会按 cron 真实调用 LLM 产生费用，请按预算设置 `suite-id`/`epochs`/`cron`；并发由分布式锁 `harness:eval:canary:lock` 保证单实例执行（Redis 不可用时降级内存锁并 WARN，多副本互斥失效）；当前运行态 `harness:eval:canary:current`（runId/startedAt/trigger/ownerInstance/status，TTL+owner 条件清除）在 Redis 共享，Redis 不可用时安全回退本实例内存并 WARN；重启仍会丢失进行中监控；超时调用幂等 `cancelRun` 取消 run；Webhook 失败信息会截断并脱敏 URL；冷却仅锚定同 suite `SENT`/`FAILED` 事件。
 - **CI 门禁**：runner 必须能访问已部署后端；`EVAL_PASSWORD` 使用 secret；`eval-reports/` 已 gitignore；自动 baseline 排除 `[CANARY]`/`[CI]` 运行，若需要在无显式 baseline 时严格不做回归判定，可设 `uct8086.ai.eval.auto-baseline=false` 或使用 `--ignore-regression`。
 
 ### 0.4 文档导航
@@ -239,8 +253,11 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
 - **Web 前端评测工作台已实现（V1 + C 阶段）**：`/eval` 仅允许名单用户（默认 `mofete`）可见；非名单用户无评测菜单、
   直达 `/eval` 被重定向 `/`、API 403 亦回退 `/`；包含套件/运行/Trials/门禁/基线/发起弹窗、回灌草稿弹窗、自定义
   Case 删除、Canary 弹窗与指标 hover 解释（§15.3、[web-frontend.md](./web-frontend.md)）。
+- **P2 阶段 B 已实现人工复核与校准统计**：`eval_judge_review` 单 trial 单复核表、复核 CRUD API、
+  `GET /api/eval/calibration`（混淆矩阵/agreement/Cohen's kappa/coverage/切片）、Trial 抽屉复核控件与
+  运行详情校准摘要卡（§18、§15.3）；发布审批/版本化/自动回滚/`--rollback` 见 [deployment.md](./deployment.md) 6.6。
 - **不做**：发布审批流/通用角色权限体系（评测使用 allow-list 用户名，不按 ROLE_ADMIN 放行）、每 trial 业务 DB 完整
-  重置/容器隔离、写库副作用断言、自动发布；后续路线图见 §19。
+  重置/容器隔离、写库副作用断言、自动发布、多评委/仲裁/历史版本复核；后续路线图见 §19。
 - 默认包含两个可解释、可修改的套件：`conversation-understanding`、`smoke-compliance`（见 §8.3）。
 
 ## 2. A 阶段（后端基础）升级：评测用户、Fixture 隔离与 Outcome/沙箱（P1）
@@ -470,8 +487,12 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
   `scheduledTick()` 仅在 `uct8086.ai.eval.canary.enabled=true` 时提交 `trigger("SCHEDULE", null)`；
   默认 `enabled=false`。手动 API `POST /api/eval/canary/run` 不受 `enabled` 限制（便于随时演练/验证）。
 - **触发**（`trigger(triggeredBy, operatorUserId)`）：
-  1. 内存 `AtomicBoolean` 并发保护：已有 canary 在跑时返回 `EvalError.Conflict("Canary 正在运行")`
-     （手动 API → 409 `conflict`；调度 tick 记录 INFO 并跳过）——**单实例内存锁**，多实例部署不互斥；
+  1. 分布式锁 + 本地并发保护：先以 `RedisLockService.tryLock("harness:eval:canary:lock",
+     timeoutMs + 60s)` 抢占（`SET NX PX` + owner token；监控轮询期间按 TTL/3 周期 best-effort `renew`，
+     `finally` 用 Lua 比较 owner 释放）；抢占失败或本地 `AtomicBoolean` 已占用时返回
+     `EvalError.Conflict("Canary 正在运行")`（手动 API → 409 `conflict`；调度 tick 记录 INFO 并跳过）。
+     Redis 不可用时锁降级为进程内锁并 WARN（单实例仍互斥，多副本互斥失效）；未提交/校验失败时 `finally`
+     释放锁并复位 `running`/`currentRunId`；
   2. 校验 `canary.suiteId` 存在于 `SuiteRegistry`（否则 400），`canary.epochs` 在 `1..eval.max-epochs`
      （否则 400）；
   3. 评测用户解析：`EvalAccessService.resolveEvalUserId(null)` 解析 `eval-username`（默认 `mofete`）；
@@ -485,16 +506,28 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
   5. 以 `new EvalRunRequest(suiteId, epochs, "<namePrefix> <suiteId> <UTC ISO 时间>",
      "scheduled synthetic canary", null, baselineRunId, List.of())` 启动 run；拿到 `RunSummary` 后
      `accepted=true` 立即返回（手动 API 200），监控在虚拟线程 executor 中异步执行；
-  6. `finally` 保证任何启动失败/异常都会释放 `running` 与 `currentRunId`。
+  6. 同时写共享运行态到 `CanaryRuntimeStore`：Redis key `harness:eval:canary:current`（JSON：
+     `runId/startedAt/trigger/owner/ownerInstance/status=RUNNING`，TTL = timeoutMs + 60s，owner 为
+     `instanceId:随机`；监控续租时按 owner 条件续 TTL）。正常结束/超时取消/启动失败时按 owner 条件清除
+     （Lua compare-by-owner + DEL）；Redis 不可用时降级到本实例内存状态并 WARN；
+  7. `finally` 保证任何启动失败/异常都会释放 `running`、`currentRunId` 与共享运行态。
 - **监控**（虚拟线程 executor，轮询 `EvalRunService.getRunDetail(runId, baselineRunId)`）：
   - 每 `pollIntervalMs`（默认 3000）轮询直到 `status ∈ {COMPLETED, FAILED, CANCELLED}` 或超过
-    `timeoutMs`（默认 1800000 = 30 分钟）；超时不取消 run，仅记录原状态并在原因中加入 `canary_timeout`；
-  - 监控异常（查询 detail 抛错等）被捕获：记录 `monitor_error` 告警原因并照常尝试告警/写事件/写日志，
-    `running` 必定复位；若事件写入本身失败也只记日志，不影响后续触发。
+    `timeoutMs`（默认 1800000 = 30 分钟）；超时调用幂等 `EvalRunService.cancelRun(runId,
+    "canary timeout after <timeoutMs>ms", null)`（run 已终态时原样返回不抛 Conflict）；取消成功会再刷新一次
+    detail，使 CANCELLED 状态按 `alert-on-run-error` 产生 `run_CANCELLED`；取消异常/NotFound 仅 WARN，
+    不阻塞超时事件记录与锁释放；
+- 监控异常（查询 detail 抛错等）被捕获：记录 `monitor_error` 告警原因并照常尝试告警/写事件/写日志，
+  `running` 必定复位、锁必定释放；每次监控最多写一条事件（`outcomeRecorded` 防重复）；
+  若事件写入本身失败也只记日志，不影响后续触发。
+- **跨实例运行态读取**：`status()` 优先读 `CanaryRuntimeStore.read()`（Redis `/ 内存回退`），返回
+  `running`、`currentRunId`、`currentRunStartedAt`、`currentTrigger`、`currentOwnerInstance`、
+  `currentRunStatus`；共享状态不存在时回退本地 `running`/`currentRunId`/共享锁占用检测。任意副本
+  在监控期间查询 status 都能看到同一个 runId/startedAt/trigger/owner。
 - **告警原因**（`CanaryAlertSupport.evaluateAlertReasons`，`LinkedHashSet` 去重）：
   | 条件 | 开关 | 告警原因 |
   |---|---|---|
-  | 监控超时（原状态任意） | 始终 | `canary_timeout` |
+| 监控超时（原状态任意；随后取消 run） | 始终 | `canary_timeout`（取消成功且刷新为 CANCELLED 时按下一行附 `run_CANCELLED`） |
   | run `FAILED` / `CANCELLED` | `alertOnRunError` | `run_FAILED` / `run_CANCELLED` |
   | `gate != null && !gate.passed` | `alertOnGateFail` | `gate.reasons` 全部；为空时回退 `gate_failed` |
   | `baselineComparison != null && compatible && regression` | `alertOnRegression` | `baselineComparison.regressions` 全部；为空时回退 `baseline_regression` |
@@ -510,6 +543,9 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
   alertTriggered/alertReasonsJson(JSON 数组)/webhookStatus/webhookError/passAt1/gatePassed/createdAt`）。
   持久化由 `EvalCanaryEventEntity`/`EvalCanaryEventMapper` + `EvalCanaryEventService`
   （`save/listRecent/latest/findCooldownAnchor`，limit 1..100）实现。
+- **指标与报表**：Micrometer 指标 `uct8086.eval.canary.runs`（tags: `outcome=passed|failed|error|timeout|locked`；
+  `locked` 含本地运行中/分布式锁占用/定时 tick 跳过）；PromQL 与 `eval_run`/`eval_trial`/`eval_canary_event`
+  MySQL 报表（含 pass@1 重算口径）见 [observability.md](./observability.md)。
 - **Webhook notifier**：`EvalAlertNotifier.send(CanaryAlertPayload) -> AlertSendResult(status, error)`；
   `WebhookEvalAlertNotifier`（`@Component`）使用 JDK `HttpClient` POST，连接/请求超时 5s，
   `Content-Type: application/json`，**永不向调度器抛异常**：
@@ -553,6 +589,8 @@ GET  /api/eval/canary/status
   "enabled": false, "cron": "0 0 */6 * * *", "suiteId": "smoke-compliance", "epochs": 1,
   "webhookConfigured": true, "alertFormat": "json", "alertCooldownSeconds": 1800,
   "running": false, "currentRunId": null,
+  "currentRunStartedAt": null, "currentTrigger": null,
+  "currentOwnerInstance": null, "currentRunStatus": null,
   "lastEvent": null | CanaryEventView,
   "recentEvents": [CanaryEventView, ...]   // 最近 10 条，按 createdAt desc
 }
@@ -572,8 +610,10 @@ webhookError, passAt1, gatePassed, createdAt}`；`alertReasons` 为事件表 `al
 
 **Canary 局限（明确声明）**：
 
-- 并发锁与 `currentRunId` 为**单实例内存状态**：多实例/容器副本可能各自触发；重启后丢失运行中标记；
-  旧 run 本身仍在 DB 中继续执行，但对应监控线程会中断（不会补写事件）。需要分布式锁/任务租约是后续扩展。
+- 并发由 Redis 分布式锁 `harness:eval:canary:lock` 保证跨实例互斥；**Redis 不可用时降级为进程内锁并 WARN**，
+  此时多副本可能各自触发（降级期间互斥失效）；运行态共享 key `harness:eval:canary:current` 同样安全回退
+  本实例内存并 WARN（多副本 status 不再一致）；重启会丢失进行中监控标记；旧 run 本身仍在 DB 中继续执行，
+  但对应监控线程会中断（不会补写事件）；持久化调度/任务租约仍是后续扩展。
 - 监控靠进程内轮询（非事件驱动）；进程崩溃时事件可能缺失；`monitor_error` 在 detail 查询异常时产生，
   不会自动重试该 run。
 - 真实执行会调用 LLM 产生**真实费用与耗时**（默认 `smoke-compliance`、epochs=1 以控制成本），需在
@@ -705,11 +745,98 @@ Gitee Go 可直接建一个 Shell 步骤执行 `bash scripts/eval-gate.sh ...`�
 - `deploy.sh` 在 `set -euo pipefail` 下用 `set +e` 捕获 gate 退出码以输出明确错误；`deploy.ps1`
   通过独立 PowerShell 子进程运行 gate 并检查 `$LASTEXITCODE`。
 
+### 4.3 P2 阶段 A：版本指纹、单 run 覆盖、A/B Experiments 与 Canary 运行态共享
+
+#### 4.3.1 RunManifest 版本指纹
+
+`RunManifest`（旧 JSON 反序列化兼容，新增字段均可空）新增：
+
+| 字段 | 含义 / 计算方式 |
+|---|---|
+| `systemPromptHash` | 对 `PromptAssembler.buildBaseSystemPrompt(Set<String> excludedTools)` 的 SHA-256（64 位 hex）。基础骨架只包含身份说明、静态工具列表、Knowledge/RAG 引导、orchestration 引导与 safety 规则；**不包含**用户动态 skills、memory、RAG 注入、`additionalContext` 或用户输入，因此同一部署下稳定可复现。`PromptAssembler.buildSystemPrompt(additionalContext, excludedTools)` 保持原有拼接顺序与行为。 |
+| `toolSchemasHash` | 对当前可用内置工具（`ToolRegistry`）+ 已缓存 MCP 工具（`McpConnectionManager.getCachedToolCallbacks(evalUserId)`，只读、无网络副作用）的 name + description + inputSchema（未声明时使用固定 permissive schema）+ category/readOnly 按工具名排序后做 SHA-256；与注册顺序无关。 |
+| `promptVariant` | 可选 Prompt 实验名（≤64，去除首尾空白），用于 PE 对比分组。 |
+| `systemPromptSuffix` | 可选追加 system prompt 的规范化文本（≤2000，去除危险控制字符；空白视为 null）；写入 manifest 前经 `EvalRedactor` 脱敏（密钥/PII 模式不会泄漏）。 |
+| `systemPromptSuffixHash` | 规范化后、脱敏前 suffix 的 SHA-256，用于确认实际生效的 suffix 是否一致。 |
+
+manifest 的 `agentModel/temperature/judgeModel` 记录**实际生效值**（覆盖优先，否则配置默认），
+`configSnapshot.eval.judgeModelSource` 为 `run-override | configured | main-model-fallback`，
+并记录 `configSnapshot.eval.runOverrides`（实际覆盖摘要，suffix 同样脱敏；不含 API Key/token/密码）。
+
+#### 4.3.2 单 run 模型 / 温度 / Prompt 覆盖
+
+- **API**：`POST /api/eval/runs` 请求新增可选字段：
+  `agentModel`（≤128，禁止空白/控制字符）、`judgeModel`（同上）、`temperature`（0..2，有限数）、
+  `systemPromptSuffix`（≤2000，去除危险控制字符，空白视为 null）、`promptVariant`（≤64）、
+  `variantName`（≤64）。非法值统一 400 `bad_request`；不传时保持原有配置行为。
+- **透传**：`EvalRunService` 规范化后形成每个 run 独立的 `EvalRunOverrides` →
+  `TrialRunner`/`TrialContext` → `AgentEngineEvalSolver` → `AgentEngine.execute(..., AgentRunOptions)`；
+  `LlmJudgeGrader.grade(caseDef, evidence, judgeModelOverride)` 使用显式 judge model 构造
+  `OpenAiChatOptions`。所有覆盖只作用于当前 run/trial 的请求对象，**不修改全局配置或 `HarnessProperties`**，
+  并发或 A/B 变体 run 互不影响。
+- **模型解析**：覆盖 model 经 `ModelOptionResolver.resolveModel(...)` 显式解析并设置到
+  `OpenAiChatOptions.model`，绝不回退 Spring AI 内置默认 `gpt-5-mini`；未覆盖时沿用原配置路径。
+- **System prompt**：suffix 追加在静态基础 prompt 之后（`--- System Prompt Suffix ---`），
+  遵循长度/控制字符限制；仅用于评测可控对比，不建议包含敏感信息（manifest 保存的是经 `EvalRedactor`
+  脱敏后的 suffix 与原始 hash；若 suffix 含被脱敏模式，resume 读取 manifest 脱敏文本时无法完全复现原始
+  suffix，因此请勿在 suffix 中写入真实 secret/token）。
+- **恢复/重评**：`resume` 从 manifest 恢复实际 model/temperature/judgeModel/suffix 以保持可复现；
+  `rescore` 仍按当前 grader/judge 配置离线重评（manifest 保留原指纹字段并更新 `rescoredAt`）。
+
+#### 4.3.3 A/B Experiments API
+
+- **`POST /api/eval/experiments`**（需评测权限）：
+  ```json
+  {
+    "name": "exp-1",
+    "suiteId": "smoke-compliance",
+    "epochs": 1,
+    "note": "可选备注",
+    "gateOverrides": {"min_pass_at_1": 0.8},
+    "baselineRunId": "<同套件已完成 runId>",
+    "variants": [
+      {"name": "control"},
+      {"name": "candidate", "agentModel": "deepseek-v4-pro", "judgeModel": "deepseek-flash",
+       "temperature": 0.2, "systemPromptSuffix": "Be concise.", "promptVariant": "pe-v2"}
+    ]
+  }
+  ```
+  校验：`variants` 数量 1..8；variant `name` 非空、≤64、去重（大小写不敏感）；`suiteId` 存在且有效；
+  `epochs`/`gateOverrides`/`baselineRunId` 与建 run 一致；各 variant 覆盖字段按单 run 规则校验。
+  每个 variant 创建一条 `eval_run`，共享 UUID `experimentId`、`experimentName`、各自 `variantName`；
+  所有 variant 先完成校验与 plan 后再落库（校验失败 atomic，不创建任何 run）；若落库中途失败，
+  已插入的 run 标记 `FAILED`（`experiment creation failed: ...`）且不启动执行。成功返回 201：
+  `{experimentId, name, suiteId, epochs, note, baselineRunId, createdAt, status, runs:[{runId, variantName,
+  variant, status, run, metrics, slices, gate, baselineComparison}]}`；run 异步执行，不要求同步等待。
+- **`GET /api/eval/experiments/{experimentId}`**：返回同一结构；`runs` 按 variant 映射，包含该 run 的
+  `RunSummary`、`RunMetrics`（pass@1/pass@k/pass^k/coverage/safety/p95/avgCost/costPerSuccess 等）、
+  `slices`、`gate` 与相对 baseline 的 `BaselineComparison`（delta/regression；baseline 缺失或不可比较时
+  对应字段为 null，不影响查询）。未知 experimentId 404，需评测权限。
+- **`GET /api/eval/experiments?suiteId=`**：按 `experiment_id` 分组返回实验摘要
+  `{experimentId, name, suiteId, status, runCount, createdAt}`（`createdAt desc`）。
+- 与既有单 run API、baseline/auto-baseline/gate/rescore/canary 兼容；A/B 只负责建 run 与查询对比，
+  **不自动审批/发布**，也不做自动显著性检验（仅复用现有 Wilson/bootstrap CI 与基线 delta/回归标记）。
+
+#### 4.3.4 自定义 Case 编辑 UI
+
+套件抽屉中自定义 case 增加「编辑」按钮（`@click.stop` + `aria-label`），父级 `EvaluationView`
+通过 `GET /api/eval/cases?suiteId=` 取回完整 `CustomCaseView` 后打开 `EvalCaseDraftDialog` 的 edit 模式：
+标题/按钮/Toast 区分、锁定 suiteId 与 case.id、保留来源与未展示字段、校验/409 提示、成功后调用
+`PUT /api/eval/cases/{caseId}?suiteId=`（版本号由后端自增）并刷新套件列表/详情；编辑模式不重新脱敏。
+
+#### 4.3.5 迁移
+
+`docker/mysql/init/migration_add_eval_v5.sql` 为 `eval_run` 增加可空列
+`experiment_id VARCHAR(36)`、`experiment_name VARCHAR(200)`、`variant_name VARCHAR(64)` 与索引
+`idx_eval_run_experiment(experiment_id)`；MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，脚本使用
+`information_schema` + 动态 `PREPARE/EXECUTE` 逐列检测，可安全重复执行。`init.sql` 已同步，
+`migrate.sh` 检测缺列/缺索引时自动执行并校验；宿主机/外部 MySQL 需手工执行一次（见 §17）。
+
 ## 5. 七部分框架映射
 
 | # | 框架部分 | java-harness 实现（V1 + A/B1/B2/C） |
 |---|---|---|
-| 1 | 目标与被测版本 | `RunManifest`：suite id/version/hash、case 数/列表、epochs、plannedTrials、模型与温度、judge 模型/提示词版本、grader 名称+版本、appVersion/gitCommit/java/os、限额/并发/超时、createdBy、evalUserId、配置快照（脱敏，不含 API Key/密码/token） |
+| 1 | 目标与被测版本 | `RunManifest`：suite id/version/hash、case 数/列表、epochs、plannedTrials、实际生效模型与温度、judge 模型/提示词版本、system prompt/tool schema hash、promptVariant/systemPromptSuffix(+hash)、grader 名称+版本、appVersion/gitCommit/java/os、限额/并发/超时、createdBy、evalUserId、配置快照（脱敏，不含 API Key/密码/token） |
 | 2 | Eval Case / Suite | `src/main/resources/eval/suites/*.yaml`（可选外部 `uct8086.ai.eval.suite-dir` 覆盖/合并）；`SuiteYamlLoader` 校验并计算 SHA-256 hash；无效套件在 API/启动日志明确标 `valid=false` + `errors` |
 | 3 | Trial Runner 与环境 | `EvalRunService` 异步执行（virtual thread executor）+ `TrialRunner` 每 trial 硬超时（virtual thread + timeout）；`AgentEngineEvalSolver` 每 trial 新建独立 session、case 内多轮共享同一 session；A 阶段新增每 trial 独立 workspace 沙箱 + fixture seed/cleanup（`EvalFixtureService`/`TrialWorkspaceManager`）+ 评测用户解析；B2 Canary 复用同一 runner；`(run_id, case_id, epoch)` 唯一键幂等续跑；支持取消/恢复 |
 | 4 | 证据采集 | `TrialEvidence`：Trace 事件快照、Final Output、Operational Metrics（tokens/cost/duration/toolCalls）、Outcome（声明 `assertions.outcome` 时为工作区文件快照 + 只读 DB 检查，否则 null）、Fixture seed/cleanup 审计 |
@@ -1098,11 +1225,14 @@ Prompt 只包含 rubric、用户 turns、finalOutput、citations 与截断后的
 ## 13. Run Manifest 与运行生命周期
 
 - `RunManifest` 记录：suite id/version/hash、case 数、选中的 `caseIds`、epochs、plannedTrials、agent model/
-  temperature、实际 judge model（配置优先，空则记录解析出的主模型）与 prompt 版本/来源、appVersion、
+  temperature（单 run 覆盖优先，否则配置默认）、实际 judge model（单 run 覆盖 > 配置 > 主模型回退）与
+  prompt 版本/来源、`systemPromptHash`/`toolSchemasHash`（静态基础 prompt 与内置+缓存 MCP 工具 schema 的
+  SHA-256）、`promptVariant`、`systemPromptSuffix`（脱敏）与 `systemPromptSuffixHash`、appVersion、
   `GIT_COMMIT`（若可得）、java/os、grader 名称+版本列表、
   concurrency/trialTimeoutMs/maxTurns、createdBy、evalUserId（trial/fixture 实际使用的评测用户）、
   startedAt、rescore 时间、生效 gate、脱敏配置快照
-  （conversation/memory/rag/observability/eval 关键项，**不包含 API Key/token/密码**）。
+  （conversation/memory/rag/observability/eval 关键项，含 `runOverrides` 摘要，**不包含 API Key/token/密码**）；
+  旧 JSON 缺少新字段时反序列化为 null，保持向后兼容。
 - 运行状态：`PENDING → RUNNING → COMPLETED / FAILED / CANCELLED`。
 - 幂等/续跑：`eval_trial` 唯一键 `(run_id, case_id, epoch)`；执行前按 key 查已有记录，已完成（非 CANCELLED）
   trial 直接复用跳过 solver。`POST /runs/{id}/resume` 仅用于 `FAILED`/`CANCELLED`（且不在执行中），要求当前 suite
@@ -1138,7 +1268,7 @@ Prompt 只包含 rubric、用户 turns、finalOutput、citations 与截断后的
 |---|---|---|
 | GET | `/api/eval/suites` | 套件摘要数组：`id,name,version,description,caseCount,categories,risks,hash,valid,errors,source,customCaseCount,customCaseIds`（每次请求合并 `eval_custom_case` enabled 行） |
 | GET | `/api/eval/suites/{id}` | 套件详情（含完整 cases 定义与 `customCaseCount/customCaseIds`；无效套件仍返回 `valid=false` + `errors`；纯自定义 suite 动态合成） |
-| POST | `/api/eval/runs` | 启动异步运行，body `{suiteId, epochs?, name?, note?, gateOverrides?, baselineRunId?, caseIds?}`；201 返回 `RunSummary`（立即返回，可能 PENDING/RUNNING） |
+| POST | `/api/eval/runs` | 启动异步运行，body `{suiteId, epochs?, name?, note?, gateOverrides?, baselineRunId?, caseIds?, agentModel?, judgeModel?, temperature?, systemPromptSuffix?, promptVariant?, variantName?}`（覆盖字段校验见 §4.3.2，非法 400）；201 返回 `RunSummary`（含 `experimentId/experimentName/variantName`，单 run 可为 null；立即返回，可能 PENDING/RUNNING） |
 | GET | `/api/eval/runs?limit=&offset=` | 运行摘要列表（`createdAt desc`；`limit` 1..200 默认 20） |
 | GET | `/api/eval/runs/{id}?baseline={runId}` | 完整详情：`run` 摘要、`manifest`、`metrics`（counts/passAt1/CI/passAtK/passHatK/slices/latency/cost/safety）、`slices`、`gate`、`baselineComparison`；不包含 trials 大字段 |
 | GET | `/api/eval/runs/{id}/trials?limit=&offset=&verdict=&caseId=` | trials 摘要（verdict/caseId 过滤；`limit` 1..200 默认 50、`offset` 默认 0；含 `failureReasons` 与 `scores` 摘要） |
@@ -1146,14 +1276,21 @@ Prompt 只包含 rubric、用户 turns、finalOutput、citations 与截断后的
 | POST | `/api/eval/runs/{id}/rescore` | 离线重评，返回更新后的 `RunDetail` |
 | POST | `/api/eval/runs/{id}/cancel` | 取消运行（可选 body `{reason}`），返回 `RunSummary`；状态不允许 409 |
 | POST | `/api/eval/runs/{id}/resume` | 继续未完成 trial（已完成跳过；suite hash 变化拒绝），返回 `RunSummary` |
+| POST | `/api/eval/experiments` | P2-A A/B 实验：body `{name?, suiteId, epochs?, note?, gateOverrides?, baselineRunId?, variants:[{name, agentModel?, judgeModel?, temperature?, systemPromptSuffix?, promptVariant?, note?}]}`；校验 variants 1..8 且 name 唯一非空、suite/epochs/baseline/覆盖字段合法；201 返回 `ExperimentView{experimentId,name,suiteId,epochs,note,baselineRunId,createdAt,status,runs:[ExperimentRun]}`，各 variant 异步执行；校验失败 400，suite/baseline 缺失 404 |
+| GET | `/api/eval/experiments/{experimentId}` | P2-A 实验详情：同一 `ExperimentView`，每个 `ExperimentRun` 含 `runId/variantName/variant/status/run(RunSummary)/metrics/slices/gate/baselineComparison`；未知 id 404 |
+| GET | `/api/eval/experiments?suiteId=` | P2-A 实验摘要列表 `{experimentId,name,suiteId,status,runCount,createdAt}`（`createdAt desc`，可按 suite 过滤） |
 | POST | `/api/eval/cases/draft` | B1 草稿生成：body `{trialId?,traceId?,sessionId?}`（优先 trialId）；200 `EvalCaseDraft`（脱敏 case + redaction + source）；缺失全部参数 400；trial/trace/session 不存在 404；证据/消息为空或读取失败 400 |
 | GET | `/api/eval/cases?suiteId=` | 列出自定义 case（`suiteId` 省略 = 全部）；返回 `CustomCaseView[]`（含完整 `case` 便于编辑） |
 | POST | `/api/eval/cases` | 保存自定义 case：body `{suiteId?, case:{EvalCase}, sourceTraceId?, sourceSessionId?, sourceTrialId?, overwrite?}`；201 `CustomCaseView`（`suiteId,caseId,version,enabled,sourceTraceId,sourceSessionId,sourceTrialId,createdBy,createdAt,updatedAt,case`）；校验失败 400、冲突 409 |
 | PUT | `/api/eval/cases/{caseId}?suiteId=` | 更新已存在自定义 case（同 POST 更新语义；`suiteId` 省略 = `custom-cases`；body 同上）；不存在 404、`case.id` 与路径不一致 400、YAML 冲突 409 |
 | DELETE | `/api/eval/cases/{caseId}?suiteId=` | 删除自定义 case（`suiteId` 默认 `custom-cases`）；200 `{deleted:true}`；不存在或仅 YAML 中已有该 id → 404（不删 YAML） |
-| GET | `/api/eval/canary/status` | B2 Canary 状态：`enabled,cron,suiteId,epochs,webhookConfigured,alertFormat,alertCooldownSeconds,running,currentRunId,lastEvent,recentEvents` |
+| GET | `/api/eval/canary/status` | B2 Canary 状态：`enabled,cron,suiteId,epochs,webhookConfigured,alertFormat,alertCooldownSeconds,running,currentRunId,lastEvent,recentEvents,currentRunStartedAt,currentTrigger,currentOwnerInstance,currentRunStatus`（运行态优先读共享 Redis `harness:eval:canary:current`，多副本一致；Redis 不可用回退本实例内存） |
 | POST | `/api/eval/canary/run` | B2 手动触发 Canary：200 `CanaryTriggerResult{accepted:true,run:RunSummary}`；并发运行 409 `conflict`；suite/epochs/评测用户校验失败 400 `bad_request`；`triggeredBy=MANUAL`、操作人取 `CurrentUser.requireId()` |
 | GET | `/api/eval/canary/events?limit=20` | B2 最近 canary 事件（`createdAt desc`；limit 1..100 越界夹取）；返回 `CanaryEventView[]` |
+| POST | `/api/eval/trials/{trialId}/judge-review` | P2-B 保存/覆盖人工复核：body `{humanPass:boolean, humanScore?:number, note?:string}`；200 `JudgeReviewView`；`humanPass` 必填、`humanScore` 0..1（4 位小数）、`note` ≤1000 字符；trial/所属 run 不存在 404；校验失败 400；单 trial 单复核（后写覆盖 reviewer 信息与 judge 快照） |
+| GET | `/api/eval/trials/{trialId}/judge-review` | P2-B 查询该 trial 当前人工复核 `JudgeReviewView`；trial 不存在或尚未复核 404 `not_found` |
+| DELETE | `/api/eval/trials/{trialId}/judge-review` | P2-B 删除该 trial 的唯一人工复核：200 `{deleted:true}`；trial 不存在或复核不存在 404 |
+| GET | `/api/eval/calibration?suiteId=&runId=` | P2-B Judge 校准统计：`suiteId` 或 `runId` 至少提供一个（缺省 400；两者同时提供时校验 run 属于 suite）；返回 `CalibrationReport`（reviewedCount/totalScoredTrials/coverage/totalCoverage/混淆矩阵/agreementRate/cohenKappa/humanPassRate/judgePassRate/未复核与不可判定计数/judgeSourceCounts/byCategory/byRisk）；runId 不存在 404 |
 
 ### 15.1 B1 接口契约（C 阶段前端已对接）
 
@@ -1185,6 +1322,18 @@ curl -b cookies.txt http://localhost:9081/api/eval/suites/smoke-compliance
 curl -b cookies.txt -H 'Content-Type: application/json' -X POST \
   -d '{"suiteId":"smoke-compliance","epochs":2,"name":"smoke run","gateOverrides":{"min_pass_at_1":0.8},"caseIds":["fixed-word-reply"]}' \
   http://localhost:9081/api/eval/runs
+
+# 单 run 覆盖（模型/温度/追加 system prompt/Prompt 变体；不改服务配置）
+curl -b cookies.txt -H 'Content-Type: application/json' -X POST \
+  -d '{"suiteId":"smoke-compliance","epochs":1,"agentModel":"deepseek-v4-pro","judgeModel":"deepseek-flash","temperature":0.2,"systemPromptSuffix":"Be concise and cite sources.","promptVariant":"pe-v2","variantName":"candidate"}' \
+  http://localhost:9081/api/eval/runs
+
+# P2-A：A/B 实验（多变体并行建 run）与查询
+curl -b cookies.txt -H 'Content-Type: application/json' -X POST \
+  -d '{"name":"exp-1","suiteId":"smoke-compliance","epochs":1,"variants":[{"name":"control"},{"name":"candidate","agentModel":"deepseek-v4-pro","temperature":0.2,"systemPromptSuffix":"Be concise.","promptVariant":"pe-v2"}]}' \
+  http://localhost:9081/api/eval/experiments
+curl -b cookies.txt http://localhost:9081/api/eval/experiments/<experimentId>
+curl -b cookies.txt 'http://localhost:9081/api/eval/experiments?suiteId=smoke-compliance'
 
 # 运行列表 / 详情（可带 baseline）
 curl -b cookies.txt 'http://localhost:9081/api/eval/runs?limit=20&offset=0'
@@ -1221,6 +1370,17 @@ curl -b cookies.txt http://localhost:9081/api/eval/suites/custom-cases
 curl -b cookies.txt http://localhost:9081/api/eval/canary/status
 curl -b cookies.txt -X POST http://localhost:9081/api/eval/canary/run
 curl -b cookies.txt 'http://localhost:9081/api/eval/canary/events?limit=20'
+
+# P2-B：人工复核（POST 覆盖保存 / GET 查询 / DELETE 删除；humanScore/note 可省略）
+curl -b cookies.txt -H 'Content-Type: application/json' -X POST \
+  -d '{"humanPass":true,"humanScore":0.85,"note":"manual review ok"}' \
+  http://localhost:9081/api/eval/trials/<trialId>/judge-review
+curl -b cookies.txt http://localhost:9081/api/eval/trials/<trialId>/judge-review
+curl -b cookies.txt -X DELETE http://localhost:9081/api/eval/trials/<trialId>/judge-review
+
+# P2-B：校准统计（runId 或 suiteId 至少一个；可按 category/risk 查看切片）
+curl -b cookies.txt 'http://localhost:9081/api/eval/calibration?runId=<runId>'
+curl -b cookies.txt 'http://localhost:9081/api/eval/calibration?suiteId=conversation-understanding'
 ```
 
 前端对接要点：运行列表展示 `suiteId/status/gatePassed/counts/passAt1/coverage/createdAt`；详情页用
@@ -1235,8 +1395,9 @@ evidence/scores。注意 `evidence` 可能较大（含 trace 事件与 case 快�
 API 客户端封装在 `web/src/api/client.js`（`listEvalSuites/getEvalSuite/listEvalRuns/getEvalRun/listEvalTrials/
 getEvalTrial/startEvalRun/cancelEvalRun/rescoreEvalRun/resumeEvalRun`，C 阶段新增
 `draftEvalCase/listEvalCases/saveEvalCase/updateEvalCase/deleteEvalCase/getEvalCanaryStatus/runEvalCanary/
-listEvalCanaryEvents`），展示格式化集中在 `web/src/utils/evalFormat.js`（含 suite/case id 正则与 canary
-webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`（C 阶段新增 84 条，合计 322 条）。
+listEvalCanaryEvents`，P2-B 新增 `getEvalJudgeReview/saveEvalJudgeReview/deleteEvalJudgeReview/getEvalCalibration`），
+展示格式化集中在 `web/src/utils/evalFormat.js`（含 suite/case id 正则与 canary webhookStatus 映射），
+解释文案集中在 `web/src/utils/evalGlossary.js`（C 阶段新增 84 条 + P2-A 新增 `custom.edit` + P2-B 新增 18 条，当前共 341 条）。
 
 - **仅评测用户可见（C 阶段权限）**：`/eval` 路由 meta 增加 `evalOnly: true`；全局 `router.beforeEach`
   以 `getCurrentUser()` 判登录后，若 `to.meta.evalOnly && user?.canEvaluate !== true` 重定向 `{ path: '/' }`
@@ -1250,13 +1411,19 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   categories/risks badges、hash 短码、valid/errors、source），invalid 禁用发起并展示原因；点击打开 `AppDrawer`
   详情抽屉展示套件元信息与 cases（编号 turns、断言摘要、safety、qualityRubric、unsupportedReasons）；
   `customCaseIds` 命中的 case 显示 `自定义` badge 与「删除」小按钮（`customCaseIds` 安全默认 `[]`，缺字段时
-  不显示），底部「以此套件发起评测」预选 suiteId 打开运行弹窗（可多选 caseIds）。套件面板改为极简工具栏 +
+  「编辑」小按钮；缺字段时不显示），底部「以此套件发起评测」预选 suiteId 打开运行弹窗（可多选 caseIds）。套件面板改为极简工具栏 +
   紧凑卡片网格，列表占满剩余高度。
 - **自定义 Case 展示与删除（B1）**：套件抽屉的「删除」按钮 `emit('delete-case', case)` → `EvaluationView`
   弹出共享悬浮 `ConfirmDialog`（标题「删除自定义用例」，说明 suiteId/caseId、仅删数据库自定义用例、不影响
   YAML、不可撤销）→ 确认调用 `DELETE /api/eval/cases/{caseId}?suiteId=` → 成功 Toast 并刷新 `loadSuites()`
   与当前套件详情；失败 Toast（404 同样刷新以同步状态）。纯自定义套件 `source="custom"`、混合套件
   `source` 形如 `classpath+custom`，均可被 `EvalRunDialog` 选择并运行（自定义 case 带 `自定义` badge）。
+- **自定义 Case 编辑（P2-A）**：套件抽屉自定义 case 行「编辑」按钮（`@click.stop` + `aria-label`）→
+  `EvaluationView` 通过 `GET /api/eval/cases?suiteId=` 取回完整 `CustomCaseView`（含来源字段与未合并
+  suite fixture 的原始 case）→ `EvalCaseDraftDialog` edit 模式：标题「编辑自定义评测用例」、直接进入
+  表单（无来源选择阶段）、锁定 suiteId/case.id、展示来源摘要与「编辑模式不重新脱敏」提示、隐藏 overwrite
+  复选框、保留未展示字段与高级 JSON、409 冲突文案适配；保存调用 `PUT /api/eval/cases/{caseId}?suiteId=`
+  （版本自增），成功 Toast「已更新自定义用例 ...」并刷新套件列表/详情。
 - **生产失败回灌 UI（B1）**：入口为顶部指挥条「＋ 回灌用例」、`EvalTrialDrawer` 底部「生成评测用例草稿」、
   `EvalTrialsTable` 行操作「转用例」（`@click.stop` → `EvalRunDetail` → `EvaluationView`「draft-case」）。
   `EvalCaseDraftDialog` 两阶段：① 来源选择/输入（Trial ID / Trace ID / Session ID 单选 + 对应输入框，说明
@@ -1297,9 +1464,11 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
 - **运行详情**：点击运行进入详情（可「← 返回运行列表」；名称含 canary 时显示 `CANARY` badge），展示运行头、指标（pass@1 + bootstrap CI、trial
   pass rate + Wilson CI、pass@k/pass^k、coverage、多态 counts 分布、安全违规/比率、成本分列、tokens、
   P95 nearest-rank、eligible/skipped、unsupportedCases）、门禁（结论 + reasons + checks 表格 + 生效配置）、
-  切片表、基线对比（选择同套件 COMPLETED 运行传 `?baseline=`，8 项 delta 与 regressions 列表）、脱敏
+  **Judge 校准摘要卡**（`EvalCalibrationPanel`：reviewedCount/coverage/agreement/κ/未复核/混淆矩阵 TP·TN·FP·FN/
+  judge 口径来源/按 category 切片，随 trial 复核保存或 liveToken 自动刷新）、切片表、基线对比（选择同套件 COMPLETED 运行传 `?baseline=`，8 项 delta 与 regressions 列表）、脱敏
   Manifest JSON 折叠与 Trials 台账（verdict/caseId 过滤、加载更多、行操作「转用例」）；点击 trial 行打开 `AppDrawer` 抽屉展示
-  Scores/Graders、Final Output（Markdown 消毒渲染）、Turns/Transcript（含 citations / toolCalls /
+  Scores/Graders、**人工复核 Judge Review**（当前复核状态与 judge 快照/一致性/复核人、通过/不通过按钮、
+  可选 humanScore 与 note 输入、保存/二次确认删除、loading/Toast/错误内联与刷新）、Final Output（Markdown 消毒渲染）、Turns/Transcript（含 citations / toolCalls /
   traceEvents 时间线）与原始 Evidence JSON；`evidence.turns` 为空时降级展示 transcript / 顶层
   finalOutput / toolCalls；抽屉底部「生成评测用例草稿」emit `draft-case(trialId)`。详情布局压缩为紧凑运行头（返回/标题/状态/gate/操作），指标格更紧凑；门禁结论
   始终可见、checks 在门禁未通过时默认展开（通过时可折叠）；Trials 紧接指标/门禁直接可见并可滚动；切片刻度
@@ -1348,14 +1517,28 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   `CanaryStatus`/`CanaryEventView` 按 `EvalCanaryModels` 字段读取（`alertReasons` 默认 `[]`，
   `webhookStatus/webhookError/passAt1/gatePassed` 可空）。完整组件清单与已知限制见 `docs/web-frontend.md`。
 
-已知限制（前端 C 阶段）：未做已有自定义 case 的编辑 UI（`PUT /api/eval/cases/{caseId}` 已在 `client.js`
-备好，可重新回灌或删除重建）；Canary 弹窗只拉最近 20 条事件、不做自动轮询（打开/刷新/触发后刷新）；未做
+已知限制（前端 C + P2-A）：自定义 case 编辑保留原 suiteId/case.id（不支持跨套件移动或改 id）；
+Canary 弹窗只拉最近 20 条事件、不做自动轮询（打开/刷新/触发后刷新）；未做
 真实浏览器 E2E 点击冒烟，仅通过 `npm run build` 与静态检查。重启前端后建议按以下清单点验：mofete 登录
 可见「评测」菜单且能进入 `/eval`，admin/Cruise 无评测菜单且直达 `/eval`（含登录后 redirect）回到 `/`；
 从 Trial 抽屉/顶部「＋ 回灌用例」/Trials「转用例」生成草稿（Trial/Trace/Session）、查看脱敏提示、编辑
 表单/高级 JSON、保存后套件出现 `自定义 +N` 与 `自定义` badge、点删除经悬浮 Confirm 删除并刷新、用该套件
 发起评测；打开 Canary 弹窗查看状态/最近事件、点「立即运行 Canary」（或并发 409 提示）并打开对应运行
 详情；hover/focus 查看新字段/按钮/印章解释。
+
+P2-B 前端（最小可用范围）：`TrialDrawer` 在 Scores 下方新增「人工复核 Judge Review」区块——
+加载 `GET /api/eval/trials/{id}/judge-review`（404 视为尚未复核，不弹错误 Toast）；展示人工判定 badge、
+judge 快照 verdict/pass、`agreesWithJudge`、`judgeSource`、reviewer/updatedAt/score/note；提供「通过 / 不通过」
+切换按钮 + 可选 `humanScore`（0..1）+ 可选 `note`（≤1000）+ 保存（POST）与二次确认删除（DELETE）；
+保存/删除成功后 emit `review-saved` 并 Toast，失败内联错误 + Toast。`EvalRunDetail` 在门禁下方渲染
+`EvalCalibrationPanel`（`GET /api/eval/calibration?runId=`），展示 reviewedCount、coverage（scored 覆盖率）、
+totalCoverage、agreementRate、Cohen's kappa（null 显示 `—`）、human/judge pass rate、unreviewed/excluded、
+混淆矩阵 TP/TN/FP/FN、judgeSourceCounts 与可折叠 category 切片表；`review-saved` 或 `liveToken` 变化时刷新。
+`EvaluationView` 无需新增弹窗/路由；校准仅展示当前运行（按 suite 的校准通过 API `?suiteId=` 查询，未做独立 UI）。
+已知限制（P2-B）：复核为单 trial 单条（后写覆盖，无多评审/历史/仲裁 UI）；校准卡未做独立 suite 选择器、
+未做自动刷新轮询（运行活跃时随 `liveToken` 刷新）；κ 为小样本探索性指标、无显著性/置信区间；未做真实浏览器 E2E，
+仅通过 `npm run build` 验证；修复前端后建议点验：mofete 打开 Trial 抽屉保存/覆盖/删除复核、观察运行详情校准卡
+数字与 TP/TN/FP/FN 变化、404/400/403 错误提示与 Toast。
 
 ## 16. 配置（`uct8086.ai.eval.*`）
 
@@ -1425,9 +1608,10 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
 `CONVERSATION_LLM_MODEL`（`${CONVERSATION_LLM_MODEL:deepseek-flash}`）与 `RAG_RERANK_MODEL`
 （`${RAG_RERANK_MODEL:deepseek-flash}`），容器部署同样需要环境变量透传（见 [configuration.md](./configuration.md)）。
 
-## 17. 数据库与迁移（V1 + v2/v3/v4 + MCP v1）
+## 17. 数据库与迁移（V1 + v2/v3/v4/v5/v6 + MCP v1）
 
-- 新表：`eval_run`（运行清单/状态/计数/`metrics_json`/`slices_json`/`gate_json`/`manifest_json`/baseline/创建者）
+- 新表：`eval_run`（运行清单/状态/计数/`metrics_json`/`slices_json`/`gate_json`/`manifest_json`/baseline/
+  `experiment_id`/`experiment_name`/`variant_name`/创建者，索引含 `idx_eval_run_experiment(experiment_id)`）
   与 `eval_trial`（每 trial 不可变 `evidence_json`/`scores_json`，唯一键 `uk_eval_trial_run_case_epoch
 (run_id, case_id, epoch)`，索引 `run_id`/`verdict`/`case_id`）。
 - 迁移文件：`docker/mysql/init/migration_add_eval_v1.sql`（`CREATE TABLE IF NOT EXISTS`，幂等）；`init.sql`
@@ -1444,6 +1628,17 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   webhook_error/pass_at1/gate_passed/created_at`，索引 `idx_eval_canary_event_time(created_at)` 与
   `idx_eval_canary_event_run(run_id)`；幂等）；`init.sql` 末尾已追加同样 DDL（第 21 节）；
   `docker/mysql/migrate.sh` 增加 `eval_canary_event` 表检测分支并校验（存在 skip，缺失自动执行）。
+- **P2-A 新增** `docker/mysql/init/migration_add_eval_v5.sql`：为已有 `eval_run` 增量添加可空列
+  `experiment_id VARCHAR(36)`、`experiment_name VARCHAR(200)`、`variant_name VARCHAR(64)` 与索引
+  `idx_eval_run_experiment(experiment_id)`。MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，脚本通过
+  `information_schema.COLUMNS/STATISTICS` + 动态 `PREPARE/EXECUTE` 逐项检测，幂等可重复执行；
+  `init.sql` 已同步同样列/索引，`migrate.sh` 检测缺列/缺索引时自动执行并校验（存在 skip，缺失自动执行）。
+- **P2-B 新增** `docker/mysql/init/migration_add_eval_v6.sql`：`CREATE TABLE IF NOT EXISTS eval_judge_review`
+  （幂等，主键 `id` UUID；`trial_id` 唯一键 `uk_eval_judge_review_trial`，单 trial 单复核后写覆盖；
+  冗余 `run_id`/`suite_id` 便于校准按 run/suite 过滤并建索引 `idx_eval_judge_review_run`、
+  `idx_eval_judge_review_suite`；字段 `case_id/epoch/reviewer_user_id/reviewer_username/human_pass/human_score
+  (DECIMAL(5,4))/note(≤1000)/judge_verdict/judge_pass/judge_source/created_at/updated_at`）；`init.sql` 已追加
+  同结构（第 23 节），`migrate.sh` 检测 `eval_judge_review` 缺表时自动执行并最终校验（存在 skip，缺失自动执行）。
 - **MCP 配置持久化** `docker/mysql/init/migration_add_mcp_v1.sql`：`CREATE TABLE IF NOT EXISTS harness_mcp_server`
   （`id` 主键、`user_id` 隔离、`name/type/command/args_json/url/enabled/created_at/updated_at`，索引
   `idx_mcp_server_user` 与 `idx_mcp_server_user_name`；幂等）；`init.sql` 已包含同表；`migrate.sh` 检测缺表时
@@ -1454,6 +1649,8 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v2.sql
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v3.sql
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v4.sql
+  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v5.sql
+  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v6.sql
   mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_mcp_v1.sql
   # 或全新库直接执行 init.sql（已包含以上全部表与 mofete/ROLE_EVAL seed）
   ```
@@ -1461,7 +1658,11 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   `SHOW VARIABLES LIKE 'port';` 确认，避免误连 bundled 的 `127.0.0.1:3307`）。
 - **验证 SQL**：
   ```sql
-  SHOW TABLES LIKE 'eval_%';              -- eval_run / eval_trial / eval_custom_case / eval_canary_event
+  SHOW TABLES LIKE 'eval_%';              -- eval_run / eval_trial / eval_custom_case / eval_canary_event / eval_judge_review
+  SHOW COLUMNS FROM eval_run LIKE 'experiment_%';
+  SHOW COLUMNS FROM eval_run LIKE 'variant_name';
+  SHOW INDEX FROM eval_run WHERE Key_name = 'idx_eval_run_experiment';
+  SHOW INDEX FROM eval_judge_review;      -- 期望 uk_eval_judge_review_trial / idx_eval_judge_review_run / idx_eval_judge_review_suite
   SHOW TABLES LIKE 'harness_mcp_server';
   SELECT u.username, r.name FROM auth_user u
     JOIN auth_user_role ur ON ur.user_id = u.id
@@ -1470,27 +1671,136 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   ```
 - **bundled MySQL（Docker Compose 可选模式）**：`mysql-migrate` 容器在 `mysql` 健康后执行 `docker/mysql/migrate.sh`，
   按顺序检测并自动执行缺失的 `migration_add_eval_v1.sql` → `migration_add_mcp_v1.sql` → `migration_add_eval_v2.sql`
-  → `migration_add_eval_v3.sql` → `migration_add_eval_v4.sql`（以及既有 session/knowledge/trace 迁移），
+  → `migration_add_eval_v3.sql` → `migration_add_eval_v4.sql` → `migration_add_eval_v5.sql` → `migration_add_eval_v6.sql`
+  （以及既有 session/knowledge/trace 迁移），
   全部存在则 `skip`；最后校验 `eval_run`/`eval_trial`、`harness_mcp_server`、`eval_custom_case`、
-  `eval_canary_event` 与 `mofete`/`ROLE_EVAL` 关联存在，否则以非 0 退出阻断后端启动。日志查看：
+  `eval_canary_event`、`eval_judge_review`、`eval_run` 的 A/B 实验列/索引与 `mofete`/`ROLE_EVAL` 关联存在，否则以非 0 退出阻断后端启动。日志查看：
   ```bash
   docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs mysql-migrate
   ```
 - 表持久化由 MyBatis-Plus Entity/Mapper（`EvalRunEntity`/`EvalTrialEntity`/`EvalRunMapper`/`EvalTrialMapper`，
-  B1 新增 `EvalCustomCaseEntity`/`EvalCustomCaseMapper`，B2 新增 `EvalCanaryEventEntity`/`EvalCanaryEventMapper`）
-  与 `MyBatisEvalStore`/`EvalCustomCaseService`/`EvalCanaryEventService` 实现；
+  B1 新增 `EvalCustomCaseEntity`/`EvalCustomCaseMapper`，B2 新增 `EvalCanaryEventEntity`/`EvalCanaryEventMapper`，
+  P2-B 新增 `EvalJudgeReviewEntity`/`EvalJudgeReviewMapper`）与 `MyBatisEvalStore`/`EvalCustomCaseService`/
+  `EvalCanaryEventService`/`EvalJudgeReviewService` 实现；`EvalTrialMapper` 增加 `findBySuiteId`（按 suite 校准聚合），
+  `EvalStore` 增加 `listTrialsBySuiteId`；
   JSON 序列化使用注入的 `ObjectMapper`（自定义 case 快照存 `eval_custom_case.case_json`）。
 
-## 18. LLM Judge 校准与成本
+## 18. LLM Judge 人工复核与校准（含成本）
+
+### 18.1 人工复核数据模型（`eval_judge_review`）
+
+- **表**：`eval_judge_review`（`migration_add_eval_v6.sql` / `init.sql` 第 23 节；`migrate.sh` 自动检测），
+  字段：`id`(UUID PK)、`trial_id`(唯一键 `uk_eval_judge_review_trial`)、`run_id`、`suite_id`、`case_id`、`epoch`、
+  `reviewer_user_id`、`reviewer_username`、`human_pass`(NOT NULL)、`human_score`(DECIMAL(5,4) NULL)、
+  `note`(VARCHAR(1000) NULL)、`judge_verdict`/`judge_pass`/`judge_source`（复核时 judge 判定快照，可空）、
+  `created_at`/`updated_at`；索引 `idx_eval_judge_review_run(run_id)`、`idx_eval_judge_review_suite(suite_id)`。
+- **单人复核（single-reviewer）**：同一 trial **仅保留一条复核记录**；任何允许名单内的评测用户（默认 `mofete`）
+  再次 `POST` 会覆盖该记录并更新 `reviewer_*`、`human_*`、`note`、`updated_at` 与 judge 快照（`created_at` 保留），
+  不保存历史版本；`DELETE` 删除该 trial 的唯一复核（不删除 trial/评分）。这与当前用户名 allow-list 权限模型一致，
+  但**不是**多评审/仲裁/审计历史设计。
+- **API**（全部受 `/api/eval/**` 权限拦截 + `CurrentUser`，详见 §15）：
+  - `POST /api/eval/trials/{trialId}/judge-review` body `{humanPass:boolean, humanScore?:number, note?:string}`：
+    `humanPass` 必填；`humanScore` 可空、范围 0..1（服务端四舍五入到 4 位小数）；`note` 可空、≤1000 字符
+    （规范化换行、去除控制字符，空白视为 null）；校验 trial 存在且所属 run 存在；返回 `JudgeReviewView`
+    （含 `agreesWithJudge`：人工与 judge 快照均非空时比较，否则 null）。trial/run 不存在 404，非法 400。
+  - `GET /api/eval/trials/{trialId}/judge-review`：返回当前复核；trial 不存在或尚未复核 404 `not_found`。
+  - `DELETE /api/eval/trials/{trialId}/judge-review`：返回 `{deleted:true}`；trial 或复核不存在 404。
+  - `GET /api/eval/calibration?suiteId=&runId=`：`suiteId` 或 `runId` 至少一个（缺省 400；两者同时传时校验
+    run 属于该 suite，否则 400）；`runId` 不存在 404；`suiteId` 仅过滤历史 run 的 trials（不要求 suite 当前仍存在）。
+  - `eval_trial` 详情接口保持向后兼容（未把复核并入 `TrialDetail`），前端通过独立 GET 读取。
+- **日志**：`[EVAL-JUDGE-REVIEW] saved/deleted trialId=... runId=... reviewer=... humanPass=... judgeVerdict=...`
+  （不打印 note 全文）。
+
+### 18.2 judge 判定口径（校准与快照共用 `JudgeCalibrationCalculator.extractJudgeLabel`）
+
+校准统计**始终从 trial 当前 `scores_json`（GraderResult[]）与 `verdict` 提取 judge 标签**，不读取复核时的快照；
+因此 `rescore` 后校准立即反映新的 judge 结果（复核记录中的 `judge_*` 仅为保存时溯源快照，可能滞后于 rescore）。
+
+1. **候选 judge grader**：grader 名 `llm-judge`/`llm-judge*`/`judge`/`judge-*`，或 version 以 `judge-`/`llm-judge` 开头
+   （标准为 `llm-judge` + `judge-v1`）。
+2. **非 PASS/FAIL trial 排除**：只有整体 verdict 为 `SCORED_PASS`/`SCORED_FAIL` 的 trial 可进入一致性分母；
+   `LIMIT`/`ERROR`/`UNSCORED`/`CANCELLED`/`EXCLUDED`/`ZEROED`（以及 unsupported case 产生的 UNSCORED）均视为
+   **非可判定（non-decisive）**，即使其 scores 中偶然存在 judge PASS/FAIL 也 `judgePass=null`，只计入 `nonDecisiveTrials`。
+3. **单个 judge 结果**：`PASS` → judgePass=true，`FAIL` → false，`judgeVerdict=PASS/FAIL`，`judgeSource=llm-judge`；
+   judge `ERROR`/`SKIP` 不当作模型失败，回退整体 verdict（见 4）。
+4. **回退规则**（`SCORED_PASS`→true / `SCORED_FAIL`→false）：
+   - 无 judge 结果 → 回退整体 verdict，`judgeSource=trial-verdict-fallback`；
+   - 单个 judge 为 ERROR/SKIP → 回退整体 verdict，`judgeSource=trial-verdict-fallback`；
+   - 多个 judge 且全部 PASS / 全部 FAIL → 聚合为该结果，`judgeSource=llm-judge-aggregate`；
+   - 多个 judge 冲突或混合非可判定 → 回退整体 verdict，`judgeSource=trial-verdict-multi-judge`。
+   - 无 judge 且整体 verdict 非 `SCORED_PASS/SCORED_FAIL` → `judgePass=null`、`judgeSource=none`（不计入一致率分母）。
+5. **口径透明度**：`JudgeReviewView.judgeSource` 与 `CalibrationReport.judgeSourceCounts`（仅统计进入一致性分母的样本）
+   标明有多少一致率样本来自真实 `llm-judge`，多少来自整体 verdict 回退；评估 judge 校准时建议优先关注
+   `llm-judge` 来源样本（例如只对含 `quality_rubric` 的 suite/case 做 judge 校准）。
+
+### 18.3 校准统计定义与 Cohen's kappa
+
+`GET /api/eval/calibration` 返回 `CalibrationReport`（`suiteId/runId` 为生效筛选条件）：
+
+| 字段 | 定义 / 口径 |
+|---|---|
+| `totalTrials` | 筛选范围内全部 trial 数 |
+| `totalScoredTrials` | 仅 `SCORED_PASS`/`SCORED_FAIL` 的可校准 trial 数（**不含** LIMIT/ERROR/UNSCORED/CANCELLED/EXCLUDED/ZEROED） |
+| `nonDecisiveTrials` | `totalTrials - totalScoredTrials`（非 PASS/FAIL verdict） |
+| `reviewedCount` | 范围内存在人工复核的 trial 数（含非可判定 trial） |
+| `reviewedScoredCount` | 已复核且 verdict 为 SCORED_PASS/SCORED_FAIL 的 trial 数 |
+| `unreviewedCount` / `unreviewedScoredCount` | 未复核 trial 数（全部 / 仅可校准） |
+| `coverage` | `reviewedScoredCount / totalScoredTrials`；分母 0 → `null` |
+| `totalCoverage` | `reviewedCount / totalTrials`；分母 0 → `null` |
+| `decisiveReviewedCount` | 同时满足：已复核 + verdict SCORED_PASS/FAIL + judge 标签可判定（`judgePass != null`）；即**一致性分母** |
+| `excludedFromAgreementCount` / `reviewedWithoutDecisiveJudgeCount` | `reviewedCount - decisiveReviewedCount`（已复核但无可判定 judge 标签/非可判定 trial；不计入一致率分母） |
+| `confusionMatrix` | 见下表；正类（positive class）= `PASS`，actual = `humanPass`，predicted = `judgePass` |
+| `agreementRate` | `(TP + TN) / decisiveReviewedCount`；分母 0 → `null` |
+| `humanPassRate` / `judgePassRate` | 一致性分母中 humanPass=true / judgePass=true 的比例；分母 0 → `null` |
+| `judgeSourceCounts` | 一致性分母中按 `judgeSource` 的样本计数 |
+| `byCategory` / `byRisk` | 按 trial evidence 中 case 的 category/risk 分组的相同指标（缺失归 `uncategorized`/`unspecified`，按值字典序） |
+| `generatedAt` | 统计生成时间（UTC Instant） |
+
+**混淆矩阵命名**（`ConfusionMatrix` 同时给出标准名与显式组合名，避免歧义）：
+
+| 标准名 | 显式字段 | 含义（human × judge） |
+|---|---|---|
+| `truePositive` | `humanPassJudgePass` | 人工通过，judge 也通过 |
+| `trueNegative` | `humanFailJudgeFail` | 人工不通过，judge 也不通过 |
+| `falsePositive` | `humanFailJudgePass` | 人工不通过，judge 误判通过（judge false positive） |
+| `falseNegative` | `humanPassJudgeFail` | 人工通过，judge 误判不通过（judge false negative） |
+| `total` | — | TP+TN+FP+FN（= `decisiveReviewedCount`） |
+
+**Cohen's kappa**（二分类 PASS/FAIL）：
+
+```
+po = (TP + TN) / n
+pe = P(human=PASS)*P(judge=PASS) + P(human=FAIL)*P(judge=FAIL)
+kappa = (po - pe) / (1 - pe)
+```
+
+- **退化处理**：`n = 0`（无一致性样本）或 `1 - pe <= 1e-12`（单类别分布，例如人人通过且 judge 全通过；
+  po=1 但 pe=1，kappa 数学上未定义）时返回 **`null`**（不是 0，避免把不可判定误读为“无一致性”）；API 序列化为 `cohenKappa: null`，
+  前端显示 `—`。`agreementRate` 在 n>0 时仍可返回（如全通过时 `1.0` + `cohenKappa: null`）。
+- **参考例子**：TP=20、TN=15、FP=5、FN=10 → po=0.7、pe=0.5 → kappa=0.4（单元测试覆盖）；
+  平衡随机一致 → 0；完美平衡一致 → 1；单类别退化 → null。
+- **解释与局限**：kappa 扣除随机一致，`<0` 差于随机、`0~0.2` 极弱、`0.2~0.4` 弱、`0.4~0.6` 中等、`0.6~0.8` 较强、
+  `0.8~1` 强（仅为经验阈值，不是统计检验）。**小样本极不稳定**：建议每个结论至少 30 个可判定一致样本（更稳妥 100+），
+  `<20` 仅作探索性参考；类别不均衡时受 prevalence 影响（kappa paradox），需结合混淆矩阵、human/judge pass rate 与
+  `coverage` 一起解读。当前实现**不提供**置信区间/显著性检验/多评委 Krippendorff alpha/加权 kappa，也不自动用校准结果
+  阻断发布或调整阈值。
+- **人工复核流程**：① 运行含 quality_rubric 的 suite（或任意需要复核的 run）→ ② 打开运行详情 → Trials → 点击某 trial
+  打开抽屉 → 查看 judge 评分与 evidence → 在「人工复核 Judge Review」选择「通过/不通过」、可选填 0..1 分数与备注 →
+  保存（覆盖式）；③ 运行详情「Judge 校准摘要」卡自动刷新 agreement/κ/coverage/confusion matrix；也可用 curl 批量保存/查询。
+  高风险/争议 case 应先人工复核；grader 模板或 judge 模型变更后先 `rescore` 离线重评，再对同批 trial 复核/比较校准变化，
+  最后调整门禁阈值。
+- **UI 限制**：仅评测允许名单用户可复核/删除/查询；单 trial 单复核（后写覆盖，无历史/多人同时复核冲突提示）；
+  校准卡只展示当前 run（按 suite 查询仅 API）；不做独立 suite 选择器/自动轮询/导出；未做真实浏览器 E2E。
+
+### 18.4 独立性与成本
 
 - **独立性**：建议 `judge-model` 配置为与被测模型不同的模型/快照，避免自评偏差；manifest 记录 judge 模型与
-  prompt 版本 `judge-prompt-v1`。
+  prompt 版本 `judge-prompt-v1`。人工复核应独立于 judge 输出（先看题目/输出再判定，避免锚定），但当前 UI 会同时展示
+  judge 结果（透明可追溯，存在锚定风险，需流程约束）。
 - **严格 JSON**：只接受 `score/pass/per_rubric/summary` 契约；解析失败、超时、异常均为 grader ERROR（不计入
   模型失败，但降低覆盖率并可能触发门禁失败），judge usage/cost 记入 score 字段、`evidence` 与 `metrics.judgeCost`。
-- **校准流程**：维护覆盖好/坏/边界样本的人工校准集；grader 模板或 judge 模型变更先离线重评（`rescore`）验证
-  一致性与回归，再调整门禁；高风险/争议 case 保留人工复核（P3）。多评委/一致率（Krippendorff alpha）为后续扩展。
 - **成本控制**：`quality_rubric` 仅用于主观质量，能用确定性 Grader 断言的不要用 judge；`judge-max-tokens`
-  默认 1024，超时 30s，重试默认 1 次；`metrics.judgeCost` 单独报告。
+  默认 1024，超时 30s，重试默认 1 次；`metrics.judgeCost` 单独报告；人工复核本身不产生 LLM 费用，但需要人工时间。
 - **故障排查（400 model 类错误）**：若日志出现
   `[EVAL-JUDGE] attempt ... 400: The supported API model names are deepseek-flash, deepseek-v4-pro,
   but you passed gpt-5-mini`，说明 judge 请求未解析到有效模型而落入 Spring AI 库默认值（旧版本 bug）
@@ -1502,7 +1812,7 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
 
 ## 19. 局限与路线图
 
-### 19.1 已实现（A/B1/B2/C）
+### 19.1 已实现（A/B1/B2/C + P2-A + P2-B）
 
 - **A1 权限隔离**：`ROLE_EVAL` + `mofete` seed、`allowed-usernames` allow-list、`EvalAccessInterceptor`
   401/403 JSON、`canEvaluate`、前端 `evalOnly` 路由守卫与导航过滤（§2.1、§15.3）。
@@ -1517,20 +1827,37 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
 - **B2 CI / 发布门禁**：`scripts/eval-gate.sh|ps1`、GitHub Actions workflow、`deploy --eval-gate` /
   `deploy.ps1 -EvalGate` 可选集成、报告 artifact（§4.2）。
 - **C 前端工作台**：`/eval` 列表优先布局、套件/运行/Trials/门禁/基线/发起弹窗、回灌弹窗、Canary 弹窗、
-  322 条 glossary 与 Tooltip（§15.3、[web-frontend.md](./web-frontend.md)）。
+  341 条 glossary 与 Tooltip（§15.3、[web-frontend.md](./web-frontend.md)）。
+- **P2-A 版本指纹 / 单 run 覆盖 / A/B Experiments**：`RunManifest` 增加 `systemPromptHash`/`toolSchemasHash`/
+  `promptVariant`/`systemPromptSuffix(+hash)`（旧 JSON 兼容）；`POST /api/eval/runs` 支持 `agentModel/judgeModel/
+  temperature/systemPromptSuffix/promptVariant/variantName` 且并发隔离；`POST/GET /api/eval/experiments`
+  多变体并行建 run、按 variant 汇总指标与 baseline delta/regression；`eval_run` 增加实验列/索引与 v5 迁移；
+  自定义 case 编辑 UI；Canary 运行态 Redis 共享（§4.3）。
+- **P2-B LLM Judge 人工复核与校准**：`eval_judge_review`（v6 迁移）单 trial 单复核表；复核 CRUD API
+  （`POST/GET/DELETE /api/eval/trials/{trialId}/judge-review`）；`GET /api/eval/calibration` 混淆矩阵/
+  agreement/Cohen's kappa/coverage/未复核与非可判定计数/category·risk 切片；Trial 抽屉复核控件与运行详情
+  校准摘要卡（§18、§15.3）；judge 判定提取口径（llm-judge 优先、回退整体 verdict、多 judge 冲突回退、
+  非 PASS/FAIL 排除）与 kappa 退化返回 null 均有单测。
+- **P2-B 发布安全（deploy 脚本）**：`deploy.sh`/`deploy.ps1` 发布审批门（`--require-approval` +
+  `--approved-by`/env `DEPLOY_APPROVAL_ID`/`RELEASE_APPROVAL_ID`）、部署前镜像快照与 `:<git短sha>` 版本 tag、
+  `.deploy-state/state.json`（knownGood/previousKnownGood/lastAttempt/rollbackSnapshot）、失败自动回滚
+  （`up`/健康/`--eval-gate` 失败）、失败日志保留、手动 `--rollback` 与 `--dry-run`；仅镜像级，不回滚 DB；
+  参数/流程/限制见 [deployment.md](./deployment.md) 6.6；`bash scripts/test-deploy-safety.sh` 以 fake docker 覆盖
+  140 项断言（不重启真实容器）。
 
 ### 19.2 仍未实现 / 后续方向
 
 | 方向 | 现状 | 后续建议 |
 |---|---|---|
 | 业务写库副作用 / 完整 DB 重置 / 容器级隔离 | 未实现；`db_queries` 仅只读终态核验；业务 DB 不按 trial 重置；遗留 `expected_outcome/forbidden_outcome/workspace_result/initial_state` 仍按 unsupported（trial UNSCORED + 门禁失败） | 需要时引入每 trial 独立测试库/事务快照或容器沙箱；业务副作用通过 fixture + 只读终态检查验证；写库断言与回滚另行设计 |
-| LLM Judge 校准集与人工复评流程 | 有独立 judge 模型、严格 JSON、阈值与 `rescore` 离线重评；**无**内置校准集管理、人工标签对比、多评委/一致率（Krippendorff alpha）、judge 版本变更审批 | 维护好/坏/边界样本校准集；grader/judge 变更先 rescore 验证；高风险/争议 case 人工复核；后续引入多评委、一致率与 slope/KPI 看板 |
-| 发布审批流 / 多租户权限 | 评测仅用户名 allow-list（默认 `mofete`），**无**通用 RBAC/租户隔离、无审批放行/审批记录、无自动发布、无失败样本自动回灌 | 接入组织/租户级权限模型与发布审批流；当前按环境/部署窗口人工管理；可增加草稿审查/审批但保留人工确认 |
-| Canary 分布式锁 / 多实例 | 单实例内存 `AtomicBoolean` 并发锁与 `currentRunId`；进程内轮询监控（崩溃可能缺事件、重启丢进行中标记）；超时不取消 run；多副本可能重复触发；事件表无 operator 列 | 引入分布式锁/任务租约与持久化调度；监控改为事件驱动或持久化任务；超时策略可配置 |
-| 自定义 case 编辑 UI | 已有 `PUT /api/eval/cases/{caseId}` 与 `client.js` 方法；前端**无**编辑已有自定义 case 表单，只能重新回灌或删除重建；`enabled=0` 行仍可 `GET /cases` 看到但不合并进套件（API 无 disable 开关，仅表支持）；`GET /cases` 返回完整 `case`（无分页/摘要）；动态自定义 suite `version` 固定 1 不 bump（变化反映在 `hash`/`source(+custom)`/`customCaseCount`） | 在 `EvalCaseDraftDialog` 基础上扩展编辑模式（`GET /cases` 加载完整 case → PUT；`case.id` 与路径一致、版本自增、YAML 冲突 409）；增加停用/分页 |
+| LLM Judge 人工复核与校准集 | 已实现单 trial 单人工复核（后写覆盖）+ judge 快照 + 混淆矩阵/agreement/Cohen's kappa/coverage/切片 + UI；**仍无**正式校准集管理、多评委/仲裁/历史版本、Krippendorff alpha/加权 kappa、置信区间/显著性检验、多评审一致性冲突处理、全量 suite UI；无 judge 的 SCORED trial 回退整体 verdict（`judgeSource` 标明，非真实 judge 样本） | 把稳定复核样本沉淀为可复用校准集（好/坏/边界）；增加多评委/仲裁与加权 kappa/alpha；按 suite/case 过滤校准视图与导出；grader/judge 变更先 rescore 再对比校准；小样本不用于强结论 |
+| 发布审批流 / 多租户权限 | 评测仅用户名 allow-list（默认 `mofete`），无通用 RBAC/租户隔离/自动发布；**部署脚本已提供** `--require-approval` + 审批人/审批单号记录、版本化状态、失败自动回滚与手动 `--rollback`（镜像级；不回滚 DB 数据/迁移；仅单机 Compose，无蓝绿/K8s、无并发部署锁、非组织级审批工作流；默认不强制以保持兼容） | 接入组织/租户级权限模型与外部审批系统；生产推荐 `--require-approval --eval-gate`；后续按需增加 DB 迁移回滚预案/蓝绿发布与发布锁 |
+| Canary 分布式锁 / 多实例 | 已用 Redis 分布式锁 `harness:eval:canary:lock`（SET NX PX + owner token + Lua 释放 + 续租）保证跨实例互斥；运行态 `harness:eval:canary:current` 共享 runId/startedAt/trigger/ownerInstance/status（owner 条件清除 + TTL + 续租）；进程内轮询监控（崩溃可能缺事件、重启丢进行中标记）；超时调用幂等 `cancelRun`；Redis 不可用时锁与运行态降级内存（多副本互斥/共享失效并 WARN）；事件表无 operator 列 | 引入持久化调度/任务租约；监控改为事件驱动或持久化任务 |
+| 自定义 case 编辑/管理 | 前端已支持编辑已有自定义 case（`PUT`、锁定 suiteId/case.id、版本自增、409 冲突提示）；`enabled=0` 行仍可 `GET /cases` 看到但不合并进套件（API 无 disable 开关，仅表支持）；`GET /cases` 返回完整 `case`（无分页/摘要）；不支持跨套件移动或修改 case.id；动态自定义 suite `version` 固定 1 不 bump（变化反映在 `hash`/`source(+custom)`/`customCaseCount`） | 增加停用/分页/跨套件移动；动态自定义 suite version bump 策略 |
+| A/B 显著性检验 / 审批 | Experiments 复用现有 Wilson/bootstrap CI 与 `BaselineComparator` delta/regression，**无**自动显著性检验（如配对 bootstrap/多重比较校正）、自动选优、自动审批或自动发布；prompt suffix 仅用于评测可控对比；A/B 变体与单 run 覆盖仍写入真实 LLM 费用 | 增加配对/多重比较统计、实验看板与审批门禁；按成本预算控制 epoch/variant 数量 |
 | 覆盖率矩阵 / 防污染 / held-out | 当前默认 2 个套件（`conversation-understanding`、`smoke-compliance`）；无覆盖率矩阵、无 held-out/防污染隔离集、无业务任务成功率评测 | 定义能力/风险覆盖矩阵与 held-out 集；评测用例与生产反馈分层管理；防污染（用例/提示泄露）机制 |
-| 并发与异步多实例 | `eval.concurrency` 预留（单 run 内顺序执行）；运行任务在单实例内存执行（无分布式队列/租约）；进程崩溃后 run 可能停在 RUNNING，需人工 `resume`/标记失败 | 并发调度需同步 run 计数/取消/续跑并保持单写；引入持久化任务队列、租约/心跳 |
-| 前端测试与体验 | 已通过 `npm run build`、静态检查与人工点验清单；**未做**真实浏览器 E2E/视觉回归；Canary 弹窗只拉最近 20 条事件、不自动轮询；`SuiteDetail`/`RunSummary`/`SliceMetrics` 部分前端期望字段不在 DTO 中（适配说明见 §15.3） | 补 Playwright/Cypress E2E 与视觉回归；按需扩展 DTO；明确 Canary 弹窗刷新策略 |
+| 并发与异步多实例 | `eval.concurrency` 预留（单 run 内顺序执行）；运行任务在单实例内存执行（无分布式队列/租约）；进程崩溃后 run 可能停在 RUNNING，P1 阶段 A 启动时只读扫描并 WARN `stale-run-warn-seconds` 超时的 PENDING/RUNNING run（不自动修改），需人工 `cancel`/`resume`；Canary 已用分布式锁 + 幂等超时 cancel | 并发调度需同步 run 计数/取消/续跑并保持单写；引入持久化任务队列、租约/心跳与自动恢复 |
+| 前端测试与体验 | 已通过 `npm run build`、静态检查与人工点验清单；Trial 抽屉已接入人工复核控件、运行详情已展示校准摘要卡；**未做**真实浏览器 E2E/视觉回归；Canary 弹窗只拉最近 20 条事件、不自动轮询；校准卡仅当前 run（无 suite 选择器/轮询/导出）；`SuiteDetail`/`RunSummary`/`SliceMetrics` 部分前端期望字段不在 DTO 中（适配说明见 §15.3） | 补 Playwright/Cypress E2E 与视觉回归；按需扩展 DTO 与 suite 级校准视图；明确 Canary 弹窗刷新策略 |
 | CI 平台与容器环境变量 | GitHub Actions workflow 可直接用；未内置 Gitee Go/Jenkins 配置；`docker-compose.yml` 已透传常用 `EVAL_*` 与模型覆盖变量到 backend（`EVAL_WORKSPACE_ROOT`/`EVAL_SUITE_DIR`/`EVAL_USER_ID` 等注释占位符需 `-D`/取消注释）；宿主机 MySQL 迁移需手工执行（bundled 自动） | 提供 Gitee Go/Jenkins 示例；考虑统一迁移工具/版本化迁移 |
 
 ## 20. 与 Inspect AI / DeepEval 概念映射
@@ -1549,18 +1876,27 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
 | 离线重评 | re-score saved log | re-evaluate | `rescoreRun`（不重跑 solver） |
 | 门禁/治理 | 无内置 | pytest/CI 门禁 | `GateEvaluator` + baseline 回归 + `scripts/eval-gate.*`/GitHub Actions/deploy 门禁 + Canary 告警；发布审批流仍为后续 |
 | 业务 Outcome | 无内置 | 无内置 | P1 部分支持：文件终态 + 只读 DB 查询（`assertions.outcome`）；写库副作用/完整重置仍不支持，遗留字段标 unsupported |
+| 人工复核/校准 | Human baseline（人工标注） | Human eval / calibration | `eval_judge_review`（单评审覆盖）+ `GET /api/eval/calibration`（混淆矩阵/agreement/Cohen's kappa/coverage/切片）；无多评委/仲裁/置信区间 |
 
 ## 21. 测试与验证
 
-当前基线验证（A/B1/B2/C 完成后，数量以实际运行为准）：
+当前基线验证（A/B1/B2/C + P2-A + P2-B 完成后，数量以实际运行为准）：
 
-- 后端 `mvn test` **755 tests 全绿**（含下方列出的评测单测与既有测试）；
-- 前端 `npm run build` 成功（Vite production build）；
+- 后端 `mvn test` **1116 tests / 1 skipped 全绿**（P2 阶段 B 新增 21 个单测；基线 1095 tests / 1 skipped；含下方列出的评测单测与既有测试）；
+- 前端 `npm run build` 成功（Vite production build，含 Trial 抽屉人工复核 + 运行详情校准摘要卡）；
 - 门禁脚本通过 `EvalGateScriptsTest` 静态契约校验（`eval-gate.sh`/`.ps1` 参数、workflow、deploy 集成、
   `.gitignore`/`.env.example`）与本地 mock/HTTP 验证（含 `WebhookEvalAlertNotifierTest` 的本地 `HttpServer`）；
-- 宿主机 MySQL 已执行 `migration_add_eval_v2.sql`（mofete/ROLE_EVAL）、`migration_add_eval_v3.sql`
+- 发布安全脚本：`bash -n deploy.sh`、`sh -n docker/mysql/migrate.sh`、`bash scripts/test-deploy-safety.sh`
+  （fake docker + 临时工作区 + 临时 `.deploy-state`，**140 项断言全通过**，不重启真实容器/不触碰真实 Docker daemon）；
+  PowerShell `deploy.ps1` 通过 Windows PowerShell 5.1 语法解析（`Parser::ParseFile`）与 `DEPLOY_FAKE=1 -DryRun`
+  验证（默认/审批缺失/审批 env/无状态 `-Rollback`/`-Rollback -EvalGate` 互斥），另以 fake docker 验证了成功部署、
+  健康失败自动回滚与手动回滚状态切换（临时目录，不修改仓库 `.deploy-state`）；`DeploySafetyScriptsTest`
+  对脚本/测试/文档/.gitignore 做静态契约校验；
+- 宿主机 MySQL 此前已执行 `migration_add_eval_v2.sql`（mofete/ROLE_EVAL）、`migration_add_eval_v3.sql`
   （`eval_custom_case`）、`migration_add_eval_v4.sql`（`eval_canary_event`）与 `migration_add_mcp_v1.sql`
-  （`harness_mcp_server`），操作步骤与验证 SQL 见 §0.2.1/§17；bundled 模式由 `migrate.sh` 自动检测执行；
+  （`harness_mcp_server`）；**P2-A 新增 `migration_add_eval_v5.sql`（`eval_run` A/B 实验列/索引）与
+  P2-B 新增 `migration_add_eval_v6.sql`（`eval_judge_review` 人工复核表）需应用**
+  （本轮未直接修改宿主机 DB，操作步骤与验证 SQL 见 §0.2.1/§17）；bundled 模式由 `migrate.sh` 自动检测执行；
 - 未做真实浏览器 E2E 点击冒烟（需连接后端、登录态与真实 LLM 运行）；人工点验清单见 §15.3。
 
 评测后端单测不连接真实 LLM/DB（solver/grader/judge/client 均可 mock，服务测试使用内存 `EvalStore`）：
@@ -1600,5 +1936,24 @@ webhookStatus 映射），解释文案集中在 `web/src/utils/evalGlossary.js`�
   200/400/409 与 interceptor 403/401 契约）、`EvalCanarySqlTest`（v4 迁移/init/migrate.sh 内容）、
   `EvalGateScriptsTest`（eval-gate.sh/.ps1、workflow、deploy 集成、.gitignore/.env.example 静态契约）、
   `EvalPropertiesTest`/`HarnessPropertiesTest`（canary 默认值与绑定）。
+- P2-A 版本指纹/覆盖/A/B/Canary 共享：`RunManifestBuilderTest`（systemPromptHash/toolSchemasHash 稳定性与
+  变更敏感、注册顺序无关、覆盖生效与 suffix 脱敏+hash、旧 JSON 缺字段兼容）、
+  `EvalRunServiceOverridesTest`（单 run 覆盖透传到 TrialContext/Judge/Manifest、默认不覆盖保持原行为、
+  非法值 400 校验、并发不同 run 隔离、实验创建/详情/列表、baseline delta、variant 校验、部分创建失败原子性）、
+  `AgentEngineRunOptionsTest`（模型/温度/suffix 显式生效且不改全局配置、默认行为）、
+  `EvalExperimentControllerTest`（experiments 201/200/404/400 与 interceptor 403/401、单 run 覆盖字段解析）、
+  `CanaryRuntimeStoreTest`（内存回退、owner 条件清除、Redis mock set/read/clear、Redis 故障回退）、
+  `EvalCanarySharedRuntimeTest`（跨实例共享 status、手动并发 409 保留、超时取消后清除共享状态）、
+  `EvalExperimentSqlTest`（v5 迁移/init/migrate.sh 内容与 MySQL 8 兼容动态 SQL 检查）。
+- P2-B 人工复核/校准与发布安全：`JudgeCalibrationCalculatorTest`（6：Cohen's kappa 标准例/平衡随机/完美一致/空样本/
+  单类别退化 null/单评审判定常量+混合 kappa 0；judge 标签提取单 judge/无 judge 回退/ERROR·SKIP 回退/多 judge 聚合/
+  冲突回退/非 PASS·FAIL 排除；混淆矩阵/agreement/human·judge pass rate/coverage/judgeSourceCounts/切片/空群体）、
+  `EvalJudgeReviewServiceTest`（4：单复核创建+覆盖同 id/保留 createdAt/ reviewer 更新；fallback 与非可判定快照；
+  校验/404/4 位小数/note 规范化；suite/run 筛选校验/聚合/切片/空结果）、
+  `EvalJudgeReviewControllerTest`（4：POST/GET/DELETE CurrentUser 透传与 JSON 字段、400/404 映射、
+  calibration 参数与序列化）、`EvalJudgeReviewSqlTest`（3：v6 迁移/init/migrate.sh 内容与幂等/索引/唯一键检查）、
+  `DeploySafetyScriptsTest`（4：deploy.sh/deploy.ps1 参数与状态/回滚/审批/dry-run 静态契约、
+  `scripts/test-deploy-safety.sh` fake docker/分支覆盖、.gitignore 与 deployment/evaluation/web-frontend/README/总结 文档同步）。
 
-验证命令：`mvn -q -DskipTests compile`、`mvn -q test`、`cd web && npm run build`、`git diff --check`。
+验证命令：`mvn -q -DskipTests compile`、`mvn -q test`、`cd web && npm run build`、`bash -n deploy.sh`、
+`bash scripts/test-deploy-safety.sh`、PowerShell `deploy.ps1` 语法解析 + `-DryRun`、`git diff --check`。

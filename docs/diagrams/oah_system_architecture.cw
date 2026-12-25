@@ -222,7 +222,7 @@ capability_layer: 能力子系统层 {
   agent_coord: 多 Agent 协调 {
     class: entity
     label: |`md
-      **AgentCoordinator**
+      **SubagentRegistry**
       ⚠ 占位未启用
     `|
     style.opacity: 0.4

@@ -525,7 +525,7 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 | `maintenance-semantic-max-candidate-pairs` | `35` | 词面相似候选对按分数取前 N（默认 35；扫描最多 500 条 active 记忆） |
 | `consolidation-model` | `${MEMORY_CONSOLIDATION_MODEL:}`（默认空） | 记忆整理模型；空 = 主模型；显式 `OpenAiChatOptions(temperature=0, maxTokens=2000)` |
 
-兼容说明：既有 `max-history-messages`、`context-compression`、`compression-threshold`、`memory-file` 字段保持不变；`uct8086.ai.memory.consolidation-cron` 继续生效。`HarnessProperties.Memory` 同步绑定上述属性，`@Scheduled` 直接解析 Environment 占位符。
+兼容说明：既有 `max-history-messages`、`memory-file` 字段保持不变；曾声明但未实现/未消费的 `context-compression`、`compression-threshold` 已移除（会话压缩未实现，历史仅按 `max-history-messages` 截断）；`uct8086.ai.memory.consolidation-cron` 继续生效。`HarnessProperties.Memory` 同步绑定上述属性，`@Scheduled` 直接解析 Environment 占位符。
 
 **环境变量与 Compose 透传**
 

@@ -6,20 +6,308 @@
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `uct8086.ai.permission-mode` | `DEFAULT` | 权限模式 |
-| `uct8086.ai.max-turns` | `50` | Agent Loop 最大迭代次数 |
+| `uct8086.ai.permission-mode` | `DEFAULT` | 权限模式（服务端按工具 `isReadOnly()` 校验，见下文“权限模式”） |
+| `uct8086.ai.max-turns` | `50` | 单次请求最大模型调用轮次（Agent Loop 迭代次数；`<=0` 不限） |
+| `uct8086.ai.max-tool-calls` | `100` | 单次请求内实际执行的工具调用总数硬上限（内置+MCP 统一计数；`<=0` 不限） |
+| `uct8086.ai.request-max-tokens` | `200000` | 单次请求 token 预算（所有模型调用输入+输出累计；`0` 不限） |
+| `uct8086.ai.request-max-cost` | `5.0` | 单次请求费用预算（元/CNY，按输入/输出单价累计；`0` 不限） |
 | `uct8086.ai.max-history-messages` | `10` | 注入 Prompt 的历史消息最大条数 |
 | `uct8086.ai.mcp-request-timeout-seconds` | `30` | MCP 工具调用超时（秒） |
-| `uct8086.ai.retry-enabled` | `true` | 是否启用 API 重试 |
-| `uct8086.ai.max-retries` | `3` | 最大重试次数 |
-| `uct8086.ai.retry-delay-ms` | `1000` | 重试初始延迟（毫秒） |
-| `uct8086.ai.parallel-tool-execution` | `true` | 并行工具执行 |
-| `uct8086.ai.context-compression` | `true` | 上下文压缩 |
-| `uct8086.ai.compression-threshold` | `100000` | 压缩阈值（token） |
+| `uct8086.ai.retry-enabled` | `true` | 是否对模型 API 可重试错误启用有限重试（指数退避） |
+| `uct8086.ai.max-retries` | `3` | 每次模型调用的最大重试次数（不含首次调用；`0` 不重试） |
+| `uct8086.ai.retry-delay-ms` | `1000` | 重试初始延迟（毫秒），第 n 次重试为 `delay * 2^n`，封顶 60s |
+| `uct8086.ai.tool-retry-enabled` | `true` | 工具级重试总开关（仅只读且无需审批工具的 `TRANSIENT` 失败；与模型 API 重试独立） |
+| `uct8086.ai.tool-retry-max-attempts` | `2` | 单个逻辑工具调用的**总物理尝试次数**（含首次；`1`=不重试；夹取到 `1..10`） |
+| `uct8086.ai.tool-retry-backoff-ms` | `200` | 工具重试初始退避（毫秒），`base * 2^n`，封顶 `2000ms` |
+| `uct8086.ai.file-write-max-bytes` | `1048576` | `write_file` 内容大小上限（字节；append 按“现有大小+新增内容”校验） |
+| `uct8086.ai.tool-invocation-journal-enabled` | `true` | 工具调用日志/副作用幂等 journal 开关（`harness_tool_invocation`，best-effort） |
+| `uct8086.ai.tool-journal-max-chars` | `2000` | journal 中脱敏截断后的参数 JSON / 结果文本最大字符数 |
+| `uct8086.ai.tool-invocation.stale-seconds` | `1800` | RUNNING 行超过该秒数视为僵死，由清理任务恢复为 FAILED（`error_type=INTERNAL`）；不删除审计行 |
+| `uct8086.ai.tool-invocation.cleanup-cron` | `0 */10 * * * *` | 僵死 journal 定期清理 Spring 6 位 cron |
+| `uct8086.ai.tool-invocation.cleanup-on-startup` | `true` | 应用就绪时执行一次僵死清理（失败/缺表仅 warn，不阻塞启动） |
+| `uct8086.ai.tool-invocation.cleanup-batch-size` | `500` | 单轮清理最多处理行数（最多 10 轮） |
 | `uct8086.ai.working-directory` | `${user.dir}` | 工作目录 |
 | `uct8086.ai.model` | (null) | 模型覆盖 |
 | `uct8086.ai.temperature` | `0.7` | 温度参数 |
 | `uct8086.ai.system-prompt` | (null) | 自定义系统提示（null = 默认） |
+
+### Agent Loop 硬约束、请求级预算与重试
+
+`AgentEngine` 的同步 `execute` 与流式 `executeStream` 共用同一套 `AgentLoopGuard` 与
+`HarnessToolCallingAdvisor` 循环控制，约束在模型调用/工具调用发生前由服务端强制生效：
+
+- **`max-turns`（模型调用轮次）**：单次请求最多允许 `N` 次模型调用。第 N 次模型响应若仍请求工具调用，
+  则该轮工具**不执行**且不再调用模型，循环确定性停止；第 N 次响应若为最终文本则正常成功。
+  同步返回 `success=false`（`error` 含 `max-turns=N`，`response` 保留已生成文本、`tokenUsage` 保留累计用量）；
+  流式先发送结构化 `limit` 事件再发送正常 `done` 事件并正常 `complete`（保留已发送 token 文本、
+  `done` 带 `limitReached=true`/`limitType`/`limit`/`error` 与累计用量），不抛 500/不挂起。
+- **`max-tool-calls`（工具调用次数）**：所有工具路径（内置 `HarnessTool`、MCP、编排工具）都在
+  `TraceContextToolCallback` 统一计数与拦截；计数为工具回调调用次数（含失败/被权限拒绝的调用）。
+  达到上限后后续工具返回明确错误且不再执行，循环终止并走上面的 limit 语义（日志 `[AGENT-LIMIT]`）。
+  计数语义为**一次逻辑工具回调调用计 1 次**：工具级自动重试在 `DefaultToolExecutionService` 内部完成，
+  **不再重复计数、也不会绕过上限**（物理尝试次数由 `tool-retry-max-attempts` 有界限制，默认 2、上限 10）。
+- **请求级 token / 费用预算**：按单次请求累计每一轮模型调用的 usage（流式按每轮聚合结果累计，
+  多轮工具循环不再只记最后一轮）；provider 缺失 usage 时沿用现有估算兜底（输入按 system prompt +
+  resolvedQuery 估算、输出按本轮文本 `max(1, chars/2)` 估算）。累计 token 或费用超过预算后立即停止
+  后续模型/工具调用并走 limit 语义，已生成内容与已累计 usage/cost 保留；`CostTracker` 每个请求只记一次
+  （同步/流式/limit/cancel 路径均由单次终结保证），费用按 `input-price-per-m`/`output-price-per-m` 计算。
+- **可观测**：limit 时同步/流式都会打 `[AGENT-LIMIT]` 日志，含 `userId`/`sessionId`/`limit`/`type`
+  （`MAX_TURNS`/`MAX_TOOL_CALLS`/`REQUEST_TOKENS`/`REQUEST_COST`）；trace 记录 `llm_call` 与
+  `request.complete`（status=`error`，attributes 带 `limitReached=true`、`limitType`、`limit`）。
+- **重试（`retry-enabled`/`max-retries`/`retry-delay-ms`）**：仅对模型 API 可重试错误（HTTP 408/429/5xx、
+  超时、连接重置/拒绝/关闭等）重试；同步按轮重试，流式仅在当前轮尚未输出任何 chunk 前重试（一旦开始输出
+  不重试，避免重复内容）；取消（含重试退避期间）不重试。非可重试业务错误直接失败。
+  注意：工具级重试使用独立的 `tool-retry-*` 配置，二者不要混用。
+- **并行工具执行**：当前版本工具调用按模型返回顺序**串行执行**（保持结果顺序、trace 上下文、取消与错误
+  语义确定性）。原 `parallel-tool-execution` 配置从未被生产代码消费，已移除，不再保留“看起来生效”的开关。
+- **上下文压缩**：当前版本不实现会话上下文压缩；原 `context-compression` / `compression-threshold`
+  配置从未被消费，已从 `HarnessProperties`、`application.yml` 与文档移除（历史对话仅按
+  `max-history-messages` 截断注入）。
+
+### 权限模式（READ_ONLY 服务端闭环）
+
+`DefaultPermissionChecker` 在 `READ_ONLY` 模式下只依据**服务端工具元数据**判断，不读取模型参数
+（`__read_only` 等入参一律忽略）：
+
+| 模式 | 行为 |
+|------|------|
+| `DEFAULT` | 危险命令/路径规则拦截；其余工具返回 `askUser`：带审批元数据的非只读工具（`bash`、`write_file`、MCP/未知非只读回调等）在流式对话中暂停并等待用户审批（拒绝/超时/取消均不执行），同步接口默认拒绝；只读工具免审批；`__read_only` 无法绕过 |
+| `AUTO` | 全部放行 |
+| `PLAN_MODE` | 全部拒绝（只读工具也拒绝） |
+| `READ_ONLY` | 仅 `isReadOnly()==true` 的工具放行；内置 `bash`/`write_file`/`memory_save`/`memory_forget`/`agent`/`send_message`/`task_stop` 等均拒绝（即使 `bash` 命令是 `ls`，按工具属性 `bash` 非只读拒绝）；MCP 与未知工具无法确认只读，保守拒绝 |
+
+MCP/外部 `ToolCallback` 经 `PermissionAwareToolCallback` 走同一权限检查，固定按 `readOnly=false` 保守处理；
+内置工具经 `DefaultToolExecutionService` 传入其 `HarnessTool.isReadOnly()`。
+
+### 写操作交互审批（DEFAULT 模式）
+
+- **审批判定**：由服务端工具元数据 `HarnessTool.requiresApproval()` 决定，默认 `!isReadOnly()`。因此
+  `bash`、`write_file`、MCP/未知非只读回调都需要审批；`read_file`/`glob`/`grep`/`memory_search`/技能/知识库读取工具
+  只读，免审批；内部写工具（如 `memory_save`/`memory_forget`）以及编排类写工具当前**未做豁免**，同样走审批
+  （保守策略；如需豁免需在对应工具类显式覆盖 `requiresApproval()` 返回 `false` 并同步更新文档）。
+  判定不看模型参数（`__read_only` 等一律忽略），`PLAN_MODE`/`READ_ONLY` 直接拒绝，`AUTO` 不审批。
+- **流式对话**：执行需要审批的工具前，后端生成 `approvalId`（UUID），发送 SSE `approval_required` 事件
+  （`approvalId/toolName/category/arguments/timeoutSeconds/message/sessionId/requestedAt`；`arguments` 经
+  `ApprovalArgumentsSanitizer` 脱敏敏感 key（password/token/secret/apiKey/authorization/cookie 等）并截断，
+  最多 20 项/单项 300 字符/总计 2000 字符），然后阻塞等待（同一 run 内串行等待，不阻塞 Reactor 事件循环）。
+  用户通过 `POST /api/chat/approvals/{approvalId}`（body `{"decision":"approve"|"deny"}`，需登录）决策：
+  - 仅审批所属 `userId` 可处理（跨用户 403）；未知/已过期 404；已终结/重复决策 409（一次性幂等）；
+    非法 decision 400。
+  - 批准后执行工具并继续循环；拒绝返回 `ToolResult.error("用户拒绝执行工具 ...")`；超时视为拒绝并返回
+    `ToolResult.error("审批超时（N 秒），已拒绝...")`；运行取消/停止（`/api/chat/stream/stop`、SSE 断开、
+    切换/新 run 覆盖）会立即取消等待并返回「审批已取消」，不执行工具。
+  - 后端在状态终结后发送 SSE `approval_resolved`（`approvalId/toolName/status`，status 为
+    `APPROVED/DENIED/TIMEOUT/CANCELLED`）。
+- **同步接口**（`/api/chat`、`/api/chat-with-context`）：无交互审批通道，**默认拒绝**需要审批的工具并返回
+  明确错误提示模型继续/终止；只有显式配置 `uct8086.ai.approval.sync-auto-approve=true` 才自动批准（不推荐）。
+- **预算/计数不绕过**：`max-turns`/`max-tool-calls`/token/cost 预算在工具回调前由 P0-1 的 `TraceContextToolCallback`
+  /`AgentLoopGuard` 统一计数；等待审批期间不产生额外模型/工具调用，审批被拒也照常计入工具调用次数。
+- **并发与清理**：`ToolApprovalService` 以内存注册表保存 `PENDING/APPROVED/DENIED/TIMEOUT/CANCELLED` 状态；
+  并发 pending 上限由 `max-pending` 控制（超限 fail-closed 拒绝）；请求等待的 `finally` 移除登记，
+  `await` 循环检测取消并以超时时间兜底，另对超过 `timeout+60s` 的孤儿登记做惰性清理。
+- **可观测**：日志 `[TOOL-APPROVAL]` 记录 approvalId/tool/category/user/session/status（不打印原始 arguments）；
+  trace 记录 stage `approval`、name `request`（status `pending`）与 `decision`
+  （status `approved/denied/timeout/cancelled`，attributes 含 approvalId/toolName/category/timeoutSeconds，
+  不含敏感参数）；Micrometer 指标 `uct8086.tool.approvals`（tags: tool、decision=requested/approved/
+  denied/timeout/cancelled，在工具执行管线统一记录，覆盖流式 `ToolApprovalService` 与同步默认拒绝路径）。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.approval.timeout-seconds` | `60` | 等待用户审批的秒数；超时按拒绝处理（`<=0` 回退 60） |
+| `uct8086.ai.approval.sync-auto-approve` | `false` | 同步接口是否自动批准需要审批的工具；默认 false（显式拒绝，fail-closed） |
+| `uct8086.ai.approval.max-pending` | `100` | 内存中并发待审批请求硬上限；超出时新请求直接拒绝（fail-closed） |
+
+### Bash 命令沙箱（`bash` 工具）
+
+`BashTool` 通过可插拔 `SandboxCommandRunner` 执行命令（`uct8086.ai.sandbox.mode`）：
+
+- **`process`（默认，兼容本地用法）**：`ProcessSandboxRunner`
+  - 工作目录解析为真实路径并锁定：必须存在且为目录；拒绝文件系统根目录、用户 home、Unix 系统目录
+    (`/etc`/`/usr`/`/bin`/`/sbin`/`/var`/`/root`/`/tmp` 等) 或 `/proc`/`/sys`/`/dev` 子路径、Windows
+    `%SystemRoot%`/`%ProgramFiles%`/`%ProgramData%`；默认工作目录为 `uct8086.ai.working-directory`。
+  - 清理继承环境变量：仅传 `sandbox.env-allowlist` 中的 key（默认 `PATH/SYSTEMROOT/COMSPEC/PATHEXT/WINDIR/
+    HOME/TEMP/TMP/LANG/LC_ALL/TERM`）+ 必要的 PATH/Windows 基础变量；`JAVA_TOOL_OPTIONS`、云密钥、自定义
+    secret 环境变量不会传入。日志不打印 env 值。
+  - 以参数数组启动 shell（Windows `cmd.exe /c <command>`，其他 `bash -c <command>`），保留管道/重定向等
+    shell 语义；硬超时（默认 120s / 工具 `timeout` 参数）强杀进程树；输出最多 1,048,576 字符，超出截断并
+    追加 `...[output truncated at 1048576 bytes]`；保留退出码（非 0 返回 `isError=true` + `metadata.exitCode`）
+    与合并 stderr 语义。
+  - **安全边界**：这是进程加固（cwd/env/超时/输出/权限 allowlist + 危险命令检查），**不是 OS 级隔离**；
+    shell 仍能解释命令字符串，进程仍能访问宿主机文件系统/网络。需要容器级隔离请启用 `docker` 模式。
+- **`docker`（可选，容器隔离）**：`DockerSandboxRunner` 通过宿主机 `docker` CLI 执行：
+  `docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges
+  --pids-limit 128 --memory 512m --cpus 1.0 -v <real-workdir>:/workspace -w /workspace <image> sh -lc <cmd>`；
+  `network-enabled=true` 去掉 `--network none`，`read-only-rootfs=false` 去掉 `--read-only/--tmpfs`。
+  仅挂载经校验的工作目录（绝不挂载宿主机敏感目录或 docker socket），命令在容器 `/workspace` 内执行；
+  `docker-timeout-seconds` 为 docker 模式单命令超时上限（同时封顶工具 timeout）。
+  - **Docker 不可用/启动失败**：默认 **fail-closed**（返回错误、不执行命令）；只有显式设置
+    `fallback-to-process=true` 才降级到加固后的 process 模式（默认不静默降级绕过沙箱）。
+  - 需要宿主机/后端容器能访问 Docker daemon（通常挂载 `/var/run/docker.sock`，存在安全风险，见
+    [deployment.md](./deployment.md)）；部署环境没有 Docker 时保持 `process` 加固模式，不能宣称已完全容器隔离。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.sandbox.mode` | `process`（`${SANDBOX_MODE:process}`） | `process` 或 `docker` |
+| `uct8086.ai.sandbox.docker-image` | `eclipse-temurin:21-jre`（`${SANDBOX_DOCKER_IMAGE:...}`） | docker 模式镜像（需含 POSIX `sh`） |
+| `uct8086.ai.sandbox.docker-timeout-seconds` | `120` | docker 模式单命令超时上限（秒） |
+| `uct8086.ai.sandbox.network-enabled` | `false` | docker 模式是否允许网络（false = `--network none`） |
+| `uct8086.ai.sandbox.read-only-rootfs` | `true` | docker 模式根文件系统只读 + `--tmpfs /tmp` |
+| `uct8086.ai.sandbox.memory-limit` | `512m` | docker 模式 `--memory`（空 = 不限制） |
+| `uct8086.ai.sandbox.cpus` | `1.0` | docker 模式 `--cpus`（空或 `<=0` = 不限制） |
+| `uct8086.ai.sandbox.pids-limit` | `128` | docker 模式 `--pids-limit`（`<=0` = 不限制） |
+| `uct8086.ai.sandbox.env-allowlist` | `PATH,SYSTEMROOT,COMSPEC,PATHEXT,WINDIR,HOME,TEMP,TMP,LANG,LC_ALL,TERM` | 环境变量白名单（process：清空后仅传这些；docker：不透传宿主 env，仅将白名单中非 PATH/OS/home/temp 的 key 以 `-e KEY=VALUE` 传入） |
+| `uct8086.ai.sandbox.fallback-to-process` | `false`（`${SANDBOX_FALLBACK_TO_PROCESS:false}`） | docker 不可用/启动失败时是否显式降级到 process 模式；默认 fail-closed |
+| `uct8086.ai.sandbox.docker-binary` | `docker`（`${SANDBOX_DOCKER_BINARY:docker}`） | docker CLI 可执行文件路径 |
+
+### 文件工具工作目录边界
+
+`read_file`/`write_file`/`glob`/`grep` 统一经 `WorkspacePathGuard` 校验目标路径：
+
+- 工作目录必须已配置、存在且为目录（否则返回明确 `ToolResult.error`，不再静默回退 `.`）。
+- 允许工作目录内的相对路径与绝对路径；`..` 不得越过工作目录；绝对路径越界、`../` 越界均拒绝并返回
+  `Path escapes working directory`。
+- 符号链接（含悬空链接、父目录链接）按真实路径解析，指向工作目录外即拒绝；`glob`/`grep` 不跟随符号链接且
+  过滤真实路径越界的结果，`glob` 拒绝含 `..` 或绝对路径的 pattern。
+- 写入时自动创建父目录后会再次校验父目录/目标的真实路径（防符号链接替换）；路径校验失败不产生文件。
+- 注意：文件工具边界只约束这四个文件工具；`process` 模式的 `bash` 仍受权限/命令 allowlist 约束但可触达宿主机
+  文件系统，容器级隔离请使用 `sandbox.mode=docker`。
+
+### 工具错误分类、重试、Schema 校验与调用日志/幂等（P0 batch 2B）
+
+**错误分类（`ToolErrorType`）**：`ToolResult` 新增可选 `error_type` 字段（旧构造/旧 JSON 兼容；旧错误默认
+`UNKNOWN`，保守不重试）。`ToolErrorClassifier` 为纯函数分类器，支持从异常类型、错误消息、MCP/HTTP 错误
+（如 `429`/`503`/`5xx`、超时、连接重置/拒绝、IO 临时失败）归类，并沿 cause 链查找：
+
+| 类型 | 含义 | 自动重试 |
+|------|------|----------|
+| `TRANSIENT` | 超时、连接/IO 暂时失败、HTTP 408/429/5xx、限流、MCP 暂时失败、进程超时 | 仅只读且无需审批工具，是 |
+| `VALIDATION` | 参数 schema/格式/必填/范围/正则错误 | 否 |
+| `PERMISSION_DENIED` | 权限模式拒绝、服务端路径边界、审批拒绝/超时/取消、hook 拒绝 | 否 |
+| `NOT_FOUND` | 资源/文件/记忆/资料不存在 | 否 |
+| `BUSINESS` | 业务冲突/幂等并发拒绝/此前调用失败等 | 否 |
+| `INTERNAL` | 未预期内部错误 | 否 |
+| `UNKNOWN` | 无法确认的错误（保守） | 否 |
+
+`HarnessToolCallbackAdapter` 仍返回字符串协议，但错误结果会带
+`Error: [errorType=XXX, retryable=true|false] ...`（成功结果输出不变），不改变前端 SSE 协议；`MCP` 回调
+（`PermissionAwareToolCallback`）同样在错误文本中附带类型/可重试标记。
+
+**工具级重试语义**：
+
+- 仅 `HarnessTool.isReadOnly()==true` **且** `requiresApproval()==false` 的工具在 `TRANSIENT` 失败时自动重试；
+  写工具/副作用工具（`write_file`、`bash`、`memory_save`/`memory_forget`、MCP/未知回调、任何
+  `requiresApproval` 工具）**本批一律不自动重试**（即使错误为 `TRANSIENT`）。
+- `VALIDATION`/`PERMISSION_DENIED`/`NOT_FOUND`/`BUSINESS`/`INTERNAL`/`UNKNOWN` 不重试；`tool-retry-enabled=false`
+  时完全不重试。
+- `tool-retry-max-attempts` 是**总尝试次数**（含首次），默认 `2` = 首次 + 1 次重试，夹取 `1..10`；退避
+  `tool-retry-backoff-ms * 2^(retryIndex)`，第 1 次重试后等待 `base`，封顶 `2000ms`（可注入 sleeper 单测）。
+- 每次物理尝试都会重新执行相同权限检查（与审批链路一致），审批要求不会被重试绕过；审批拒绝/权限拒绝本身
+  不重试。取消（`ActiveRun` cancel flag、`ToolExecutionContext` cancel supplier、线程中断）后不继续重试。
+- 可观测：日志 `[TOOL-RETRY]`（attempt/maxAttempts/errorType/delayMs，不打印参数）与 `[TOOL-CALL]`
+  （tool/status/errorType/attempts/retryable/durationMs）；trace stage `tool_call`（含 `attempts`/`errorType`/
+  `retryable`/`sideEffect`，不含敏感参数）；Micrometer 指标：P1 新增 `uct8086.tool.invocations`（tags: tool/
+  category/outcome/可选 error_type）、`uct8086.tool.duration`、`uct8086.tool.retries`（tool/result）、
+  `uct8086.tool.error_types`（tool/error_type）与审批 `uct8086.tool.approvals`（tool/decision）；P0 旧指标
+  `harness.tool.invocations/duration/attempts` 保留兼容。完整清单/标签/PromQL/SQL 报表见
+  [observability.md](./observability.md)。
+
+**工具调用日志 / 副作用幂等（`harness_tool_invocation`）**：
+
+- 表由 `docker/mysql/init/migration_add_tool_invocation_v1.sql` 创建（`init.sql` 已包含；bundled
+  `mysql-migrate` 自动检测）。字段含：`request_id/run_id/session_id/user_id/tool_call_id/tool_name/category/
+  status/error_type/idempotency_key/arguments_hash/arguments_json/result_text/attempts/started_at/finished_at/
+  duration_ms`。唯一约束 `uk_tool_invocation_idem (user_id, idempotency_key)`。
+- **幂等 key 设计**：`arguments_hash = SHA-256(canonical JSON 参数)`（键排序确定）。副作用工具 key 为
+  `idem:` + SHA-256(`userId | runId（缺失用 sessionId）| toolName | argumentsHash | toolCallId?`)；本架构
+  Spring AI `ToolCallback` 不暴露模型 toolCallId，因此未显式提供 `toolCallId` 时同一 run 内相同参数的副作用
+  调用解析到同一 key（自然去重；如相同文件路径+内容）。只读审计/被拒绝调用使用 `audit:` 前缀 key（无
+  `toolCallId` 时带随机 nonce，保证每次审计一行且不占用副作用幂等槽位）。
+- **副作用执行前查 journal**：先尝试插入 `RUNNING`（唯一约束抢占）；已有 `SUCCEEDED` → 直接返回缓存结果
+  （`metadata.idempotencyReplay=true`）不再执行；`RUNNING` → 拒绝并发重复执行并返回明确 `BUSINESS` 错误；
+  `FAILED/CANCELLED/DENIED/REJECTED` → 不自动重试写工具，返回“此前未成功，请发起新的工具调用”错误（新
+  run/新 key 才可再次执行）。执行结束按结果更新 `SUCCEEDED/FAILED/CANCELLED`（异常也记 `FAILED`，
+  不永久卡 `RUNNING`）。
+- **覆盖范围**：内置工具写/读都写入 journal（只读只审计不复用缓存）；MCP/外部 `ToolCallback` 保守按副作用
+  工具执行同样 claim/replay；权限拒绝、审批拒绝/超时/取消、schema 校验失败也写入 `DENIED/REJECTED/CANCELLED`
+  行。所有 journal 写入 best-effort：表缺失/DB 异常只记 warn，不阻塞主流程（此时副作用幂等退化为不缓存）。
+- **脱敏与截断**：参数先用 `ApprovalArgumentsSanitizer`（敏感 key 掩码 `***`）再 JSON 序列化，随后用
+  `EvalRedactor` + 环境变量风格 secret 正则（如 `DB_PASSWORD=...`/`API_TOKEN=...`）脱敏；结果文本同样脱敏；
+  最终按 `tool-journal-max-chars` 截断。`arguments_hash` 只存哈希不存明文参数；日志/trace 不打印参数。
+- **边界声明**：本批只实现调用日志 + 副作用幂等 + 原子写（审计/断点基础）；**尚未实现完整 Agent Loop
+  checkpoint / 跨步骤自动回滚或 Bash/MCP 自动补偿**（留待 P1）。
+
+**僵死 RUNNING 清理（P1 阶段 A）**：
+
+- 定时（`tool-invocation.cleanup-cron`，默认每 10 分钟）与启动后（`ApplicationReadyEvent`，
+  `cleanup-on-startup=true`）调用 `ToolInvocationJournalService.cleanupStaleInvocations()`：
+  `status=RUNNING` 且 `started_at < now - stale-seconds` 的行按 id 条件更新为
+  `FAILED` + `error_type=INTERNAL`，写入 `finished_at`/`duration_ms` 并在 `result_text` 为空时写入
+  `stale RUNNING invocation recovered as FAILED by cleanup...`；**不删除任何审计行**，仅记录计数与 ids。
+  更新 SQL 带 `AND status='RUNNING'`，不会覆盖并发完成的 SUCCEEDED 行。表缺失/DB 异常只 warn 返回 0。
+- 幂等语义保持：僵死行变 FAILED 后，同 key 重试按 P0 规则被拒绝（`PREVIOUS_FAILED`，写工具不自动重试）；
+  新请求 `runId` 不同会生成新 `idem:` key，不受旧行影响。无需新增迁移/索引（已有
+  `idx_tool_invocation_status_time(status, started_at)`）。
+- 可观测：清理日志 `[TOOL-JOURNAL] stale RUNNING cleanup recovered count=... ids=...`；Micrometer 指标
+  `uct8086.tool.invocation.stale_cleaned`（tags: `result=ok|error`；`ok` 按恢复行数累加，`error` 为失败次数）。
+
+**工具参数 JSON Schema 与业务校验**：
+
+- `HarnessTool.inputSchema()` 可选声明严格 JSON Schema；`HarnessToolCallbackAdapter` 生成的模型工具定义
+  直接使用该 schema（不再对已声明工具一律 `additionalProperties:true`），未声明 schema 的编排/自定义/MCP
+  工具仍保留宽松兼容；MCP 自带 schema 不变。
+- 已覆盖严格 schema（`additionalProperties:false`）：`bash`、`read_file`、`write_file`、`glob`、`grep`、
+  `memory_save`、`memory_search`、`memory_forget`、`skill_load`、`skill_search`、`knowledge_search`、
+  `knowledge_read`、`wiki_search`、`wiki_read`（`required`/`type`/`enum`/取值范围/搜索 topK 上限等）。
+- 执行前（`DefaultToolExecutionService`）用 `ToolSchemaValidator` 基于同一 schema 校验入参：缺必填、类型
+  错误、未知字段（`additionalProperties:false`）、越界值、枚举外值、`anyOf` 二选一（如 `memory_forget` 的
+  `id|fact`、`knowledge_read` 的 `chunkId|documentId`、`wiki_read` 的 `wikiId|title`）均返回 `VALIDATION`
+  错误，**不抛异常、不执行工具**。
+- 业务校验：`bash` 拒绝空白 command、NUL 字符、`timeout` 不在 `1..600`（默认 120；实际 cwd 仍由 sandbox
+  `SandboxPaths` 锁定允许工作目录）；文件工具路径继续由 `WorkspacePathGuard` 限制（新增控制字符/NUL 拒绝），
+  `write_file` 受 `file-write-max-bytes` 限制；`glob`/`grep` 的 `max_results` 范围 `1..5000`、非法 regex/
+  越界 pattern 返回明确错误；既有 MemorySanitizer/知识库/技能校验保留。错误信息只包含字段名/约束，不回显
+  密码/token 值。
+
+**`write_file` 原子写**：
+
+- 保留 `WorkspacePathGuard` 边界与 create/truncate/append 语义；写入改为同目录临时文件（`.uct8086-*`）→
+  全量写入（append 先复制旧文件内容再追加）→ `FileChannel.force(true)` fsync（best-effort）→
+  `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`；若平台不支持 `ATOMIC_MOVE`（`AtomicMoveNotSupportedException`）
+  降级为同目录普通 `REPLACE_EXISTING` move；任何失败清理临时文件且不破坏原文件；同 JVM 内对同一目标路径加
+  轻量锁避免并发 move 竞争。并发写入最终只会留下某一个完整版本，不会出现半截文件/临时文件残留。
+
+## 多 Agent 编排（Orchestration，P1 阶段 A）
+
+编排三原语 `agent` / `send_message` / `task_stop` 的状态与深度约束：
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.orchestration.mode` | `COORDINATOR` | 拓扑模式：`LOCAL` 不注册编排工具；`COORDINATOR` 仅主 Agent 可派发；`SWARM` 子代理可继续派发（仍受深度限制） |
+| `uct8086.ai.orchestration.registry-mode` | `auto` | 子代理注册表后端：`auto`（Redis 可达用 Redis，否则 WARN 回退内存）/`redis`/`memory`（进程内，重启即丢） |
+| `uct8086.ai.orchestration.max-subagent-depth` | `2` | 递归深度上限：主 Agent=0、直接子代理=1；深度 `d` 的 Agent 仅当 `d < max` 时可继续派发，达到上限时 `agent` 工具返回明确错误且从该 run 的工具列表/system prompt 剔除 |
+| `uct8086.ai.orchestration.subagent-ttl-seconds` | `1800` | Redis 中 RUNNING 子代理状态 TTL（心跳续租）；终态按 `subagent-terminal-ttl-seconds` 保留 |
+| `uct8086.ai.orchestration.subagent-heartbeat-seconds` | `30` | 本实例拥有的 RUNNING 状态心跳续租周期；claim 锁 TTL 派生为 `min(subagent-ttl-seconds, max(60s, 3 * heartbeat))` |
+| `uct8086.ai.orchestration.subagent-terminal-ttl-seconds` | `86400` | 终态（COMPLETED/FAILED/STOPPED）保留时间，足够 `send_message` 后续续聊 |
+
+**Redis 键与多副本语义**（`RedisSubagentRegistry`）：
+
+- `harness:subagent:{userId}:{name}`：JSON 状态（name/role/task 摘要/sessionId/status/depth/parentName/token/
+  createdAt/updatedAt/lastResponse）。`harness:subagent:lock:{userId}:{name}`：RUNNING 原子占位
+  （`SET lockKey token NX PX lockTtl`）；`harness:subagent:index:{userId}`：诊断用名字 SET。
+- 同名 RUNNING 重复 `agent` 调用在创建子代理会话**之前**被拒绝（保持原错误文案）；终态迁移用 Lua 按 token
+  条件更新并释放 claim 锁，因此终态后可立即复用同名；旧代 token 的迟到结果/失败/stop 不会覆盖 STOPPED 或新代状态。
+- `send_message`：COMPLETED 子代理用共享 sessionId 在本实例调用 `AgentEngine` 续聊（会话/消息在 MySQL，天然跨实例）；
+  RUNNING 时若有本实例 future 则快速有界等待，否则轮询共享状态（超时/消失返回明确提示，不会假装存在本地 future）。
+- `task_stop`：本地 future 立即 `cancel(true)` + 共享状态条件置 STOPPED（Lua）。其他实例上的运行通过 AgentTool
+  节流轮询注册表（默认每 500ms）在引擎检查点（prompt/RAG/tool 回调/模型重试边界）协作取消；协停是协作式的，
+  正在进行的单次模型/工具调用可能先完成，随后结果因条件终态被丢弃。心跳发现所有权丢失（被 stop 或被新代覆盖）
+  也会取消本地执行句柄。
+- **降级风险**：`auto`/`redis` 模式下 Redis 探测失败回退内存（WARN）；运行期 Redis 异常按操作降级到进程内 fallback
+  （WARN，不中断工具主流程）。降级期间同名冲突检测与状态仅本实例可见，多副本互斥失效；恢复后同一 token 的
+  本地降级终态在读取时优先于 Redis 旧 RUNNING 快照，但过期清理依赖 Redis TTL/锁 TTL 与后续重建。
+- **异步语义**：`wait=true` 同步阻塞当前编排 turn（在调用线程/流式 worker 上执行，不新建线程）；`wait=false`
+  使用有界守护线程池（core 2 / max 6 / queue 20，满时直接失败并把状态置 FAILED），实例崩溃不保留后台任务，
+  注册表 RUNNING 状态由 TTL/心跳过期回收后允许同名重建；内存 fallback 重启即丢状态。
 
 ## MCP 服务器配置持久化
 
@@ -247,6 +535,7 @@ stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10
 | `uct8086.ai.eval.db-query-timeout-seconds` | `10` | Outcome 只读 DB 查询超时（秒） |
 | `uct8086.ai.eval.db-query-max-rows` | `1000` | Outcome 只读 DB 查询最大行数（`row_count` 也被截断到该上限） |
 | `uct8086.ai.eval.auto-baseline` | `true` | run 详情未显式传 baseline 时自动对比同 suite 最近更早 COMPLETED 运行 |
+| `uct8086.ai.eval.stale-run-warn-seconds` | `3600` | 启动时扫描超过该秒数仍为 PENDING/RUNNING 的 run 仅打 WARN（只读，不自动取消/修改；用 cancel/resume 运维处理） |
 | `uct8086.ai.eval.draft-max-turns` | `10` | B1 草稿生成保留的最近 USER turn 数（超出丢弃并标记 `source.truncated`） |
 | `uct8086.ai.eval.draft-max-turn-chars` | `4000` | B1 草稿单条脱敏 turn 最大字符数（超出简单截断） |
 | `uct8086.ai.eval.draft-max-total-chars` | `12000` | B1 草稿全部 turn 总字符上限（超出截断） |
@@ -256,7 +545,7 @@ stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10
 | `uct8086.ai.eval.canary.epochs` | `1` | canary epochs（`EVAL_CANARY_EPOCHS`；校验 1..`max-epochs`） |
 | `uct8086.ai.eval.canary.name-prefix` | `[CANARY]` | run 名前缀（`EVAL_CANARY_NAME_PREFIX`），最终名 `<prefix> <suiteId> <UTC ISO>` |
 | `uct8086.ai.eval.canary.poll-interval-ms` | `3000` | 监控轮询间隔（毫秒；`EVAL_CANARY_POLL_INTERVAL_MS`） |
-| `uct8086.ai.eval.canary.timeout-ms` | `1800000` | 监控总超时（毫秒，默认 30 分钟；超时告警 `canary_timeout`；`EVAL_CANARY_TIMEOUT_MS`） |
+| `uct8086.ai.eval.canary.timeout-ms` | `1800000` | 监控总超时（毫秒，默认 30 分钟；超时调用幂等 `cancelRun` 并告警 `canary_timeout`，取消成功刷新为 CANCELLED 时按 `alert-on-run-error` 附 `run_CANCELLED`；`EVAL_CANARY_TIMEOUT_MS`） |
 | `uct8086.ai.eval.canary.alert-webhook-url` | 空 | Webhook URL（空 = 不发送但记录事件/`DISABLED`；`EVAL_CANARY_WEBHOOK_URL`） |
 | `uct8086.ai.eval.canary.dashboard-url` | 空 | 可选评测页基址，payload 中拼 `/#/eval?run=<runId>`（`EVAL_CANARY_DASHBOARD_URL`） |
 | `uct8086.ai.eval.canary.alert-format` | `json` | `json`（结构化 payload）或 `slack`（`{"text":"..."}`；`EVAL_CANARY_ALERT_FORMAT`） |
@@ -286,8 +575,40 @@ B1 自定义/回灌用例表 `eval_custom_case` 由 `docker/mysql/init/migration
 B1 脱敏规则集中在 `EvalRedactor` 常量（非配置项），草稿截断/轮次上限见上表 `draft-*` 配置。
 B2 Canary 事件表 `eval_canary_event` 由 `docker/mysql/init/migration_add_eval_v4.sql` 幂等建表（`init.sql`
 已包含；bundled `migrate.sh` 自动检测/执行；宿主机 MySQL 需手工执行一次 `migration_add_eval_v4.sql`）。
+P2-A A/B 实验列由 `docker/mysql/init/migration_add_eval_v5.sql` 幂等添加（`eval_run.experiment_id/
+experiment_name/variant_name` + `idx_eval_run_experiment`；`init.sql` 已包含；bundled `migrate.sh` 自动检测/
+执行；宿主机 MySQL 需手工执行一次 `migration_add_eval_v5.sql`）。本轮无新增配置项；单 run 覆盖与 A/B
+variant 覆盖通过 API 请求字段传入，不写入 `HarnessProperties`。
+P2-B LLM Judge 人工复核表 `eval_judge_review` 由 `docker/mysql/init/migration_add_eval_v6.sql` 幂等建表
+（`init.sql` 已包含；bundled `migrate.sh` 自动检测/执行；宿主机 MySQL 需手工执行一次
+`migration_add_eval_v6.sql`）。P2-B **无新增 `uct8086.ai.eval.*` 配置项**：人工复核/校准接口与 UI 使用现有
+评测权限与 `ObjectMapper`/`EvalStore`；发布审批/版本化/自动回滚的环境变量（`DEPLOY_APPROVAL_ID`/
+`RELEASE_APPROVAL_ID`/`DEPLOY_STATE_DIR`/`DEPLOY_FAKE` 测试钩子）属于 `deploy.sh`/`deploy.ps1` 脚本而非
+Spring 配置，详见 [deployment.md](./deployment.md) 6.6；评测口径见 [evaluation.md](./evaluation.md) §18。
 Canary 告警与冷却口径、Webhook payload 及 CI 门禁脚本说明见 [evaluation.md](./evaluation.md) §4；
-部署/迁移步骤（含 bundled 自动执行）见 [deployment.md](./deployment.md) 第 6 节与 6.5。
+部署/迁移步骤（含 bundled 自动执行）见 [deployment.md](./deployment.md) 第 6、6.5、6.6 节。
+
+**Canary 多副本锁与超时取消（P1 阶段 A）**：
+
+- 分布式锁：`harness:eval:canary:lock`（`RedisLockService`，`SET NX PX` + owner token；TTL = `timeout-ms + 60s`，
+  监控轮询期间按 1/3 TTL 周期 best-effort `renew`；Lua 比较 owner 后释放，非 owner 不会误删）。同一时间仅一个
+  实例执行 Canary；手动 `/api/eval/canary/run` 并发返回 409 `Conflict`，定时 tick 跳过。`GET /canary/status`
+  的 `running` 在本地监控、共享锁、或共享运行态 `harness:eval:canary:current`（runId/startedAt/trigger/
+  ownerInstance/status，owner 条件清除 + TTL）被任意实例持有时为 true，多副本读取一致；Redis 不可用时
+  锁与运行态均安全降级本实例内存并 WARN。
+- Redis 不可用时锁服务自动降级为进程内锁并 WARN：单实例仍互斥，但**多副本互斥失效**（每个实例可各持本地锁），
+  需恢复 Redis 后重新获得跨实例保证；过期锁由 TTL 回收，不会永久僵死。
+- 超时取消：轮询达到 `timeout-ms` 仍未终态时调用 `EvalRunService.cancelRun(runId, "canary timeout after ...", null)`；
+  `cancelRun` 幂等（run 已 COMPLETED/FAILED/CANCELLED 时原样返回，不抛 Conflict）；取消成功会刷新 run 详情，
+  事件/告警保留 `canary_timeout`（始终告警），若刷新后状态为 CANCELLED 且 `alert-on-run-error=true` 则同时含
+  `run_CANCELLED`。取消抛异常/NotFound 只 warn，不阻塞超时事件记录与锁释放；每次监控最多记录一条事件
+  （`outcomeRecorded` 防重复），锁在 `finally` 释放。
+- 可观测：日志 `[EVAL-CANARY]`；Micrometer 指标 `uct8086.eval.canary.runs`（tags: `outcome=passed|failed|
+  error|timeout|locked`；`locked` 覆盖本地运行中/分布式锁占用与定时 tick 跳过，`error` 为校验/启动/监控异常）。
+
+**Eval 孤儿 RUNNING 告警（P1 阶段 A）**：`EvalRunService` 启动时（`ApplicationReadyEvent`）只读扫描最近
+200 条 run，对超过 `eval.stale-run-warn-seconds` 仍为 PENDING/RUNNING 的记录打 WARN 并打印 ids（不自动改状态，
+避免误杀其他实例上仍在执行的任务）；运维通过现有 `POST /api/eval/runs/{id}/cancel` / `resume` 处理。
 
 模型解析说明：理解 / LLM judge / RAG rerank / 记忆整理 / 记忆语义合并与档案合成均显式构造 `OpenAiChatOptions`，统一通过
 `ModelOptionResolver` 解析模型（请求模型 → `uct8086.ai.model` → ChatModel 默认选项 →
@@ -334,39 +655,119 @@ PASSTHROUGH，judge/rerank 分别记为 ERROR/降级，记忆整理降级为空 
 
 Docker Compose 默认直连宿主机 MySQL（`host.docker.internal:3306`，可由 `.env` 的 `MYSQL_HOST`/`MYSQL_PORT` 等覆盖）；没有本地 MySQL 时可叠加 `docker-compose.bundled-mysql.yml`（`deploy.ps1 -BundledMysql` / `deploy.sh --bundled-mysql`），额外启动 `mysql` + `mysql-migrate` 容器，此时 backend 的 `MYSQL_HOST=mysql`、`MYSQL_PORT=3306`，账号密码使用 `BUNDLED_MYSQL_USER`/`BUNDLED_MYSQL_PASSWORD`（默认 `harness`/`harness.2026`）。完整说明见 [deployment.md](./deployment.md)。
 
+### 连接 / 模型 / 基础
+
 | 环境变量 | 默认值 | 说明 |
 |----------|--------|------|
 | `MYSQL_HOST` / `MYSQL_PORT` | `127.0.0.1` / `3306`（本地开发）；Compose 为 `host.docker.internal` / `3306` | MySQL 主机与端口（bundled override 覆盖为 `mysql` / `3306`） |
 | `MYSQL_DATABASE` | `uct8086_ai` | 业务库名 |
-| `MYSQL_USER` / `MYSQL_PASSWORD` | `root` / `root.2026` | MySQL 账号密码（本地开发与默认宿主机模式；bundled override 使用 `BUNDLED_MYSQL_USER`/`BUNDLED_MYSQL_PASSWORD`，默认 `harness`/`harness.2026`） |
+| `MYSQL_USER` / `MYSQL_PASSWORD` | `root` / `root.2026` | MySQL 账号密码（敏感；本地开发与默认宿主机模式；bundled override 使用 `BUNDLED_MYSQL_USER`/`BUNDLED_MYSQL_PASSWORD`） |
 | `MYSQL_HOST_PORT` | `3307` | 仅 bundled 模式：内置 MySQL 宿主机映射端口（`127.0.0.1:3307`） |
-| `BUNDLED_MYSQL_ROOT_PASSWORD` | `root.2026` | 仅 bundled 模式：内置 MySQL root 密码 |
+| `BUNDLED_MYSQL_ROOT_PASSWORD` | `root.2026` | 仅 bundled 模式：内置 MySQL root 密码（敏感） |
 | `REDIS_HOST` / `REDIS_PORT` | `127.0.0.1` / `6379` | Redis 主机与端口 |
-| `REDIS_PASSWORD` | 空 | Redis 密码 |
+| `REDIS_PASSWORD` | 空 | Redis 密码（敏感） |
 | `PGVECTOR_HOST` / `PGVECTOR_PORT` | `localhost` / `5432` | pgvector 主机与端口 |
-| `PGVECTOR_DB` / `PGVECTOR_USER` / `PGVECTOR_PASSWORD` | `postgres` / `postgres` / `321432` | pgvector 库与账号 |
-| `SPRING_AI_OPENAI_API_KEY` | 空（必填） | DeepSeek API Key |
+| `PGVECTOR_DB` / `PGVECTOR_USER` / `PGVECTOR_PASSWORD` | `postgres` / `postgres` / `321432` | pgvector 库与账号（密码敏感） |
+| `SPRING_AI_OPENAI_API_KEY` | 空（必填） | DeepSeek API Key（敏感） |
 | `SPRING_AI_OPENAI_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容接口地址 |
 | `SPRING_AI_MODEL` | `deepseek-v4-pro` | 对话模型 |
 | `CONVERSATION_LLM_MODEL` | `deepseek-flash` | 对话理解（query rewrite）快速模型；空 = 回退主模型（`uct8086.ai.conversation.llm-model`） |
 | `RAG_RERANK_MODEL` | `deepseek-flash` | RAG 精排快速模型；空 = 回退主模型（`uct8086.ai.rag.rerank-model`） |
 | `MEMORY_MERGE_MODEL` | `deepseek-flash` | 记忆语义合并决策 + 用户档案合成快速模型；空 = 回退主模型（`uct8086.ai.memory.semantic-dedupe-model`）；Compose 已透传 |
 | `MEMORY_CONSOLIDATION_MODEL` | 空 | 记忆整理（consolidation）模型；空 = 回退主模型（`uct8086.ai.memory.consolidation-model`）；Compose 已透传 |
+| `OLLAMA_BASE_URL` | `http://host.docker.internal:11434`（Compose） | 宿主机 Ollama 地址（Embedding；Compose 已透传） |
 | `TZ` | `Asia/Shanghai` | 容器/JVM 时区（同时用于 JDBC `serverTimezone`） |
-| `LOG_DIR` | `logs`（容器内 `/app/logs`） | 应用日志目录（`logging.file.path` 占位符；本地开发可覆盖，容器内默认 `/app/logs`） |
-| `LOG_HOST_DIR` | `./logs` | Docker Compose 宿主机日志目录（挂载到后端容器 `/app/logs`，仅部署脚本/Compose 使用） |
+| `LOG_DIR` | `logs`（容器内 `/app/logs`） | 应用日志目录（`logging.file.path` 占位符） |
+| `LOG_HOST_DIR` | `./logs` | Docker Compose 宿主机日志目录（仅部署脚本/Compose 使用） |
 | `JAVA_OPTS` | `MaxRAMPercentage=75%` 等 | 容器运行时 JVM 参数（Dockerfile/Compose） |
+| `PERMISSION_MODE` | `DEFAULT` | 启动默认权限模式（`uct8086.ai.permission-mode`；运行时前端设置可覆盖默认值） |
+| `MAX_HISTORY_MESSAGES` | `10` | 注入 Prompt 的历史消息最大条数（`uct8086.ai.max-history-messages`） |
+
+### Agent Loop / 模型重试 / 工具重试 / 审批 / 沙箱 / Journal / 编排（P0/P1 环境变量透传）
+
+| 环境变量 | 默认值 | 对应配置 / 说明 |
+|----------|--------|------------------|
+| `AGENT_MAX_TURNS` | `50` | `uct8086.ai.max-turns`（`<=0` 不限） |
+| `AGENT_MAX_TOOL_CALLS` | `100` | `uct8086.ai.max-tool-calls`（`<=0` 不限） |
+| `AGENT_REQUEST_MAX_TOKENS` | `200000` | `uct8086.ai.request-max-tokens`（`0` 不限） |
+| `AGENT_REQUEST_MAX_COST` | `5.0` | `uct8086.ai.request-max-cost`（元/CNY；`0` 不限） |
+| `MODEL_RETRY_ENABLED` / `MODEL_MAX_RETRIES` / `MODEL_RETRY_DELAY_MS` | `true` / `3` / `1000` | `uct8086.ai.retry-enabled` / `max-retries` / `retry-delay-ms` |
+| `TOOL_RETRY_ENABLED` / `TOOL_RETRY_MAX_ATTEMPTS` / `TOOL_RETRY_BACKOFF_MS` | `true` / `2` / `200` | `uct8086.ai.tool-retry-*`（总尝试次数夹取 `1..10`，退避封顶 2000ms） |
+| `FILE_WRITE_MAX_BYTES` | `1048576` | `uct8086.ai.file-write-max-bytes` |
+| `TOOL_INVOCATION_JOURNAL_ENABLED` / `TOOL_JOURNAL_MAX_CHARS` | `true` / `2000` | `uct8086.ai.tool-invocation-journal-enabled` / `tool-journal-max-chars` |
+| `TOOL_INVOCATION_STALE_SECONDS` | `1800` | `uct8086.ai.tool-invocation.stale-seconds` |
+| `TOOL_INVOCATION_CLEANUP_CRON` | `0 */10 * * * *` | `uct8086.ai.tool-invocation.cleanup-cron`（Spring 6 位 cron） |
+| `TOOL_INVOCATION_CLEANUP_ON_STARTUP` / `TOOL_INVOCATION_CLEANUP_BATCH_SIZE` | `true` / `500` | `uct8086.ai.tool-invocation.cleanup-on-startup` / `cleanup-batch-size` |
+| `APPROVAL_TIMEOUT_SECONDS` / `APPROVAL_SYNC_AUTO_APPROVE` / `APPROVAL_MAX_PENDING` | `60` / `false` / `100` | `uct8086.ai.approval.timeout-seconds` / `sync-auto-approve` / `max-pending` |
+| `SANDBOX_MODE` / `SANDBOX_DOCKER_IMAGE` / `SANDBOX_DOCKER_BINARY` | `process` / `eclipse-temurin:21-jre` / `docker` | `uct8086.ai.sandbox.mode` / `docker-image` / `docker-binary` |
+| `SANDBOX_DOCKER_TIMEOUT_SECONDS` | `120` | `uct8086.ai.sandbox.docker-timeout-seconds` |
+| `SANDBOX_NETWORK_ENABLED` / `SANDBOX_READ_ONLY_ROOTFS` | `false` / `true` | `uct8086.ai.sandbox.network-enabled` / `read-only-rootfs` |
+| `SANDBOX_MEMORY_LIMIT` / `SANDBOX_CPUS` / `SANDBOX_PIDS_LIMIT` | `512m` / `1.0` / `128` | `uct8086.ai.sandbox.memory-limit` / `cpus` / `pids-limit` |
+| `SANDBOX_FALLBACK_TO_PROCESS` | `false` | `uct8086.ai.sandbox.fallback-to-process`（默认 fail-closed） |
+| `ORCHESTRATION_MODE` | `COORDINATOR` | `uct8086.ai.orchestration.mode`（`LOCAL`/`COORDINATOR`/`SWARM`） |
+| `ORCHESTRATION_REGISTRY_MODE` | `auto` | `uct8086.ai.orchestration.registry-mode`（`auto`/`redis`/`memory`） |
+| `ORCHESTRATION_MAX_SUBAGENT_DEPTH` | `2` | `uct8086.ai.orchestration.max-subagent-depth` |
+| `ORCHESTRATION_SUBAGENT_TTL_SECONDS` / `ORCHESTRATION_SUBAGENT_HEARTBEAT_SECONDS` / `ORCHESTRATION_SUBAGENT_TERMINAL_TTL_SECONDS` | `1800` / `30` / `86400` | `uct8086.ai.orchestration.subagent-ttl-seconds` / `subagent-heartbeat-seconds` / `subagent-terminal-ttl-seconds` |
+
+### 评测 / Canary
+
+| 环境变量 | 默认值 | 说明 |
+|----------|--------|------|
 | `EVAL_ALLOWED_USERS` | `mofete` | 允许访问 `/api/eval/**` 的用户名（逗号分隔；`uct8086.ai.eval.allowed-usernames`） |
 | `EVAL_USERNAME` | `mofete` | 评测专用账号（fixture/trial 执行用户 + CI 门禁登录默认用户名） |
-| `EVAL_PASSWORD` | `mofete123`（仅脚本默认） | eval-gate CI/发布门禁脚本登录密码（建议用 secret/环境变量；上线务必修改） |
+| `EVAL_PASSWORD` | `mofete123`（仅脚本默认） | eval-gate CI/发布门禁脚本登录密码（敏感；建议用 secret/环境变量；上线务必修改） |
 | `EVAL_BASE_URL` | `http://localhost:9081/api` | eval-gate 脚本默认 API 基址（`deploy --eval-gate` 亦可用 `--eval-base-url`/`-EvalBaseUrl` 覆盖） |
-| `EVAL_JUDGE_MODEL` | `deepseek-flash` | 独立 LLM judge 模型（`uct8086.ai.eval.judge-model`；空 = 回退主模型；切换 provider 时需配置有效模型） |
+| `EVAL_JUDGE_MODEL` | `deepseek-flash` | 独立 LLM judge 模型（`uct8086.ai.eval.judge-model`；空 = 回退主模型） |
 | `EVAL_KEEP_WORKSPACE` | `false` | trial 结束后是否保留 workspace 沙箱（`uct8086.ai.eval.keep-workspace`） |
 | `EVAL_WORKSPACE_ROOT` | 空 | 沙箱根目录（`uct8086.ai.eval.workspace-root`；**`application.yml` 中为注释占位符**，需取消注释或 `-Duct8086.ai.eval.workspace-root=...`） |
-| `EVAL_SUITE_DIR` | 空 | 外部套件目录（`uct8086.ai.eval.suite-dir`；**`application.yml` 中为注释占位符**，需取消注释或 `-Duct8086.ai.eval.suite-dir=...`） |
-| `EVAL_USER_ID` | 空 | 旧版评测专用用户 ID（`uct8086.ai.eval.eval-user-id`；**`application.yml` 中为注释占位符**，需取消注释或 `-D` 传参；优先使用 `EVAL_USERNAME`） |
+| `EVAL_SUITE_DIR` | 空 | 外部套件目录（`uct8086.ai.eval.suite-dir`；**注释占位符**，需取消注释或 `-D`） |
+| `EVAL_USER_ID` | 空 | 旧版评测专用用户 ID（`uct8086.ai.eval.eval-user-id`；**注释占位符**；优先使用 `EVAL_USERNAME`） |
 | `EVAL_CANARY_*` | 见上表 canary 配置 | `EVAL_CANARY_ENABLED/CRON/SUITE/EPOCHS/NAME_PREFIX/POLL_INTERVAL_MS/TIMEOUT_MS/WEBHOOK_URL/ALERT_FORMAT/ALERT_ON_GATE_FAIL/ALERT_ON_REGRESSION/ALERT_ON_RUN_ERROR/ALERT_COOLDOWN_SECONDS/DASHBOARD_URL` 对应 `uct8086.ai.eval.canary.*` |
 
-> **容器环境透传注意**：`docker-compose.yml` 的 `backend.environment` 已显式注入 `SPRING_AI_*`、`OLLAMA_BASE_URL`、`MYSQL_*` 以及 `CONVERSATION_LLM_MODEL`、`RAG_RERANK_MODEL`、`MEMORY_MERGE_MODEL`、`MEMORY_CONSOLIDATION_MODEL`、`EVAL_ALLOWED_USERS`、`EVAL_USERNAME`、`EVAL_JUDGE_MODEL`、`EVAL_KEEP_WORKSPACE`、`EVAL_CANARY_*`（修改 `.env` 后重新 `deploy`/`docker compose up -d` 生效）。`.env` 中 `EVAL_USERNAME`/`EVAL_PASSWORD` 供 `deploy.sh`/`deploy.ps1` 门禁登录读取（`EVAL_BASE_URL` 只从 shell 环境或 `--eval-base-url`/`-EvalBaseUrl` 读取；`scripts/eval-gate.*` 直接运行时只读进程环境变量，不解析 `.env`）。`EVAL_WORKSPACE_ROOT`、`EVAL_SUITE_DIR`、`EVAL_USER_ID` 在 `application.yml` 中为注释占位符，需取消注释或通过 `JAVA_OPTS -D` 传入；其它记忆开关/阈值（`semantic-dedupe-enabled`、`semantic-dedupe-llm-enabled`、`maintenance-semantic-enabled`、`profile-summary-enabled` 等）未单独映射为环境变量，可用 `application.yml`、`JAVA_OPTS -Duct8086.ai.memory.*=...` 或 `docker-compose.override.yml` 覆盖；其它额外变量/覆盖仍可在 `docker-compose.override.yml` 的 `backend.environment` 添加。本机 `mvn spring-boot:run`/IDE 启动可直接读取环境变量。详见 [deployment.md](./deployment.md) 第 4、6.5 节。
+### Secret 文件注入（`*_FILE`，可选）
 
-容器部署的完整 `.env` 说明见 [deployment.md](./deployment.md)。
+后端通过 Spring Boot `EnvironmentPostProcessor`（`SecretFileEnvironmentPostProcessor`，Boot 4 注册键
+`org.springframework.boot.EnvironmentPostProcessor`，位于 `META-INF/spring.factories`）在启动早期扫描环境变量
+中所有以 `_FILE` 结尾的键，读取文件内容并映射为对应配置；**不改变默认的 env 注入方式**，`*_FILE` 未设置或为空
+时完全无副作用。
+
+| `*_FILE` 环境变量 | 映射到的配置/属性 | 说明 |
+|-------------------|------------------|------|
+| `SPRING_DATASOURCE_PASSWORD_FILE` | `spring.datasource.password`（同时写入 `SPRING_DATASOURCE_PASSWORD`） | MySQL 密码文件 |
+| `SPRING_DATASOURCE_USERNAME_FILE` / `SPRING_DATASOURCE_URL_FILE` | `spring.datasource.username` / `url` | 可选，非典型 secret |
+| `SPRING_DATA_REDIS_PASSWORD_FILE` | `spring.data.redis.password` | Redis 密码文件 |
+| `SPRING_AI_OPENAI_API_KEY_FILE` / `OPENAI_API_KEY_FILE` | `spring.ai.openai.api-key` | DeepSeek/OpenAI 兼容 API Key 文件 |
+| `MYSQL_PASSWORD_FILE` | `MYSQL_PASSWORD`（占位符）；未显式设置 `MYSQL_PASSWORD` 时也映射 `spring.datasource.password` | 对应 `application.yml` 的 `${MYSQL_PASSWORD:...}` |
+| `MYSQL_USER_FILE` / `REDIS_PASSWORD_FILE` / `PGVECTOR_PASSWORD_FILE` | 对应 `MYSQL_USER` / `REDIS_PASSWORD` / `PGVECTOR_PASSWORD`（后者在无显式 env 时也映射 `pgvector.datasource.password`） | `application.yml` 占位符解析 |
+| 未知 `*_FILE` | 去掉 `_FILE` 后的字面量属性名（以 `SPRING_` 开头时另映射规范化 kebab 属性，如 `SPRING_FOO_BAR_FILE` → `spring.foo.bar`） | 安全处理，不会抛异常；不会记录值 |
+
+**行为与优先级策略**：
+
+- **优先级**：命令行参数 / JVM `-D` 系统属性 / 显式环境变量 **>** `*_FILE` 文件值 **>** `application.yml` 与默认值。
+  文件属性源插入在 `systemEnvironment` 之后，因此显式 `SPRING_DATASOURCE_PASSWORD`、`SPRING_AI_OPENAI_API_KEY`、
+  `MYSQL_PASSWORD` 等非空环境变量始终覆盖同名 `_FILE`；文件值覆盖 `application.yml` 中的默认值/占位符默认值。
+- **读取规则**：UTF-8 读取；`strip()` 去除首尾空白与末尾换行（保留内部换行/内容）；空文件、不存在的文件、
+  目录/非普通文件、超过 64 KiB 的文件、无权限/读取异常一律**安全跳过并 warn**（日志只含环境变量名与路径，
+  **绝不打印文件内容或 secret 值**）；成功时最多 info 记录加载的 env 名与目标 key。
+- **符号链接**：允许指向普通文件的符号链接（Kubernetes Secret 卷挂载文件即符号链接），拒绝目录/非普通文件；
+  访问控制依赖容器文件系统权限。
+- **测试覆盖**：`SecretFileEnvironmentPostProcessorTest`（常见映射、trim、空/缺失/目录/超大文件、未知变量、
+  显式 env 优先级、`ApplicationContextRunner` + Binder 解析）。
+- Docker Compose secrets / K8s Secret 示例见 [deployment.md](./deployment.md)「Secret 管理与 `*_FILE`」。
+
+> **容器环境透传注意**：`docker-compose.yml` 的 `backend.environment` 已显式注入 `SPRING_AI_*`、`OLLAMA_BASE_URL`、
+> `MYSQL_*`、`REDIS_*`、`PGVECTOR_*`、`CONVERSATION_LLM_MODEL`、`RAG_RERANK_MODEL`、`MEMORY_MERGE_MODEL`、
+> `MEMORY_CONSOLIDATION_MODEL`、`EVAL_ALLOWED_USERS`、`EVAL_USERNAME`、`EVAL_JUDGE_MODEL`、`EVAL_KEEP_WORKSPACE`、
+> `EVAL_CANARY_*`，以及上表全部 P0/P1 变量（`SANDBOX_*`、`APPROVAL_*`、`AGENT_*`、`MODEL_*`、`TOOL_RETRY_*`、
+> `FILE_WRITE_MAX_BYTES`、`TOOL_INVOCATION_*`、`TOOL_JOURNAL_MAX_CHARS`、`ORCHESTRATION_*`）和可选 `*_FILE` 路径变量
+> （默认透传为空值，等价于不启用）。修改 `.env` 后重新 `deploy`/`docker compose up -d` 生效。`.env` 中
+> `EVAL_USERNAME`/`EVAL_PASSWORD` 供 `deploy.sh`/`deploy.ps1` 门禁登录读取（`EVAL_BASE_URL` 只从 shell 环境或
+> `--eval-base-url`/`-EvalBaseUrl` 读取；`scripts/eval-gate.*` 直接运行时只读进程环境变量，不解析 `.env`）。
+> `EVAL_WORKSPACE_ROOT`、`EVAL_SUITE_DIR`、`EVAL_USER_ID` 在 `application.yml` 中为注释占位符，需取消注释或通过
+> `JAVA_OPTS -D` 传入；其它记忆开关/阈值（`semantic-dedupe-enabled`、`semantic-dedupe-llm-enabled`、
+> `maintenance-semantic-enabled`、`profile-summary-enabled` 等）未单独映射为环境变量，可用 `application.yml`、
+> `JAVA_OPTS -Duct8086.ai.memory.*=...` 或 `docker-compose.override.yml` 覆盖；其它额外变量/覆盖仍可在
+> `docker-compose.override.yml` 的 `backend.environment` 添加。本机 `mvn spring-boot:run`/IDE 启动可直接读取
+> 环境变量。详见 [deployment.md](./deployment.md) 第 4、6.5 节。
+
+容器部署的完整 `.env` 说明见 [deployment.md](./deployment.md)；可观测性指标与报表见 [observability.md](./observability.md)。

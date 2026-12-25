@@ -6,8 +6,9 @@
 
 公共枚举、模型和异常定义：
 
-- **枚举**: `AgentRole`、`HookPhase`、`PermissionDecision`、`PermissionMode`、`TaskStatus`、`ToolCategory`
-- **模型**: `AgentMessage`、`HookContext`、`HookDefinition`、`HookResult`、`PathRule`、`PermissionResult`、`SessionInfo`、`TokenUsage`、`ToolDescriptor`、`ToolExecutionContext`、`ToolResult`（包：`uct8086.ai.common.model`）
+- **枚举**: `AgentRole`、`HookPhase`、`PermissionDecision`、`PermissionMode`、`TaskStatus`、`ToolCategory`、`SandboxMode`、`ToolErrorType`、`ToolInvocationStatus`（P0 batch 2B / P1 新增）
+- **模型**: `AgentMessage`、`HookContext`、`HookDefinition`、`HookResult`、`PathRule`、`PermissionResult`、`SessionInfo`、`TokenUsage`、`ToolDescriptor`、`ToolExecutionContext`（含 runId/toolCallId/cancel/agentDepth/agentName）、`ToolResult`（含可选 `error_type`）（包：`uct8086.ai.common.model`）
+- **审批 DTO**（`uct8086.ai.common.approval`）: `ApprovalRequest`、`ApprovalResult`、`ApprovalStatus`、`ToolApprovalHandler`、`ApprovalArgumentsSanitizer`
 - **异常**: `Uct8086Exception`、`PermissionDeniedException`、`SkillLoadException`、`ToolExecutionException`、`CostLimitExceededException`
 
 ## auth
@@ -32,9 +33,11 @@
 
 核心引擎和子系统：
 
-- **engine** — `AgentEngine`（Agent Loop）、`AgentLoopResult`、`HarnessToolCallbackAdapter`（Spring AI 桥接）（包：`uct8086.ai.core.engine`）
-- **tool** — `ToolRegistry`、`HarnessTool` 接口、`AbstractTool`、`ToolExecutionService` 管线
-- **tools** — 内置工具：`BashTool`、`FileReadTool`、`FileWriteTool`、`GlobTool`、`GrepTool`
+- **engine** — `AgentEngine`（Agent Loop）、`AgentLoopResult`、`AgentLoopStats`、`HarnessToolCallbackAdapter`（Spring AI 桥接）、`HarnessToolCallingAdvisor`（自研同步/流式循环控制）、`AgentLoopGuard`（`max-turns`/`max-tool-calls`/请求 token 与费用预算，`Limit` 枚举）、`ModelRetryPolicy`（模型 API 可重试错误有限重试）、`PermissionAwareToolCallback`（MCP/外部回调保守权限 + 错误标记）、`TraceContextToolCallback`（跨线程 trace/context 传播 + max-tool-calls 拦截）、`ChatStreamEvent`（包：`uct8086.ai.core.engine`）
+- **tool** — `ToolRegistry`、`HarnessTool` 接口、`AbstractTool`、`ToolExecutionService`/`DefaultToolExecutionService` 管线（schema 校验 → 权限/审批 → hook → 幂等 claim → 执行/只读重试 → journal/trace/metrics）、
+  `ToolInvocationJournalService`（`harness_tool_invocation` 审计/副作用幂等 + P1 僵死 RUNNING 清理 `cleanupStaleInvocations`/启动与 cron + `uct8086.tool.invocation.stale_cleaned`）、`ToolInvocationEntity`/`ToolInvocationMapper`/`ToolIdempotencyKeyGenerator`、`ToolRetryPolicy`/`ToolErrorClassifier`/`ToolSchemaValidator`/`ToolSchemas`、`AgentTool`/`SendMessageTool`/`TaskStopTool`（编排三原语，P1 分布式/深度/协作取消）
+- **tools** — 内置工具：`BashTool`、`FileReadTool`、`FileWriteTool`、`GlobTool`、`GrepTool`、`AtomicFileWriter`（临时文件 + fsync + 原子 move）、`WorkspacePathGuard`/`WorkspaceBoundaryException`（工作目录越界/符号链接防护）
+- **approval**（`uct8086.ai.core.approval`）— `PendingApproval`、`ToolApprovalService`（DEFAULT 模式交互审批内存注册表：create/await/decide/cancel/cancelByRun，超时视为拒绝，`max-pending` 上限；单实例内存）
 - **permission** — `PermissionChecker` 接口、`DefaultPermissionChecker`（四级安全模式 + 路径规则 + 危险命令拦截）
 - **hook** — `HookManager`、`ToolHook` 接口（PreToolUse/PostToolUse 生命周期）
 - **prompt** — `PromptAssembler`（系统提示组装）
@@ -42,6 +45,9 @@
 - **cost** — `CostTracker`（Token 用量与成本追踪，MySQL 明细 + 按用户配额熔断）
 - **command** — `CommandRegistry`、`HarnessCommand` 接口（Slash 命令系统）
 - **config** — `HarnessProperties`（`uct8086.ai.*` 配置）、`HarnessCoreAutoConfiguration`（自动注册工具）
+- **lock** — `RedisLockService`（通用分布式锁：`SET NX PX` + owner token、Lua 安全释放/续租；Redis 不可用
+  自动降级进程内锁并 warn；Canary 复用）
+- **sandbox**（`uct8086.ai.sandbox`）— `SandboxCommandRunner` 接口、`ProcessSandboxRunner`（默认加固：cwd 锁定/env 白名单/硬超时/输出截断）、`DockerSandboxRunner`（可选容器隔离：`--network none`/只读根/`--cap-drop ALL`/资源限制/仅挂载工作目录，Docker 不可用 fail-closed）、`SandboxPaths` 等
 
 ## skills
 
@@ -78,11 +84,22 @@
 
 ## coordinator
 
-多 Agent 协作：
+多 Agent 协作（P1 阶段 A 分布式化；`uct8086.ai.coordinator`）：
 
-- `Subagent` — 子 Agent record（id, name, role, systemPrompt, status）（包：`uct8086.ai.coordinator`）
-- `AgentCoordinator` — 子 Agent 生成、任务委派
-- `TeamRegistry` — Agent 团队注册表
+- `SubagentRegistry` — 子代理注册表接口 + `Status`/`SubagentState`（RUNNING → COMPLETED/FAILED/STOPPED，
+  STOPPED 终态且迟到结果丢弃；含 name/role/task/sessionId/depth/parentName/token/createdAt/updatedAt/lastResponse）
+- `InMemorySubagentRegistry` — 进程内 fallback（`registry-mode=memory`、Redis 不可用降级；重启丢状态、多副本不可见）
+- `RedisSubagentRegistry` / `SubagentRedisOps` / `StringRedisSubagentOps` / `SubagentRecord` — Redis 状态后端：
+  `harness:subagent:{userId}:{name}` JSON 状态、`harness:subagent:lock:{userId}:{name}` SET NX PX 幂等占位、
+  `harness:subagent:index:{userId}` 诊断索引；Lua 按 token 条件终态迁移/停止/续租，心跳续租 + TTL，
+  运行期 Redis 异常 warn 并降级内存
+- `SubagentRegistryConfiguration` — 按 `uct8086.ai.orchestration.registry-mode`（auto/redis/memory）装配后端
+- `RegistryMode` — 注册表后端选择枚举
+- `AgentScope` / `OrchestrationMode` — 拓扑范围与模式过滤（LOCAL/COORDINATOR/SWARM；深度上限由
+  `uct8086.ai.orchestration.max-subagent-depth` 控制，超深时拒绝并剔除 `agent` 工具）
+
+已删除的遗留死代码：空文件 `TeamRegistry` 与无调用方的 `AgentCoordinator`/`Subagent` record（多 Agent 统一经
+`agent`/`send_message`/`task_stop` 工具 + `SubagentRegistry`；不再保留未接线的 SUBTASK 分布式生产者）。
 
 ## mcp
 
@@ -120,24 +137,32 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
   `OutcomeGrader`（A3/P1 `outcome-v1`）、`LlmJudgeGrader`、`JudgeClient`/`SpringAiJudgeClient`、`TrialScorer`、
   `EvalGraderConfiguration`
 - **runner** — `EvalSolver`、`TrialContext`、`TrialExecution`、`AgentEngineEvalSolver`（真实调用 AgentEngine，
-  每 trial 新建 session、多轮同 session、逐轮 TraceContext 绑定、传入 trial workspace override）、
+  每 trial 新建 session、多轮同 session、逐轮 TraceContext 绑定、传入 trial workspace override 与
+  P2-A 单 run 模型/温度/Prompt suffix/judge model 覆盖）、
   `TrialRunner`（virtual thread 硬超时→LIMIT、异常→ERROR、评分→TrialRecord；fixture seed/cleanup 与 Outcome
   采集编排）、`EvalFixtureService`（A2 fixture seed/清理，评测用户作用域）、`TrialWorkspaceManager`（A3 每 trial
   独立 workspace 沙箱）、`OutcomeCollector`、`OutcomeDbClient`/`JdbcOutcomeDbClient`、`ReadOnlySqlValidator`
 - **stats** — `StatsCalculator`（纯函数：counts/pass@1/pass@k/pass^k/Wilson/bootstrap/切片/P95）、
   `GateEvaluator`、`BaselineComparator`
-- **service** — `EvalRunService`（启动/异步执行/取消/续跑/离线重评/读模型）、`EvalStore`/`MyBatisEvalStore`、
-  `RunManifestBuilder`；A1 `EvalAccessService`（allow-list + 评测用户解析）；B1 `EvalRedactor`（8 类脱敏）、
+- **service** — `EvalRunService`（启动/异步执行/幂等取消/续跑/离线重评/读模型；P2-A 单 run 覆盖校验 + A/B
+  Experiments 多变体建 run/汇总；启动只读扫描超时 PENDING/RUNNING 孤儿 run 并 WARN，不自动修改）、
+  `EvalStore`/`MyBatisEvalStore`、`RunManifestBuilder`（P2-A `systemPromptHash`/`toolSchemasHash`/
+  `promptVariant`/`systemPromptSuffix(+hash)`）；A1 `EvalAccessService`（allow-list + 评测用户解析）；B1
+  `EvalRedactor`（8 类脱敏）、
   `EvalCaseDraftService`（trial/trace/session 脱敏草稿）、`EvalCustomCaseService`（`eval_custom_case` CRUD/校验/
-  冲突/版本）、`EvalCanaryEventService`；**canary**（B2）`EvalCanaryService`（定时/手动触发、基线选择、监控、
-  冷却/告警/事件）、`CanaryAlertSupport`、`EvalAlertNotifier`/`WebhookEvalAlertNotifier`、`CanaryAlertPayload`；
+  冲突/版本）、`EvalCanaryEventService`；**canary**（B2 + P1）`EvalCanaryService`（定时/手动触发、Redis 分布式锁
+  `harness:eval:canary:lock` + owner token、基线选择、监控、超时幂等 cancelRun、冷却/告警/单事件记录）、
+  `CanaryAlertSupport`、`EvalAlertNotifier`/`WebhookEvalAlertNotifier`、`CanaryAlertPayload`；
+  P2-A `CanaryRuntimeState`/`CanaryRuntimeStore`（`harness:eval:canary:current` Redis 共享 + owner/TTL +
+  内存回退）；
   **persistence** — `EvalRunEntity`/`EvalTrialEntity`/`EvalRunMapper`/`EvalTrialMapper`，B1
   `EvalCustomCaseEntity`/`EvalCustomCaseMapper`，B2 `EvalCanaryEventEntity`/`EvalCanaryEventMapper`
 - **api** — `EvalApiModels`（前端 REST DTO 契约）、`EvalCanaryModels`（B2 Canary DTO）、`EvalAccessInterceptor` +
   `EvalWebMvcConfig`（A1 `/api/eval/**` 401/403 JSON 守卫）
 - **资源 / 迁移 / 脚本** — `src/main/resources/eval/suites/conversation-understanding.yaml`（suite 级星巴克记忆
   fixture）、`smoke-compliance.yaml`；迁移 `docker/mysql/init/migration_add_eval_v1.sql`、`v2`（mofete/ROLE_EVAL）、
-  `v3`（`eval_custom_case`）、`v4`（`eval_canary_event`）与 `migration_add_mcp_v1.sql`（`harness_mcp_server`，
+  `v3`（`eval_custom_case`）、`v4`（`eval_canary_event`）、`v5`（`eval_run` A/B 实验列+索引）与
+  `migration_add_mcp_v1.sql`（`harness_mcp_server`，
   fixture MCP 持久化依赖）；CI/发布门禁 `scripts/eval-gate.sh`、`scripts/eval-gate.ps1`、
   `.github/workflows/eval-gate.yml` 与 `deploy.sh --eval-gate` / `deploy.ps1 -EvalGate` 可选集成
 
@@ -145,7 +170,19 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 
 可观测性：
 
-- `ChatMetrics` — 对话指标（请求数、Token、耗时），接入 Actuator/Prometheus
+- `ChatMetrics` — 基础对话/RAG/知识库指标（请求数、Token、耗时、工具/轮次等），接入 Actuator/Prometheus
+- `HarnessObservabilityMetrics` — P1 生产指标（`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`）；注入 `MeterRegistry` 缺失/异常时安全 no-op；清单/标签/PromQL/SQL 报表见 [observability.md](./observability.md)
+
+## observability
+
+全流程 Trace（`harness_trace_event` + MDC `[traceId]`）：
+
+- `TraceContext` / `TraceContextHolder` / `TraceRecorder` / `DefaultTraceRecorder` / `NoopTraceRecorder` / `TraceFilter` / `TraceEventEntity` / `TraceEventMapper` — trace 上下文、ThreadLocal+MDC 绑定、HTTP `X-Trace-Id` 过滤、事件 best-effort 落库；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`
+
+## sandbox / 配置
+
+- `uct8086.ai.sandbox` — Bash 沙箱可插拔执行器（见 core.sandbox）
+- `uct8086.ai.config.SecretFileEnvironmentPostProcessor` — 通用 `*_FILE` Secret 文件读取（Spring Boot 4 `org.springframework.boot.EnvironmentPostProcessor`，`META-INF/spring.factories` 注册；`SPRING_DATASOURCE_PASSWORD_FILE` 等映射、显式 env > 文件 > `application.yml`、内容不入日志）；`RedisConfig`、`PgVectorConfig` 等
 
 ## app
 

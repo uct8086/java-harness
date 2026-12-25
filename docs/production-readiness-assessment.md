@@ -2,6 +2,17 @@
 
 > 面向公司内部大规模部署的差距分析与优化清单。
 > 生成日期：2026-08-13
+>
+> **文档状态与当前状态注记（P1 阶段 B 更新）**：本文是 **2026-08-13 的阶段性评估快照**，保留原始问题清单、
+> 严重度与修复记录作为演进档案；文中「一～七章」的部分「现状/待办」描述已落后于当前代码。截至 P1 阶段 B：
+>
+> - **认证/授权/多租户**已落地（Spring Security + Cookie Token + RBAC、全链路 `userId` 隔离）；问题 1/2/3/5/6/7/8/9/10/11/12 已在 2026-08-13 修复；状态外置（MySQL `cost_usage`/`harness_memory`、Redis Stream 任务）已落地。
+> - **安全执行**：DEFAULT 模式交互式审批（`ToolApprovalService` + SSE `approval_required`/`approval_resolved` + `POST /api/chat/approvals/{id}`，拒绝/超时/取消均不执行，同步接口默认拒绝）已落地；Bash 可插拔沙箱默认 `process` 加固、可选 `docker` 容器隔离（显式启用并需挂载 docker socket，默认 fail-closed）；文件工具 `WorkspacePathGuard`；工具错误分类/只读工具重试/Schema 校验/`harness_tool_invocation` 幂等日志/原子写已落地。**默认仍不是容器隔离**，黑名单仍非 AST 级解析。
+> - **Agent Loop 与多 Agent**：`max-turns`/`max-tool-calls`/请求 token 与费用预算、模型 API 重试、请求级预算已落地；编排三原语 + 分布式 `SubagentRegistry`（Redis/内存回退）+ 深度上限 + 协作式跨实例取消已落地（跨实例取消是协作式，不是即时强杀）。
+> - **可观测**：Actuator + Prometheus（`/actuator/prometheus`，受登录保护）+ P1 指标 `uct8086.tool.*`/`uct8086.agent.*`/`uct8086.subagent.events`/`uct8086.eval.canary.runs`/`uct8086.tool.invocation.stale_cleaned` + 全流程 Trace（`harness_trace_event`）+ 滚动日志 + `docs/observability.md`（指标/PromQL/MySQL 报表/Trace 排障）已落地；**仍无 OpenTelemetry、Grafana 看板/Alertmanager 规则、K8s 清单**。
+> - **Secret 管理**：新增通用 `*_FILE` 文件注入（`SPRING_DATASOURCE_PASSWORD_FILE` 等，显式 env > 文件 > `application.yml`，不打印 secret 值）与 Docker/K8s Secret 用法文档；**仍未集成 Vault/KMS**，默认仍为 env 注入。
+> - **迁移**：仍为手工 SQL（`init.sql` + `migration_add_*.sql`）+ bundled `migrate.sh` 缺列/缺表检测与校验；经评估**本批次不引入 Flyway**（既有库无 baseline、历史迁移含非幂等 `ALTER`，风险高），规范/顺序/后续建议见 [deployment.md](./deployment.md) 第 6.1 节。
+> - **仍存在的限制/未做项**：审批状态单实例内存（多副本不共享）；Canary `currentRunId` 单实例、Redis 不可用时锁降级内存（多副本互斥失效）；无自动回滚/完整 checkpoint 补偿；黑名单非 AST 级、无 seccomp/gVisor；真实 LLM 费用需预算约束等。
 
 ---
 
@@ -13,6 +24,9 @@
 2. **正确性缺陷**：并发/线程安全问题（含一个"流式切换即触发"的权限绕过漏洞）。
 3. **性能与可扩展性**：同步阻塞、状态不共享、无法水平扩展。
 4. **可观测性与运维**：无监控指标、无健康检查、无容器化部署。
+
+> 注（P1 阶段 B 现状）：本节「无认证/无租户隔离/无监控/无健康检查/无容器化」均指 2026-08-13 评估时点；
+> 当前认证/RBAC/租户隔离、Actuator/Prometheus 指标与健康检查、Docker Compose 部署均已落地，见顶部「当前状态注记」。
 
 ---
 
@@ -52,14 +66,24 @@
 
 **修复**：权限模式改为请求级/租户级，通过 context 传递，不存单例字段。详见第八节「权限模式来源统一」。
 
-### 🟠 问题 4：黑名单可绕过 + `askUser` 被 auto-approve
+### 🟠 问题 4：黑名单可绕过 + `askUser` 被 auto-approve（P0-2 批次 A 已加固/落地审批）
 
 **位置**：`DefaultPermissionChecker.java:41` + `DefaultToolExecutionService.java:50`
 
 - `DANGEROUS_COMMANDS` 是字符串 `contains` 匹配，可用 `rm -rf /tmp/../..`、`sh -c`、变量拼接等绕过。
 - `DEFAULT` 模式对写操作返回 `askUser`，但 `DefaultToolExecutionService` 里是 `// TODO: Add interactive approval callback` + `log.debug("Auto-approving...")`，**所有写操作实际被放行**，权限系统形同虚设。
 
-**修复**：黑名单改白名单 + 命令解析（AST）；`askUser` 需真正落地审批回调，未实现前写操作默认拒绝。
+**修复**：
+
+- `askUser` 已落地真实交互式审批（`ToolApprovalService` + SSE `approval_required`/`approval_resolved` +
+  `POST /api/chat/approvals/{approvalId}` + 前端 `AppModal`），DEFAULT 模式下 `bash`/`write_file`/MCP 等非只读
+  工具需用户批准，拒绝/超时/取消均返回 `ToolResult.error` 且不执行；同步接口默认拒绝（仅显式
+  `approval.sync-auto-approve=true` 自动批准）；`__read_only` 伪造无效。
+- Bash 已接入可插拔 `SandboxCommandRunner`：默认 `process` 加固（工作目录锁定、env 白名单、超时/输出截断），
+  可选 `docker` 容器隔离（`--network none`/`--read-only`/`--cap-drop ALL`/`--security-opt no-new-privileges`/
+  仅挂载工作目录，Docker 不可用默认 fail-closed）；文件工具接入 `WorkspacePathGuard` 防 `../`/绝对路径/符号链接逃逸。
+- 仍未做黑名单 AST 级命令解析；默认 process 模式不是容器隔离（需显式启用 docker 模式，并接受挂载
+  `/var/run/docker.sock` 的风险）。
 
 ### 🟠 问题 5：`CostTracker.totalUsage` 非原子累加
 
@@ -123,16 +147,23 @@
 
 ## 三、安全红线（P0）
 
+> 注（P1 阶段 B 现状）：下表「现状/必做」为 2026-08-13 时点记录；认证/授权（Spring Security + RBAC）、
+> 租户隔离（全链路 userId）、成本熔断（MySQL `cost_usage` + Redis breaker）、DEFAULT 交互审批与可插拔沙箱
+> （默认 process 加固、docker 需显式启用）已落地；剩余演化项为 AST 级命令解析、seccomp/gVisor、默认容器隔离等。
+
 | 项 | 现状 | 必做 |
 |----|------|------|
 | 认证/授权 | 无 Spring Security，所有 `/api/**` 裸奔 | 引入 Security + OAuth2/OIDC，对接公司 SSO，RBAC |
-| Bash 沙箱 | 直通 `ProcessBuilder`，黑名单字符串匹配 | 沙箱容器隔离（gVisor/Firecracker/K8s Pod），白名单 + AST 解析 |
+| Bash 沙箱 | 已接入可插拔 `SandboxCommandRunner`：默认 process 加固（cwd 锁定/env 白名单/超时/输出截断），可选 docker 容器隔离（默认 fail-closed，不静默降级）；非只读工具 DEFAULT 审批已落地 | 进一步做 AST 级命令解析/seccomp/gVisor；默认部署若未启用 docker 仍为进程加固而非容器隔离 |
 | 租户隔离 | 全部全局单例，无 userId 维度 | 全链路加 userId/tenantId，权限模式租户化 |
 | 成本滥用 | `session-cost-hard-limit: 0.0`（关闭） | 按租户/用户配额 + 超限熔断 |
 
 ---
 
 ## 四、性能与可扩展性
+
+> 注（P1 阶段 B 现状）：SSE 流式输出、状态外置（MySQL 成本/记忆/评估、Redis Stream 任务、Redis 子代理注册表）
+> 已落地；下述缓存/DB 细节优化与多副本容量规划仍需按实际负载继续演进。
 
 1. **同步阻塞**：`.call()` 长占 HTTP 线程，大并发耗尽线程池 → 改异步/流式（SSE）+ 独立线程池 + 限流背压。
 2. **状态不共享**：`CostTracker`（内存）、`FileMemoryStore`（文件）、`TaskManager`（内存）无法水平扩展 → 外置到 Redis/DB。
@@ -143,6 +174,11 @@
 
 ## 五、可观测性与运维
 
+> 注（P1 阶段 B 现状）：Actuator/Prometheus 指标、健康检查、全流程 Trace（`harness_trace_event`）、滚动日志、
+> P1 指标（工具/重试/审批/限额/子代理/Canary/僵死清理）与 `*_FILE` Secret 文件注入已落地，详见
+> [observability.md](./observability.md) 与 [configuration.md](./configuration.md)。仍无 OpenTelemetry、Grafana 看板、
+> Alertmanager 规则、K8s 清单与 Vault/KMS 集成（Canary Webhook 告警已具备）。
+
 1. 无 Micrometer/Prometheus 指标、无 OpenTelemetry 追踪、无 `/actuator/health`。
 2. 敏感信息明文（MySQL 密码、pgvector 密码）→ Secret 管理（Vault/K8s Secret）。
 3. 无 profile 区分（dev/prod）、无应用 Dockerfile、无 K8s 清单。
@@ -150,6 +186,10 @@
 ---
 
 ## 六、落地优先级 Roadmap
+
+> 注（P1 阶段 B 现状）：P0 安全（认证/审批/沙箱基础/租户隔离）、P1 正确性主要项、P2 异步流式与状态外置、
+> P3 可观测基础（Actuator/Prometheus/Trace/日志）与 P4 容器化多已落地或部分落地；Flyway 经评估暂不引入
+> （见 deployment.md 第 6.1 节），Secret 管理目前为 `*_FILE` + env，Vault/KMS、完整 K8s 清单、自动回滚等仍在后续排期。
 
 | 阶段 | 内容 | 优先级 |
 |------|------|--------|
@@ -168,7 +208,7 @@
 | 1 | ThreadLocal 流式切换即触发权限绕过 | 🔴 严重 | 安全 | `HarnessToolCallbackAdapter` |
 | 2 | context 构造签名不一致 | 🔴 严重 | 正确性 | `AgentEngine` vs Adapter |
 | 3 | 权限模式全局可变 | 🔴 严重 | 正确性 | `DefaultPermissionChecker` |
-| 4 | 黑名单可绕过 + askUser auto-approve | 🟠 中等 | 安全 | `DefaultPermissionChecker`/`DefaultToolExecutionService` |
+| 4 | 黑名单可绕过 + askUser auto-approve（P0-2 批次 A 已落地交互审批/可插拔沙箱/文件路径边界；剩余 AST/seccomp 等演化见问题 4 修复说明） | 🟠 中等 → 已缓解 | 安全 | `DefaultPermissionChecker`/`DefaultToolExecutionService`/`ToolApprovalService`/`sandbox` |
 | 5 | totalUsage 非原子累加 | 🟠 中等 | 正确性 | `CostTracker` |
 | 6 | createSession 竞态 + count 全扫 | 🟠 中等 | 正确性 | `SessionManager` |
 | 7 | 三处文件并发写无锁 | 🟠 中等 | 正确性 | Memory/MCP/Skill |
@@ -201,7 +241,7 @@
 
 ### 关键组件说明
 
-**`BashTool`（是什么）**：Agent 的「执行 Shell 命令」工具。Agent 在对话中需要运行脚本、构建、测试等时，通过该工具把 `command` 交给 `ProcessBuilder` 起系统进程执行（Windows `cmd.exe /c`、Linux `bash -c`），并把标准输出读回模型。它**非只读、有副作用、能执行任意系统命令**，是项目权限系统（`DefaultPermissionChecker`）主要拦截的对象。对其做的 1MB 输出截断是防御性加固，不影响正常功能。
+**`BashTool`（是什么）**：Agent 的「执行 Shell 命令」工具。Agent 在对话中需要运行脚本、构建、测试等时，通过该工具把 `command` 交给可插拔 `SandboxCommandRunner`（默认 `ProcessSandboxRunner`：cwd 锁定/env 白名单/超时/1MB 输出截断/退出码语义；可选 `DockerSandboxRunner`：无网络/只读根文件系统/cap-drop/仅挂载工作目录的容器沙箱）执行，并把输出读回模型。它**非只读、有副作用、能执行任意系统命令**，是项目权限系统（`DefaultPermissionChecker`）与 DEFAULT 交互审批主要拦截的对象；默认 process 模式属进程加固而非容器隔离。
 
 **`CostTracker`（改动意义）**：成本统计器——把每次模型调用的 token 换算成人民币，累计「会话成本」和「全局总成本」，并驱动超预算告警（`checkBudget` 依赖 `totalCost` 判断阈值）。
 
@@ -280,7 +320,7 @@
 
 ## 九、遗留项（未处理，需单独排期）
 
-- **问题 4**（安全红线 P0）：黑名单绕过 + `askUser` 被 auto-approve（当前写操作实际全放行）。涉及 `DefaultPermissionChecker`、`DefaultToolExecutionService`，需先设计审批机制。
+- **问题 4**（安全红线 P0，部分完成）：`askUser` 已落地交互审批、Bash 已接入可插拔沙箱与文件路径防护；剩余演化项为黑名单 AST 级解析、默认启用容器沙箱（需 Docker 环境）与审批状态多实例共享/独立审计表。
 - 认证/授权、沙箱隔离、租户隔离、异步流式、状态外置、Actuator 监控等（详见文档第三至五节）。
 
 ---
