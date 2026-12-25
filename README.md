@@ -1,6 +1,8 @@
 # UCT8086-AI: Open Agent Harness
 
 > 基于 Java 21 + Spring Boot 4.0 + Spring AI 2.0 构建的 AI Agent Harness 基础设施，提供完整的 Agent 工程化能力。
+>
+> **架构总览（统一入口）**：[docs/architecture.md](./docs/architecture.md) — 分层架构、请求链路、运行时边界、存储、评测与发布治理、知识地图与当前限制。
 
 ## 项目简介
 

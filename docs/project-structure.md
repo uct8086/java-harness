@@ -1,5 +1,7 @@
 # 项目结构详情
 
+> 架构总览与知识地图见 [architecture.md](./architecture.md)；本文聚焦包/类职责与迁移脚本索引。
+
 `uct8086-ai` 各模块的类职责说明。
 
 ## common
