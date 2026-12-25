@@ -365,6 +365,9 @@ CREATE TABLE IF NOT EXISTS `eval_run` (
     `gate_json`       LONGTEXT     NULL COMMENT '门禁结果 JSON(GateResult)',
     `manifest_json`   LONGTEXT     NULL COMMENT '运行清单 JSON(RunManifest，不含密钥)',
     `baseline_run_id` VARCHAR(36)  NULL COMMENT '显式指定的基线运行ID',
+    `experiment_id`   VARCHAR(36)  NULL COMMENT 'A/B 实验ID(UUID)',
+    `experiment_name` VARCHAR(200) NULL COMMENT 'A/B 实验名称',
+    `variant_name`    VARCHAR(64)  NULL COMMENT 'A/B variant 名称',
     `created_by`      BIGINT       NULL COMMENT '发起用户ID',
     `error_message`   TEXT         NULL COMMENT '运行失败/取消原因',
     `started_at`      DATETIME(3)  NULL COMMENT '开始时间',
@@ -373,7 +376,8 @@ CREATE TABLE IF NOT EXISTS `eval_run` (
     PRIMARY KEY (`id`),
     KEY `idx_eval_run_suite_created` (`suite_id`, `created_at`),
     KEY `idx_eval_run_status_created` (`status`, `created_at`),
-    KEY `idx_eval_run_created` (`created_at`)
+    KEY `idx_eval_run_created` (`created_at`),
+    KEY `idx_eval_run_experiment` (`experiment_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'Agent评测运行表';
 
 CREATE TABLE IF NOT EXISTS `eval_trial` (
@@ -406,6 +410,7 @@ CREATE TABLE IF NOT EXISTS `eval_trial` (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'Agent评测Trial记录表';
 
 -- 已有库升级：执行 migration_add_eval_v1.sql（建 eval_run / eval_trial 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+-- 已有库升级（P2 A/B 实验列）：执行 migration_add_eval_v5.sql（为 eval_run 增加 experiment_id/experiment_name/variant_name 与索引；幂等）
 
 -- ------------------------------------------------------------
 -- 19. MCP 服务器配置表（按 user_id 隔离；替代旧 .uct8086/mcp-servers/{userId}.json）
@@ -470,3 +475,63 @@ CREATE TABLE IF NOT EXISTS `eval_canary_event` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='评测Canary事件与告警记录';
 
 -- 已有库升级：执行 migration_add_eval_v4.sql（建 eval_canary_event 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+
+-- ------------------------------------------------------------
+-- 22. 工具调用日志 / 副作用幂等 journal 表（P0 batch 2B：harness_tool_invocation）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `harness_tool_invocation` (
+    `id`              BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+    `request_id`      VARCHAR(128) NULL COMMENT '请求/trace标识(优先traceId, 否则runId)',
+    `run_id`          VARCHAR(64)  NULL COMMENT '单次运行ID(runId)',
+    `session_id`      VARCHAR(64)  NULL COMMENT '会话ID',
+    `user_id`         BIGINT       NOT NULL DEFAULT 0 COMMENT '所属用户ID(0=未知)',
+    `tool_call_id`    VARCHAR(128) NULL COMMENT '服务端生成的工具调用标识',
+    `tool_name`       VARCHAR(128) NOT NULL COMMENT '工具名',
+    `category`        VARCHAR(32)  NULL COMMENT '工具类别(如 FILE_IO/SHELL/MCP)',
+    `status`          VARCHAR(16)  NOT NULL COMMENT '状态: RUNNING/SUCCEEDED/FAILED/DENIED/REJECTED/CANCELLED',
+    `error_type`      VARCHAR(32)  NULL COMMENT '错误类型: TRANSIENT/VALIDATION/PERMISSION_DENIED/NOT_FOUND/BUSINESS/INTERNAL/UNKNOWN',
+    `idempotency_key` VARCHAR(128) NOT NULL COMMENT '确定性幂等键(写工具 idem:hash; 审计/拒绝 audit:hash)',
+    `arguments_hash`  VARCHAR(64)  NOT NULL COMMENT '参数canonical JSON的SHA-256',
+    `arguments_json`  LONGTEXT     NULL COMMENT '脱敏截断后的参数JSON',
+    `result_text`     LONGTEXT     NULL COMMENT '脱敏截断后的结果/错误文本',
+    `attempts`        INT          NOT NULL DEFAULT 0 COMMENT '物理尝试次数(含首次)',
+    `started_at`      DATETIME(3)  NOT NULL COMMENT '开始时间',
+    `finished_at`     DATETIME(3)  NULL COMMENT '结束时间',
+    `duration_ms`     BIGINT       NULL COMMENT '耗时(毫秒)',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_tool_invocation_idem` (`user_id`, `idempotency_key`),
+    KEY `idx_tool_invocation_run` (`run_id`, `id`),
+    KEY `idx_tool_invocation_session_time` (`session_id`, `started_at`),
+    KEY `idx_tool_invocation_tool_time` (`tool_name`, `started_at`),
+    KEY `idx_tool_invocation_status_time` (`status`, `started_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '工具调用日志与副作用幂等journal表';
+
+-- 已有库升级：执行 migration_add_tool_invocation_v1.sql（建 harness_tool_invocation 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+
+-- ------------------------------------------------------------
+-- 23. LLM Judge 人工复核表（P2 阶段 B：eval_judge_review）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `eval_judge_review` (
+  `id`                VARCHAR(36)  NOT NULL COMMENT '人工复核记录ID(UUID)',
+  `trial_id`          VARCHAR(36)  NOT NULL COMMENT '被复核 trial ID',
+  `run_id`            VARCHAR(36)  NOT NULL COMMENT '所属运行ID(冗余便于按 run 校准统计)',
+  `suite_id`          VARCHAR(128) NOT NULL COMMENT '评测套件ID(冗余便于按 suite 校准统计)',
+  `case_id`           VARCHAR(128) NOT NULL COMMENT 'case ID 快照',
+  `epoch`             INT          NOT NULL DEFAULT 1 COMMENT 'epoch(1..N) 快照',
+  `reviewer_user_id`  BIGINT       NOT NULL COMMENT '复核人用户ID',
+  `reviewer_username` VARCHAR(128) NULL COMMENT '复核人用户名快照',
+  `human_pass`        TINYINT(1)   NOT NULL COMMENT '人工判定: 1通过/0不通过',
+  `human_score`       DECIMAL(5,4) NULL COMMENT '人工评分(0..1, 可空)',
+  `note`              VARCHAR(1000) NULL COMMENT '人工复核备注(<=1000字符)',
+  `judge_verdict`     VARCHAR(24)  NULL COMMENT '复核时 judge 判定快照(PASS/FAIL/ERROR/SKIP/SCORED_PASS/SCORED_FAIL/...)',
+  `judge_pass`        TINYINT(1)   NULL COMMENT '复核时 judge 通过快照(1通过/0不通过/NULL不可判定)',
+  `judge_source`      VARCHAR(32)  NULL COMMENT 'judge 口径来源(llm-judge/llm-judge-aggregate/trial-verdict-fallback/trial-verdict-multi-judge/none)',
+  `created_at`        DATETIME(3)  NOT NULL COMMENT '首次复核时间',
+  `updated_at`        DATETIME(3)  NOT NULL COMMENT '最近复核更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_eval_judge_review_trial` (`trial_id`),
+  KEY `idx_eval_judge_review_run` (`run_id`),
+  KEY `idx_eval_judge_review_suite` (`suite_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='LLM Judge 人工复核记录表';
+
+-- 已有库升级：执行 migration_add_eval_v6.sql（建 eval_judge_review 表；幂等，Compose 的 mysql-migrate 也会自动执行）

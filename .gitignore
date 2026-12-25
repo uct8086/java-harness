@@ -43,3 +43,6 @@ logs/*
 
 # Evaluation gate reports (CI artifacts, local runs)
 eval-reports/
+
+# Deploy state/snapshots/failure logs (local, no secrets; never commit)
+.deploy-state/

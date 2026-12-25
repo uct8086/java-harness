@@ -15,6 +15,10 @@
 #   (idempotent INSERT ... ON DUPLICATE KEY UPDATE) when the user or role link is missing.
 # - Eval B1 custom cases: eval_custom_case is created via migration_add_eval_v3.sql when missing.
 # - Eval B2 canary events: eval_canary_event is created via migration_add_eval_v4.sql when missing.
+# - Tool invocation journal: harness_tool_invocation is created via migration_add_tool_invocation_v1.sql when missing.
+# - Eval P2 A/B experiments: eval_run.experiment_id/experiment_name/variant_name + idx_eval_run_experiment
+#   are added via migration_add_eval_v5.sql when missing (idempotent information_schema checks).
+# - Eval P2 Judge review: eval_judge_review is created via migration_add_eval_v6.sql when missing.
 # ============================================================
 set -eu
 
@@ -55,6 +59,13 @@ column_exists() {
 table_exists() {
     table="$1"
     count=$(run_mysql -N -B -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='${MYSQL_DATABASE}' AND TABLE_NAME='${table}'" | tr -d '[:space:]')
+    [ "$count" = "1" ]
+}
+
+index_exists() {
+    table="$1"
+    index_name="$2"
+    count=$(run_mysql -N -B -e "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA='${MYSQL_DATABASE}' AND TABLE_NAME='${table}' AND INDEX_NAME='${index_name}'" | tr -d '[:space:]')
     [ "$count" = "1" ]
 }
 
@@ -213,4 +224,56 @@ if ! table_exists eval_canary_event; then
     exit 1
 fi
 
-echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables + harness_mcp_server + eval_custom_case + eval_canary_event + ROLE_EVAL/mofete seed present)."
+# 11) tool invocation journal table (migration_add_tool_invocation_v1.sql, idempotent CREATE TABLE IF NOT EXISTS)
+if ! table_exists harness_tool_invocation; then
+    apply_migration migration_add_tool_invocation_v1.sql
+else
+    echo "[migrate] skip migration_add_tool_invocation_v1.sql (harness_tool_invocation already exists)"
+fi
+
+if ! table_exists harness_tool_invocation; then
+    echo "[migrate] ERROR: table 'harness_tool_invocation' is still missing after migration" >&2
+    exit 1
+fi
+
+# 12) eval P2 A/B experiments columns on eval_run (migration_add_eval_v5.sql, idempotent)
+need_eval_v5_migration=0
+for column in experiment_id experiment_name variant_name; do
+    if ! column_exists eval_run "$column"; then
+        need_eval_v5_migration=1
+    fi
+done
+if ! index_exists eval_run idx_eval_run_experiment; then
+    need_eval_v5_migration=1
+fi
+
+if [ "$need_eval_v5_migration" = "1" ]; then
+    apply_migration migration_add_eval_v5.sql
+else
+    echo "[migrate] skip migration_add_eval_v5.sql (eval_run experiment columns + index already exist)"
+fi
+
+for column in experiment_id experiment_name variant_name; do
+    if ! column_exists eval_run "$column"; then
+        echo "[migrate] ERROR: column 'eval_run.${column}' is still missing after migration" >&2
+        exit 1
+    fi
+done
+if ! index_exists eval_run idx_eval_run_experiment; then
+    echo "[migrate] ERROR: index 'eval_run.idx_eval_run_experiment' is still missing after migration" >&2
+    exit 1
+fi
+
+# 13) eval P2 Judge human review table (migration_add_eval_v6.sql, idempotent CREATE TABLE IF NOT EXISTS)
+if ! table_exists eval_judge_review; then
+    apply_migration migration_add_eval_v6.sql
+else
+    echo "[migrate] skip migration_add_eval_v6.sql (eval_judge_review already exists)"
+fi
+
+if ! table_exists eval_judge_review; then
+    echo "[migrate] ERROR: table 'eval_judge_review' is still missing after migration" >&2
+    exit 1
+fi
+
+echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables + harness_mcp_server + eval_custom_case + eval_canary_event + harness_tool_invocation + eval_run A/B experiment columns + eval_judge_review + ROLE_EVAL/mofete seed present)."

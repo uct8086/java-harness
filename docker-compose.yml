@@ -107,6 +107,16 @@ services:
       SPRING_AI_OPENAI_API_KEY: ${SPRING_AI_OPENAI_API_KEY:-}
       SPRING_AI_OPENAI_BASE_URL: ${SPRING_AI_OPENAI_BASE_URL:-https://api.deepseek.com}
       SPRING_AI_MODEL: ${SPRING_AI_MODEL:-deepseek-v4-pro}
+      # 可选 Secret 文件注入（K8s/Docker secrets 挂载文件路径；留空 = 沿用上面的 env 注入）。
+      # 优先级：显式环境变量 > *_FILE 文件值 > application.yml 默认值；文件值不会写入日志。
+      # 详见 docs/deployment.md「Secret 管理与 *_FILE」与 docs/configuration.md。
+      SPRING_DATASOURCE_PASSWORD_FILE: ${SPRING_DATASOURCE_PASSWORD_FILE:-}
+      SPRING_DATA_REDIS_PASSWORD_FILE: ${SPRING_DATA_REDIS_PASSWORD_FILE:-}
+      SPRING_AI_OPENAI_API_KEY_FILE: ${SPRING_AI_OPENAI_API_KEY_FILE:-}
+      OPENAI_API_KEY_FILE: ${OPENAI_API_KEY_FILE:-}
+      MYSQL_PASSWORD_FILE: ${MYSQL_PASSWORD_FILE:-}
+      PGVECTOR_PASSWORD_FILE: ${PGVECTOR_PASSWORD_FILE:-}
+      REDIS_PASSWORD_FILE: ${REDIS_PASSWORD_FILE:-}
       # 本地 Ollama Embedding 默认在宿主机 11434（经 host.docker.internal 访问）
       SPRING_AI_OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       # 对话理解 / RAG 精排快速模型（可选；默认 deepseek-flash，空 = 主模型）
@@ -115,6 +125,52 @@ services:
       # 记忆语义合并/用户档案合成快速模型 + 记忆整理模型（可选；空 = 主模型）
       MEMORY_MERGE_MODEL: ${MEMORY_MERGE_MODEL:-deepseek-flash}
       MEMORY_CONSOLIDATION_MODEL: ${MEMORY_CONSOLIDATION_MODEL:-}
+      # Bash 命令沙箱（uct8086.ai.sandbox.*）：默认 process（加固本地进程，非容器隔离）。
+      # 设为 docker 需 backend 容器内可执行 docker CLI 且能访问 Docker daemon（见下方 volumes 注释，
+      # 默认不挂载 /var/run/docker.sock；Docker 不可用时默认 fail-closed 不执行命令）。
+      SANDBOX_MODE: ${SANDBOX_MODE:-process}
+      SANDBOX_DOCKER_IMAGE: ${SANDBOX_DOCKER_IMAGE:-eclipse-temurin:21-jre}
+      SANDBOX_FALLBACK_TO_PROCESS: ${SANDBOX_FALLBACK_TO_PROCESS:-false}
+      SANDBOX_DOCKER_BINARY: ${SANDBOX_DOCKER_BINARY:-docker}
+      SANDBOX_DOCKER_TIMEOUT_SECONDS: ${SANDBOX_DOCKER_TIMEOUT_SECONDS:-120}
+      SANDBOX_NETWORK_ENABLED: ${SANDBOX_NETWORK_ENABLED:-false}
+      SANDBOX_READ_ONLY_ROOTFS: ${SANDBOX_READ_ONLY_ROOTFS:-true}
+      SANDBOX_MEMORY_LIMIT: ${SANDBOX_MEMORY_LIMIT:-512m}
+      SANDBOX_CPUS: "${SANDBOX_CPUS:-1.0}"
+      SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-128}
+      # Agent Loop 硬约束 / 请求预算 / 模型 API 重试（uct8086.ai.*）
+      AGENT_MAX_TURNS: ${AGENT_MAX_TURNS:-50}
+      AGENT_MAX_TOOL_CALLS: ${AGENT_MAX_TOOL_CALLS:-100}
+      AGENT_REQUEST_MAX_TOKENS: ${AGENT_REQUEST_MAX_TOKENS:-200000}
+      AGENT_REQUEST_MAX_COST: ${AGENT_REQUEST_MAX_COST:-5.0}
+      MODEL_RETRY_ENABLED: ${MODEL_RETRY_ENABLED:-true}
+      MODEL_MAX_RETRIES: ${MODEL_MAX_RETRIES:-3}
+      MODEL_RETRY_DELAY_MS: ${MODEL_RETRY_DELAY_MS:-1000}
+      PERMISSION_MODE: ${PERMISSION_MODE:-DEFAULT}
+      MAX_HISTORY_MESSAGES: ${MAX_HISTORY_MESSAGES:-10}
+      # 工具重试 / Schema / journal / 文件写上限（uct8086.ai.tool-*、file-write-max-bytes）
+      TOOL_RETRY_ENABLED: ${TOOL_RETRY_ENABLED:-true}
+      TOOL_RETRY_MAX_ATTEMPTS: ${TOOL_RETRY_MAX_ATTEMPTS:-2}
+      TOOL_RETRY_BACKOFF_MS: ${TOOL_RETRY_BACKOFF_MS:-200}
+      FILE_WRITE_MAX_BYTES: ${FILE_WRITE_MAX_BYTES:-1048576}
+      TOOL_INVOCATION_JOURNAL_ENABLED: ${TOOL_INVOCATION_JOURNAL_ENABLED:-true}
+      TOOL_JOURNAL_MAX_CHARS: ${TOOL_JOURNAL_MAX_CHARS:-2000}
+      # 工具调用僵死 RUNNING 清理（uct8086.ai.tool-invocation.*）
+      TOOL_INVOCATION_STALE_SECONDS: ${TOOL_INVOCATION_STALE_SECONDS:-1800}
+      TOOL_INVOCATION_CLEANUP_CRON: "${TOOL_INVOCATION_CLEANUP_CRON:-0 */10 * * * *}"
+      TOOL_INVOCATION_CLEANUP_ON_STARTUP: ${TOOL_INVOCATION_CLEANUP_ON_STARTUP:-true}
+      TOOL_INVOCATION_CLEANUP_BATCH_SIZE: ${TOOL_INVOCATION_CLEANUP_BATCH_SIZE:-500}
+      # 交互式工具审批（uct8086.ai.approval.*）
+      APPROVAL_TIMEOUT_SECONDS: ${APPROVAL_TIMEOUT_SECONDS:-60}
+      APPROVAL_SYNC_AUTO_APPROVE: ${APPROVAL_SYNC_AUTO_APPROVE:-false}
+      APPROVAL_MAX_PENDING: ${APPROVAL_MAX_PENDING:-100}
+      # 多 Agent 编排（uct8086.ai.orchestration.*）
+      ORCHESTRATION_MODE: ${ORCHESTRATION_MODE:-COORDINATOR}
+      ORCHESTRATION_REGISTRY_MODE: ${ORCHESTRATION_REGISTRY_MODE:-auto}
+      ORCHESTRATION_MAX_SUBAGENT_DEPTH: ${ORCHESTRATION_MAX_SUBAGENT_DEPTH:-2}
+      ORCHESTRATION_SUBAGENT_TTL_SECONDS: ${ORCHESTRATION_SUBAGENT_TTL_SECONDS:-1800}
+      ORCHESTRATION_SUBAGENT_HEARTBEAT_SECONDS: ${ORCHESTRATION_SUBAGENT_HEARTBEAT_SECONDS:-30}
+      ORCHESTRATION_SUBAGENT_TERMINAL_TTL_SECONDS: ${ORCHESTRATION_SUBAGENT_TERMINAL_TTL_SECONDS:-86400}
       # 评测 / 评测专用账号权限 / 定时 Canary（在 .env 中配置即可注入 backend）
       EVAL_ALLOWED_USERS: ${EVAL_ALLOWED_USERS:-mofete}
       EVAL_USERNAME: ${EVAL_USERNAME:-mofete}
@@ -143,6 +199,12 @@ services:
       # 应用日志映射到宿主机日志目录（默认 ./logs），可直接在宿主机查看 uct8086-ai.log
       # 后端以非 root（uid 10001）运行：Linux 下需确保宿主机目录属主为 10001:10001（deploy 脚本会自动处理）
       - ${LOG_HOST_DIR:-./logs}:/app/logs
+      # 可选（默认不启用、不暴露 docker socket）：仅当 SANDBOX_MODE=docker 时才需要让 backend 调用宿主机 Docker。
+      # 风险提示：挂载 /var/run/docker.sock 等同把宿主机 root 级控制权交给容器（可创建特权容器/挂载任意宿主机目录），
+      # 且当前后端镜像为最小化 JRE，默认未安装 docker CLI；启用前请先在 Dockerfile 安装 docker CLI 并评估安全边界，
+      # 优先考虑独立 docker-socket-proxy/受限 daemon；不要在生产公网/多租户环境默认开启。
+      # 启用示例（确认接受风险后取消注释，并设置 SANDBOX_MODE=docker）：
+      # - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9081/actuator/health >/dev/null || exit 1"]
       interval: 15s
@@ -181,3 +243,26 @@ volumes:
 networks:
   harness-net:
     driver: bridge
+
+# =========================================
+# 可选：通过 Docker Compose secrets 挂载文件（默认不启用，不把 secret 写进 compose）
+# =========================================
+# 默认仍是上面的 env 注入（.env 提供 SPRING_AI_OPENAI_API_KEY / MYSQL_PASSWORD 等）。
+# 如需改用 Secret 文件，可在 docker-compose.override.yml 中声明 secrets 并挂载到 backend：
+#
+# secrets:
+#   mysql_password:
+#     file: ./secrets/mysql_password.txt
+#   deepseek_api_key:
+#     file: ./secrets/deepseek_api_key.txt
+#
+# services:
+#   backend:
+#     secrets:
+#       - mysql_password
+#       - deepseek_api_key
+#     environment:
+#       SPRING_DATASOURCE_PASSWORD_FILE: /run/secrets/mysql_password
+#       SPRING_AI_OPENAI_API_KEY_FILE: /run/secrets/deepseek_api_key
+#
+# K8s 示例见 docs/deployment.md「Secret 管理与 *_FILE」；secret 文件内容不会写入日志。
