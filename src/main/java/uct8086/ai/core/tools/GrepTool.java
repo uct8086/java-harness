@@ -1,9 +1,12 @@
 package uct8086.ai.core.tools;
 
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolErrorClassifier;
+import uct8086.ai.core.tool.ToolSchemas;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.nio.file.FileVisitResult;
@@ -31,20 +34,58 @@ public class GrepTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        return ToolSchemas.grep();
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) throws Exception {
         String pattern = requireString(arguments, "pattern");
         String filePattern = optionalString(arguments, "file_pattern", "*");
-        int maxResults = optionalInt(arguments, "max_results", 100);
+        if (pattern.isBlank()) {
+            return ToolResult.error("Argument 'pattern' must not be blank",
+                    ToolErrorType.VALIDATION);
+        }
+        if (pattern.indexOf('\0') >= 0) {
+            return ToolResult.error("Argument 'pattern' must not contain NUL bytes",
+                    ToolErrorType.VALIDATION);
+        }
+        if (filePattern == null || filePattern.isBlank()) {
+            filePattern = "*";
+        }
+        if (filePattern.indexOf('\0') >= 0) {
+            return ToolResult.error("Argument 'file_pattern' must not contain NUL bytes",
+                    ToolErrorType.VALIDATION);
+        }
+        int maxResults = 100;
+        Object maxResultsArg = arguments.get("max_results");
+        if (maxResultsArg != null) {
+            Integer parsed = parseIntegerStrict(maxResultsArg);
+            if (parsed == null) {
+                return ToolResult.error("Argument 'max_results' must be an integer",
+                        ToolErrorType.VALIDATION);
+            }
+            if (parsed < 1 || parsed > 5000) {
+                return ToolResult.error("Argument 'max_results' must be between 1 and 5000",
+                        ToolErrorType.VALIDATION);
+            }
+            maxResults = parsed;
+        }
+        final int resultLimit = maxResults;
 
-        Path searchDir = context.workingDirectory() != null
-                ? context.workingDirectory()
-                : Path.of(".");
+        Path searchDir;
+        try {
+            searchDir = WorkspacePathGuard.workspaceRoot(context);
+        } catch (WorkspaceBoundaryException e) {
+            return ToolResult.error(e.getMessage(), ToolErrorType.PERMISSION_DENIED);
+        }
 
         Pattern regex;
         try {
             regex = Pattern.compile(pattern);
         } catch (Exception e) {
-            return ToolResult.error("Invalid regex pattern: " + e.getMessage());
+            return ToolResult.error("Invalid regex pattern: " + e.getMessage(),
+                    ToolErrorType.VALIDATION);
         }
 
         List<String> matches = new ArrayList<>();
@@ -55,8 +96,18 @@ public class GrepTool extends AbstractTool {
             Files.walkFileTree(searchDir, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    if (matches.size() >= maxResults) {
+                    if (matches.size() >= resultLimit) {
                         return FileVisitResult.TERMINATE;
+                    }
+                    if (Files.isSymbolicLink(file)) {
+                        return FileVisitResult.CONTINUE;
+                    }
+                    try {
+                        if (!file.toRealPath().startsWith(searchDir)) {
+                            return FileVisitResult.CONTINUE;
+                        }
+                    } catch (IOException e) {
+                        return FileVisitResult.CONTINUE;
                     }
 
                     String fileName = file.getFileName().toString();
@@ -71,9 +122,10 @@ public class GrepTool extends AbstractTool {
 
                     try {
                         List<String> lines = Files.readAllLines(file);
-                        for (int i = 0; i < lines.size() && matches.size() < maxResults; i++) {
+                        for (int i = 0; i < lines.size() && matches.size() < resultLimit; i++) {
                             if (regex.matcher(lines.get(i)).find()) {
-                                String relativePath = searchDir.relativize(file).toString();
+                                String relativePath = searchDir.relativize(file).toString()
+                                        .replace("\\", "/");
                                 matches.add(relativePath + ":" + (i + 1) + ": " + lines.get(i).trim());
                             }
                         }
@@ -86,6 +138,9 @@ public class GrepTool extends AbstractTool {
 
                 @Override
                 public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (!dir.equals(searchDir) && Files.isSymbolicLink(dir)) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
                     String dirName = dir.getFileName() != null ? dir.getFileName().toString() : "";
                     // Skip common ignored directories
                     if (dirName.equals(".git") || dirName.equals("node_modules") ||
@@ -97,7 +152,8 @@ public class GrepTool extends AbstractTool {
                 }
             });
         } catch (IOException e) {
-            return ToolResult.error("Failed to search: " + e.getMessage());
+            return ToolResult.error("Failed to search: " + e.getMessage(),
+                    ToolErrorClassifier.classify(e));
         }
 
         if (matches.isEmpty()) {
@@ -111,5 +167,20 @@ public class GrepTool extends AbstractTool {
             sw.write("\n");
         }
         return ToolResult.success(sw.toString());
+    }
+
+    private static Integer parseIntegerStrict(Object raw) {
+        if (raw instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d)) {
+                return null;
+            }
+            return n.intValue();
+        }
+        try {
+            return Integer.parseInt(raw.toString().trim());
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

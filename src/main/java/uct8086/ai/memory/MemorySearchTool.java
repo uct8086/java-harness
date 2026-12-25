@@ -4,11 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolSchemas;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,17 +46,25 @@ public class MemorySearchTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        int max = properties.getMemory().getToolSearchMaxTopK() > 0
+                ? properties.getMemory().getToolSearchMaxTopK() : 20;
+        return ToolSchemas.memorySearch(max);
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         Long userId = MemoryToolSupport.resolveUserId(sessionManager, context);
         if (userId == null) {
             return ToolResult.error("Cannot search memory: unable to resolve user for session "
-                    + MemoryToolSupport.sessionId(context));
+                    + MemoryToolSupport.sessionId(context), ToolErrorType.PERMISSION_DENIED);
         }
 
         Object queryArg = arguments.get("query");
         String query = queryArg == null ? null : queryArg.toString();
         if (query == null || query.isBlank()) {
-            return ToolResult.error("Missing required argument: query");
+            return ToolResult.error("Missing required argument: query",
+                    ToolErrorType.VALIDATION);
         }
 
         int configuredMax = properties.getMemory().getToolSearchMaxTopK() > 0
@@ -75,7 +85,7 @@ public class MemorySearchTool extends AbstractTool {
             MemoryKind parsed = MemoryKind.from(kindRaw);
             if (parsed == null) {
                 return ToolResult.error("Invalid kind '" + kindRaw
-                        + "'. Allowed: fact, preference, rule, summary");
+                        + "'. Allowed: fact, preference, rule, summary", ToolErrorType.VALIDATION);
             }
             kind = parsed.value();
         }

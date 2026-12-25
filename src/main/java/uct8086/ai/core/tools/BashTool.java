@@ -1,93 +1,111 @@
 package uct8086.ai.core.tools;
 
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.tool.AbstractTool;
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.util.ArrayList;
-import java.util.List;
+import uct8086.ai.core.tool.ToolErrorClassifier;
+import uct8086.ai.core.tool.ToolSchemas;
+import uct8086.ai.sandbox.SandboxCommand;
+import uct8086.ai.sandbox.SandboxCommandResult;
+import uct8086.ai.sandbox.SandboxCommandRunner;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Component;
 
 /**
  * Tool for executing shell commands.
- * Maps to OpenHarness's Bash tool.
+ * Maps to OpenHarness's Bash tool. The actual process/container execution is delegated
+ * to the configured {@link SandboxCommandRunner} (hardened process mode by default,
+ * optional Docker container mode). Permission checks (allow-list / dangerous commands)
+ * still run before execution in {@code DefaultPermissionChecker}, and in DEFAULT mode
+ * executable tools require explicit user approval.
  */
 @Component
 public class BashTool extends AbstractTool {
 
-    public BashTool() {
+    private final SandboxCommandRunner sandboxRunner;
+
+    public BashTool(SandboxCommandRunner sandboxRunner) {
         super("bash",
               "Execute a shell command and return the output. Use for running scripts, building, testing, etc.",
               ToolCategory.SHELL, false);
+        this.sandboxRunner = sandboxRunner;
+    }
+
+    @Override
+    public String inputSchema() {
+        return ToolSchemas.bash();
     }
 
     @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) throws Exception {
         String command = requireString(arguments, "command");
-        int timeoutSeconds = optionalInt(arguments, "timeout", 120);
-
-        // Determine shell based on OS
-        String os = System.getProperty("os.name").toLowerCase();
-        ProcessBuilder pb;
-        if (os.contains("win")) {
-            pb = new ProcessBuilder("cmd.exe", "/c", command);
-        } else {
-            pb = new ProcessBuilder("bash", "-c", command);
+        if (command.isBlank()) {
+            return ToolResult.error("Command must not be blank", ToolErrorType.VALIDATION);
         }
-
-        // Set working directory
-        if (context.workingDirectory() != null) {
-            pb.directory(context.workingDirectory().toFile());
+        if (command.indexOf('\0') >= 0) {
+            return ToolResult.error("Command must not contain NUL bytes", ToolErrorType.VALIDATION);
         }
-
-        pb.redirectErrorStream(true);
-
-        Process process;
-        try {
-            process = pb.start();
-        } catch (IOException e) {
-            return ToolResult.error("Failed to start process: " + e.getMessage());
-        }
-
-        // Capture output with a size cap to prevent unbounded memory growth on
-        // commands that emit huge output (e.g. `cat` on a large file).
-        final int MAX_OUTPUT_BYTES = 1_048_576; // 1 MB
-        List<String> outputLines = new ArrayList<>();
-        boolean truncated = false;
-        int totalBytes = 0;
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                totalBytes += line.length() + 1; // +1 for the newline
-                if (totalBytes > MAX_OUTPUT_BYTES) {
-                    truncated = true;
-                    break;
-                }
-                outputLines.add(line);
+        int timeoutSeconds = 120;
+        Object timeoutArg = arguments.get("timeout");
+        if (timeoutArg != null) {
+            Integer parsed = parseIntegerStrict(timeoutArg);
+            if (parsed == null) {
+                return ToolResult.error("Argument 'timeout' must be an integer",
+                        ToolErrorType.VALIDATION);
             }
+            if (parsed < 1 || parsed > 600) {
+                return ToolResult.error("Argument 'timeout' must be between 1 and 600 seconds",
+                        ToolErrorType.VALIDATION);
+            }
+            timeoutSeconds = parsed;
         }
 
-        boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-        if (!finished) {
-            process.destroyForcibly();
-            return ToolResult.error("Command timed out after " + timeoutSeconds + " seconds");
+        Path workingDirectory = context.workingDirectory() != null
+                ? context.workingDirectory()
+                : Path.of(System.getProperty("user.dir"));
+        SandboxCommandResult result = sandboxRunner.execute(
+                new SandboxCommand(command, workingDirectory, timeoutSeconds));
+        String mode = result.mode();
+        if (result.hasError()) {
+            ToolErrorType type = ToolErrorClassifier.effectiveType(null, result.error());
+            return ToolResult.error(result.error(), type, Map.of(
+                    "sandboxMode", mode == null ? "" : mode));
         }
-
-        int exitCode = process.exitValue();
-        String output = String.join("\n", outputLines);
-        if (truncated) {
-            output += "\n...[output truncated at " + MAX_OUTPUT_BYTES + " bytes]";
+        String output = result.output() == null ? "" : result.output();
+        if (result.truncated()) {
+            output += "\n...[output truncated at " + SandboxCommandRunner.MAX_OUTPUT_CHARS + " bytes]";
         }
-
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("sandboxMode", mode == null ? "" : mode);
+        if (result.timedOut()) {
+            metadata.put("timedOut", true);
+            return ToolResult.error("Command timed out after " + timeoutSeconds + " seconds",
+                    ToolErrorType.TRANSIENT, metadata);
+        }
+        int exitCode = result.exitCode();
+        metadata.put("exitCode", exitCode);
         if (exitCode != 0) {
-            return new ToolResult(output, true, Map.of("exitCode", exitCode));
+            return ToolResult.error(output, ToolErrorType.BUSINESS, metadata);
         }
+        return ToolResult.success(output, metadata);
+    }
 
-        return ToolResult.success(output, Map.of("exitCode", exitCode));
+    private static Integer parseIntegerStrict(Object raw) {
+        if (raw instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d)) {
+                return null;
+            }
+            return n.intValue();
+        }
+        try {
+            return Integer.parseInt(raw.toString().trim());
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

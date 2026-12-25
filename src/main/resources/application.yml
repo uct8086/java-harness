@@ -110,7 +110,7 @@ pgvector:
 uct8086:
   ai:
     # Permission mode: DEFAULT, AUTO, PLAN_MODE, READ_ONLY
-    permission-mode: DEFAULT
+    permission-mode: ${PERMISSION_MODE:DEFAULT}
 
     # Command allow-list for shell tools (dual-track with the dangerous-command blacklist).
     # When enabled, only commands whose executable name (first token) is listed below
@@ -120,20 +120,123 @@ uct8086:
     command-allowlist-enabled: true
     command-allowlist: ls,cat,grep,head,tail,find,echo,pwd,which,python,python3,node,npm,git,mvn,java,curl,wget
 
-    # Maximum agent loop iterations
-    max-turns: 50
+    # ========== Shell command sandbox (bash tool) ==========
+    # mode: process (default) = hardened local process: workdir locked to a real
+    #   workspace path (root/home/system dirs refused), inherited environment cleared
+    #   to env-allowlist (+ PATH), hard timeout and bounded output. NOT an OS-level
+    #   sandbox (the shell still interprets pipes/redirects).
+    # mode: docker = run each command in an ephemeral container via the host docker CLI:
+    #   --network none, --read-only --tmpfs /tmp, --cap-drop ALL,
+    #   --security-opt no-new-privileges, pids/memory/cpus limits, only the validated
+    #   workspace bind-mounted at /workspace, command executed with `sh -lc` in /workspace.
+    #   Docker mode requires the docker CLI + reachable daemon; when unavailable it
+    #   FAILS CLOSED (does not execute) unless fallback-to-process is explicitly true.
+    sandbox:
+      mode: ${SANDBOX_MODE:process}
+      docker-image: ${SANDBOX_DOCKER_IMAGE:eclipse-temurin:21-jre}
+      # Upper bound in seconds for one docker-mode command (also caps the bash timeout).
+      docker-timeout-seconds: ${SANDBOX_DOCKER_TIMEOUT_SECONDS:120}
+      # Docker mode: true omits --network none (default false keeps network disabled).
+      network-enabled: ${SANDBOX_NETWORK_ENABLED:false}
+      # Docker mode: true adds --read-only + --tmpfs /tmp.
+      read-only-rootfs: ${SANDBOX_READ_ONLY_ROOTFS:true}
+      memory-limit: ${SANDBOX_MEMORY_LIMIT:512m}
+      cpus: "${SANDBOX_CPUS:1.0}"
+      pids-limit: ${SANDBOX_PIDS_LIMIT:128}
+      # Environment allow-list. Process mode clears the inherited env and passes only
+      # these keys (+ mandatory PATH / Windows essentials). Docker mode never inherits
+      # host env; allow-listed keys present on the host (except PATH/OS/home/temp) are
+      # forwarded with -e KEY=VALUE.
+      env-allowlist:
+        - PATH
+        - SYSTEMROOT
+        - COMSPEC
+        - PATHEXT
+        - WINDIR
+        - HOME
+        - TEMP
+        - TMP
+        - LANG
+        - LC_ALL
+        - TERM
+      # Explicit opt-in only: when true, an unavailable Docker daemon falls back to the
+      # hardened process mode. Default false = fail-closed (never silently downgrade).
+      fallback-to-process: ${SANDBOX_FALLBACK_TO_PROCESS:false}
+      docker-binary: ${SANDBOX_DOCKER_BINARY:docker}
 
-    # API retry configuration
-    retry-enabled: true
-    max-retries: 3
-    retry-delay-ms: 1000
+    # ========== Interactive tool approval (DEFAULT permission mode) ==========
+    # In DEFAULT mode, non-read-only tools (bash, write_file, MCP/unknown non-read-only
+    # callbacks) require explicit user approval before execution. Streaming runs emit
+    # SSE `approval_required` and wait up to timeout-seconds (timeout = denial); the
+    # user answers via POST /api/chat/approvals/{approvalId}. Synchronous endpoints
+    # (/api/chat*, no interactive channel) deny such tools by default.
+    approval:
+      timeout-seconds: ${APPROVAL_TIMEOUT_SECONDS:60}
+      sync-auto-approve: ${APPROVAL_SYNC_AUTO_APPROVE:false}
+      max-pending: ${APPROVAL_MAX_PENDING:100}
 
-    # Parallel tool execution
-    parallel-tool-execution: true
+    # Maximum number of model-call rounds per request (agent loop iterations).
+    # When the final allowed round still requests tool calls, those tools are NOT
+    # executed and the loop stops with an explicit limit error/event. <= 0 = unlimited.
+    max-turns: ${AGENT_MAX_TURNS:50}
 
-    # Context compression (auto-compact)
-    context-compression: true
-    compression-threshold: 100000
+    # Maximum number of tool-callback executions per request (built-in + MCP tools).
+    # Once reached, later tool calls in the request are refused and the loop stops.
+    # <= 0 = unlimited.
+    max-tool-calls: ${AGENT_MAX_TOOL_CALLS:100}
+
+    # Per-request token budget (input + output tokens across all model calls).
+    # Missing provider usage is estimated. Once exceeded, no further model/tool calls
+    # are made. 0 = unlimited.
+    request-max-tokens: ${AGENT_REQUEST_MAX_TOKENS:200000}
+
+    # Per-request cost budget in CNY yuan (same pricing as CostTracker:
+    # input-price-per-m / output-price-per-m, default DeepSeek V4 Pro prices).
+    # Once exceeded, no further model/tool calls are made. 0 = unlimited.
+    request-max-cost: ${AGENT_REQUEST_MAX_COST:5.0}
+
+    # Model API retry for retryable errors (408/429/5xx, timeout, connection).
+    # Backoff = retry-delay-ms * 2^attempt (capped at 60s). Streaming retries only
+    # before any output chunk is emitted; cancellation stops retries.
+    retry-enabled: ${MODEL_RETRY_ENABLED:true}
+    max-retries: ${MODEL_MAX_RETRIES:3}
+    retry-delay-ms: ${MODEL_RETRY_DELAY_MS:1000}
+
+    # ========== Tool retry / execution hardening (P0 batch 2B) ==========
+    # Tool-level retry is independent from the model API retry above. Only TRANSIENT
+    # failures (timeout, connection/IO, HTTP 408/429/5xx, MCP/rate-limit) of tools that
+    # are declared read-only AND do not require approval are retried. Writes/side-effecting
+    # tools (write_file, bash, MCP, approval-required tools, memory writes) are NEVER
+    # auto-retried.
+    tool-retry-enabled: ${TOOL_RETRY_ENABLED:true}
+    # Total physical attempts per logical tool call (including the first). 1 = no retry;
+    # clamped to 1..10. Default 2 = 1 initial attempt + 1 retry.
+    tool-retry-max-attempts: ${TOOL_RETRY_MAX_ATTEMPTS:2}
+    # Initial backoff in ms; doubles per retry and is capped at 2000ms. Default 200.
+    tool-retry-backoff-ms: ${TOOL_RETRY_BACKOFF_MS:200}
+    # Maximum bytes accepted by write_file (append checks existing size + new content).
+    file-write-max-bytes: ${FILE_WRITE_MAX_BYTES:1048576}
+    # Best-effort tool invocation journal (harness_tool_invocation) + side-effect
+    # idempotency. A missing table or DB error only logs a warning and never blocks tools.
+    tool-invocation-journal-enabled: ${TOOL_INVOCATION_JOURNAL_ENABLED:true}
+    # Max chars kept for redacted/truncated arguments and result text in the journal.
+    tool-journal-max-chars: ${TOOL_JOURNAL_MAX_CHARS:2000}
+
+    # ========== Tool invocation journal stale cleanup (P1 phase A) ==========
+    # A harness_tool_invocation row stuck in RUNNING (process crash / interrupted tool)
+    # longer than stale-seconds is recovered as FAILED (error_type=INTERNAL) with
+    # finished_at/duration_ms filled; the audit row is never deleted. Missing table/DB
+    # errors only log a warning. Cleanup runs on startup and on cleanup-cron.
+    tool-invocation:
+      stale-seconds: ${TOOL_INVOCATION_STALE_SECONDS:1800}
+      cleanup-cron: "${TOOL_INVOCATION_CLEANUP_CRON:0 */10 * * * *}"
+      cleanup-on-startup: ${TOOL_INVOCATION_CLEANUP_ON_STARTUP:true}
+      cleanup-batch-size: ${TOOL_INVOCATION_CLEANUP_BATCH_SIZE:500}
+
+    # Removed because they were declared but never consumed by production code:
+    #   parallel-tool-execution  -> tool calls execute sequentially in request order
+    #   context-compression       -> session context compression is not implemented
+    #   compression-threshold     -> see above
 
     # ========== Conversation Understanding (Query Rewrite v2) ==========
     # LLM structured understanding is primary; rules only normalize and detect
@@ -179,6 +282,9 @@ uct8086:
     rewrite-confidence-threshold: 0.6
     rewrite-history-messages: 6
     rewrite-timeout-ms: 8000
+
+    # Maximum number of past messages injected into the prompt as conversation history.
+    max-history-messages: ${MAX_HISTORY_MESSAGES:10}
 
     # Working directory for file operations
     working-directory: ${user.dir}
@@ -430,6 +536,12 @@ uct8086:
         # max-unscored: 0
         # max-limit: 0
       # B2 scheduled synthetic canary + webhook alerts (disabled by default).
+      # Concurrency uses the distributed Redis lock "harness:eval:canary:lock"
+      # (SET NX PX, owner token, TTL = timeout-ms + 60s, safe Lua release, best-effort
+      # renewal); Redis failure degrades to an in-memory lock with a warning. On timeout
+      # the monitor calls the idempotent cancelRun and records one event.
+      # Startup read-only warning for PENDING/RUNNING runs older than this (seconds).
+      stale-run-warn-seconds: 3600
       canary:
         # Enable the scheduled canary tick. Manual POST /api/eval/canary/run works regardless.
         enabled: ${EVAL_CANARY_ENABLED:false}
@@ -492,7 +604,23 @@ uct8086:
     #   COORDINATOR - star topology; only the main agent can spawn sub-agents (default)
     #   SWARM       - recursive topology; sub-agents may spawn further agents too
     orchestration:
-      mode: COORDINATOR
+      mode: ${ORCHESTRATION_MODE:COORDINATOR}
+      # Sub-agent registry backend:
+      #   auto   - Redis when reachable, otherwise warn + in-memory fallback (default)
+      #   redis  - prefer Redis; degrade safely to memory on failure/warn
+      #   memory - in-memory only (single instance / tests; lost on restart)
+      # Redis keys: harness:subagent:{userId}:{name} (state JSON),
+      #   harness:subagent:lock:{userId}:{name} (SET NX PX claim token),
+      #   harness:subagent:index:{userId} (name SET for diagnostics).
+      registry-mode: ${ORCHESTRATION_REGISTRY_MODE:auto}
+      # Recursion depth limit: main agent is depth 0, directly spawned sub-agent depth 1.
+      # An agent at depth d may spawn a child only while d < max-subagent-depth; at the
+      # limit the 'agent' tool is rejected and hidden from the tool list/prompt. Default 2.
+      max-subagent-depth: ${ORCHESTRATION_MAX_SUBAGENT_DEPTH:2}
+      # RUNNING sub-agent state TTL (renewed by heartbeat) and terminal retention.
+      subagent-ttl-seconds: ${ORCHESTRATION_SUBAGENT_TTL_SECONDS:1800}
+      subagent-heartbeat-seconds: ${ORCHESTRATION_SUBAGENT_HEARTBEAT_SECONDS:30}
+      subagent-terminal-ttl-seconds: ${ORCHESTRATION_SUBAGENT_TERMINAL_TTL_SECONDS:86400}
 
 # Logging
 # 文件日志由 logback-spring.xml 控制：同时输出控制台与文件，

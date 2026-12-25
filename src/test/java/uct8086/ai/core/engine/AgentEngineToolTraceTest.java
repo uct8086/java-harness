@@ -169,7 +169,7 @@ class AgentEngineToolTraceTest {
         ToolCallback[] callbacks;
         try {
             callbacks = ReflectionTestUtils.invokeMethod(engine, "buildToolCallbacks",
-                    7L, new ToolExecutionContext("sess-mcp", null, PermissionMode.DEFAULT),
+                    7L, new ToolExecutionContext("sess-mcp", null, PermissionMode.AUTO),
                     Set.of(), stats);
         } finally {
             TraceContextHolder.clear();

@@ -14,6 +14,12 @@ import uct8086.ai.observability.TraceContextHolder;
  * parent request's {@link TraceContext} (ThreadLocal + SLF4J MDC) and increments the
  * shared {@link AgentLoopStats} tool-call counter.
  *
+ * <p>When an {@link AgentLoopGuard} is supplied (production path), the guard's
+ * {@code max-tool-calls} gate is evaluated before the delegate runs: over-limit calls
+ * are refused with an explicit error string and never reach the underlying tool. This
+ * is the single choke point shared by built-in Harness tools, orchestration tools and
+ * MCP callbacks.
+ *
  * <p>Why this is needed: Spring AI executes tool callbacks on its own threads (the
  * streaming path runs tool execution on Reactor's {@code boundedElastic()} scheduler),
  * where the servlet thread's ThreadLocal/MDC context is absent. Without propagation,
@@ -31,11 +37,18 @@ public class TraceContextToolCallback implements ToolCallback {
     private final ToolCallback delegate;
     private final TraceContext traceContext;
     private final AgentLoopStats stats;
+    private final AgentLoopGuard guard;
 
     public TraceContextToolCallback(ToolCallback delegate, TraceContext traceContext, AgentLoopStats stats) {
+        this(delegate, traceContext, stats, null);
+    }
+
+    public TraceContextToolCallback(ToolCallback delegate, TraceContext traceContext,
+                                    AgentLoopStats stats, AgentLoopGuard guard) {
         this.delegate = delegate;
         this.traceContext = traceContext;
         this.stats = stats;
+        this.guard = guard;
     }
 
     @Override
@@ -64,7 +77,11 @@ public class TraceContextToolCallback implements ToolCallback {
     }
 
     private String callWithTrace(Supplier<String> action) {
-        if (stats != null) {
+        if (guard != null) {
+            if (!guard.tryAcquireToolCall()) {
+                return "Error: " + guard.limitMessage();
+            }
+        } else if (stats != null) {
             stats.incrementToolCalls();
         }
         TraceContext previous = TraceContextHolder.get();

@@ -12,6 +12,19 @@ package uct8086.ai.core.engine;
  *   <li>{@code clarification} — the query rewriter needs clarification before
  *       calling the model (carries the question; the SSE payload also includes the
  *       structured {@code question}/{@code reason}/{@code options})</li>
+ *   <li>{@code limit} — the run stopped because of a hard Agent Loop limit
+ *       (max-turns / max-tool-calls / token or cost budget). Carries structured
+ *       {@code sessionId}/{@code type}/{@code limit}/{@code message}; followed by a
+ *       normal {@code done} event (with {@code limitReached=true}) and normal emitter
+ *       completion, preserving partial text and usage/cost.</li>
+ *   <li>{@code approval_required} — DEFAULT mode stopped before executing a
+ *       side-effecting tool and needs explicit user approval. Carries
+ *       {@code approvalId}/{@code toolName}/{@code category}/{@code arguments}
+ *       (sanitized/truncated)/{@code timeoutSeconds}/{@code message}/{@code sessionId}/
+ *       {@code requestedAt}. Reply via {@code POST /api/chat/approvals/{approvalId}}.</li>
+ *   <li>{@code approval_resolved} — the approval reached a terminal state
+ *       (APPROVED / DENIED / TIMEOUT / CANCELLED); carries {@code approvalId},
+ *       {@code toolName}, {@code status}.</li>
  *   <li>{@code error} — execution failed (carries error message)</li>
  *   <li>{@code done} — stream complete (carries usage stats)</li>
  * </ul>

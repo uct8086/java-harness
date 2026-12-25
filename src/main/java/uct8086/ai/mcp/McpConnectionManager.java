@@ -128,6 +128,19 @@ public class McpConnectionManager implements DisposableBean {
         return List.of();
     }
 
+    /**
+     * Currently cached MCP tool callbacks for the user WITHOUT triggering lazy
+     * auto-connect. Used by read-only fingerprinting (run manifest) so hashing never
+     * has network side effects.
+     */
+    public List<ToolCallback> getCachedToolCallbacks(Long userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        List<ToolCallback> cached = toolCallbacksByUser.get(userId);
+        return cached == null ? List.of() : cached;
+    }
+
     /** Connection-level errors keyed by server id (for UI feedback). */
     public Map<String, String> getConnectionErrors(Long userId) {
         Map<String, String> errors = connectionErrorsByUser.get(userId);

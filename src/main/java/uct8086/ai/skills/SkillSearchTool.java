@@ -4,11 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolSchemas;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,16 +53,24 @@ public class SkillSearchTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        int max = properties.getSkills().getToolSearchMaxTopK() > 0
+                ? properties.getSkills().getToolSearchMaxTopK() : 20;
+        return ToolSchemas.skillSearch(max);
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         Long userId = SkillToolSupport.resolveUserId(sessionManager, context);
         if (userId == null) {
             return ToolResult.error("Cannot search skills: unable to resolve user for session "
-                    + SkillToolSupport.sessionId(context));
+                    + SkillToolSupport.sessionId(context), ToolErrorType.PERMISSION_DENIED);
         }
         Object queryArg = arguments == null ? null : arguments.get("query");
         String query = queryArg == null ? null : queryArg.toString().trim();
         if (query == null || query.isEmpty()) {
-            return ToolResult.error("Missing required argument: query");
+            return ToolResult.error("Missing required argument: query",
+                    ToolErrorType.VALIDATION);
         }
 
         HarnessProperties.Skills cfg = properties.getSkills();

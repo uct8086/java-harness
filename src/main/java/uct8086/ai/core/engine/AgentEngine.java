@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import org.slf4j.Logger;
@@ -42,13 +43,20 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 import uct8086.ai.common.enums.PermissionMode;
+import uct8086.ai.common.approval.ApprovalRequest;
+import uct8086.ai.common.approval.ApprovalResult;
+import uct8086.ai.common.approval.ApprovalStatus;
+import uct8086.ai.common.approval.ToolApprovalHandler;
 import uct8086.ai.common.model.AgentMessage;
 import uct8086.ai.common.model.ConversationState.PendingClarify;
 import uct8086.ai.common.model.TokenUsage;
 import uct8086.ai.common.model.ToolExecutionContext;
+import uct8086.ai.core.approval.PendingApproval;
+import uct8086.ai.core.approval.ToolApprovalService;
 import uct8086.ai.coordinator.AgentScope;
 import uct8086.ai.coordinator.OrchestrationMode;
 import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.core.config.ModelOptionResolver;
 import uct8086.ai.core.conversation.QueryRewriteResult;
 import uct8086.ai.core.conversation.QueryRewriteService;
 import uct8086.ai.core.cost.CostTracker;
@@ -56,9 +64,11 @@ import uct8086.ai.core.permission.PermissionChecker;
 import uct8086.ai.core.prompt.PromptAssembler;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.ToolExecutionService;
+import uct8086.ai.core.tool.ToolInvocationJournalService;
 import uct8086.ai.core.tool.ToolRegistry;
 import uct8086.ai.mcp.McpConnectionManager;
 import uct8086.ai.metrics.ChatMetrics;
+import uct8086.ai.metrics.HarnessObservabilityMetrics;
 import uct8086.ai.skills.Skill;
 import uct8086.ai.skills.SkillPromptBuilder;
 import uct8086.ai.skills.SkillRegistry;
@@ -116,6 +126,18 @@ public class AgentEngine {
 
     @Autowired(required = false)
     private Environment environment;
+
+    /** Interactive tool-approval registry (DEFAULT mode write/execute confirmation). */
+    @Autowired(required = false)
+    private ToolApprovalService approvalService;
+
+    /** Best-effort tool invocation journal / side-effect idempotency service. */
+    @Autowired(required = false)
+    private ToolInvocationJournalService toolInvocationJournalService;
+
+    /** Production observability metrics (agent limits, model retries, ...). */
+    @Autowired(required = false)
+    private HarnessObservabilityMetrics observabilityMetrics;
 
     public AgentEngine(@Qualifier("openAiChatModel") ChatModel chatModel,
                        ToolRegistry toolRegistry,
@@ -494,6 +516,140 @@ public class AgentEngine {
         traceRecorder.record(stage, name, status, duration, attrs);
     }
 
+    // ========== Interactive tool approval (DEFAULT permission mode) ==========
+
+    /**
+     * Synchronous runs have no interactive approval channel: by default every tool
+     * that requires approval is denied with an explicit error (fail-closed). Setting
+     * {@code uct8086.ai.approval.sync-auto-approve=true} explicitly opts into
+     * auto-approval (never the default).
+     */
+    private ToolApprovalHandler syncApprovalHandler(Long userId, String sessionId) {
+        return request -> {
+            if (request == null) {
+                return ApprovalResult.unavailable("审批请求无效，未执行工具");
+            }
+            long start = System.currentTimeMillis();
+            Map<String, Object> attrs = new LinkedHashMap<>();
+            attrs.put("toolName", request.toolName());
+            attrs.put("category", request.category());
+            attrs.put("sessionId", sessionId);
+            if (properties.getApproval().isSyncAutoApprove()) {
+                log.warn("[TOOL-APPROVAL] sync auto-approve enabled tool={} user={} session={}",
+                        request.toolName(), userId, sessionId);
+                attrs.put("autoApproved", true);
+                attrs.put("status", ApprovalStatus.APPROVED.name());
+                traceRecord("approval", "decision", "approved", start, attrs);
+                return ApprovalResult.approved(null);
+            }
+            log.info("[TOOL-APPROVAL] sync request denied tool={} user={} session={} reason=sync_no_channel",
+                    request.toolName(), userId, sessionId);
+            attrs.put("reason", "sync_no_channel");
+            attrs.put("status", ApprovalStatus.DENIED.name());
+            traceRecord("approval", "decision", "denied", start, attrs);
+            return ApprovalResult.denied(null,
+                    "当前为同步对话接口（无交互审批通道），已默认拒绝需要审批的工具 '"
+                            + request.toolName() + "'；请使用流式对话确认或切换权限模式");
+        };
+    }
+
+    /**
+     * Streaming approval handler: register a pending approval, emit the SSE
+     * {@code approval_required} event, block (per-run serialized) for the decision via
+     * {@link ToolApprovalService#await}, emit {@code approval_resolved}, clean up in
+     * {@code finally}. Cancellation of the run wakes the wait immediately.
+     */
+    private ToolApprovalHandler streamApprovalHandler(ActiveRun run) {
+        return request -> {
+            if (request == null) {
+                return ApprovalResult.unavailable("审批请求无效，未执行工具");
+            }
+            if (run.isCancelled()) {
+                return ApprovalResult.cancelled(null,
+                        "审批已取消，未执行工具 '" + request.toolName() + "'");
+            }
+            ToolApprovalService service = approvalService;
+            if (service == null) {
+                log.warn("[TOOL-APPROVAL] approval service unavailable, fail-closed tool={}",
+                        request.toolName());
+                return ApprovalResult.unavailable(
+                        "审批服务不可用，已拒绝执行工具 '" + request.toolName() + "'");
+            }
+            // Serialize approvals within one run: a second side-effecting tool waits for
+            // the previous approval to finish before raising its own prompt (if any).
+            synchronized (run.approvalLock) {
+                if (run.isCancelled()) {
+                    return ApprovalResult.cancelled(null,
+                            "审批已取消，未执行工具 '" + request.toolName() + "'");
+                }
+                ApprovalRequest withRun = request.withRunId(run.runId);
+                PendingApproval pending = service.create(withRun);
+                if (pending == null) {
+                    log.warn("[TOOL-APPROVAL] pending limit reached, fail-closed tool={}",
+                            request.toolName());
+                    return ApprovalResult.denied(null,
+                            "审批请求过多（超过上限 " + service.maxPending()
+                                    + "），已拒绝执行工具 '" + request.toolName() + "'");
+                }
+                long start = System.currentTimeMillis();
+                String sid = run.session != null ? run.session.id() : run.sessionId;
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("approvalId", pending.approvalId());
+                    payload.put("sessionId", sid);
+                    payload.put("toolName", pending.toolName());
+                    payload.put("category", pending.category());
+                    payload.put("arguments", pending.arguments());
+                    payload.put("timeoutSeconds", pending.timeoutSeconds());
+                    payload.put("requestedAt", pending.createdAtMs());
+                    payload.put("message", "工具 '" + pending.toolName() + "' 需要你的审批后才会执行");
+                    log.info("[TOOL-APPROVAL] requested approvalId={} tool={} category={} user={} session={} timeoutSeconds={}",
+                            pending.approvalId(), pending.toolName(), pending.category(),
+                            run.userId, sid, pending.timeoutSeconds());
+                    traceApproval(pending, "request", ApprovalStatus.PENDING, start, null);
+                    if (!run.sendEvent("approval_required", payload)) {
+                        ApprovalResult cancelled = service.cancel(pending);
+                        traceApproval(pending, "decision", cancelled.status(), start, "send_failed");
+                        return cancelled;
+                    }
+                    ApprovalResult result = service.await(pending, run::isCancelled);
+                    log.info("[TOOL-APPROVAL] resolved approvalId={} tool={} status={} user={} session={}",
+                            pending.approvalId(), pending.toolName(), result.status(), run.userId, sid);
+                    traceApproval(pending, "decision", result.status(), start, null);
+                    if (!run.isCancelled() && !run.isFinalized()) {
+                        Map<String, Object> resolved = new LinkedHashMap<>();
+                        resolved.put("approvalId", pending.approvalId());
+                        resolved.put("toolName", pending.toolName());
+                        resolved.put("status", result.status().name());
+                        run.sendEvent("approval_resolved", resolved);
+                    }
+                    return result;
+                } finally {
+                    service.remove(pending.approvalId());
+                }
+            }
+        };
+    }
+
+    private void traceApproval(PendingApproval pending, String name, ApprovalStatus status,
+                               long start, String reason) {
+        if (traceRecorder == null) {
+            return;
+        }
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        attrs.put("approvalId", pending.approvalId());
+        attrs.put("toolName", pending.toolName());
+        attrs.put("category", pending.category());
+        attrs.put("sessionId", pending.sessionId());
+        attrs.put("timeoutSeconds", pending.timeoutSeconds());
+        attrs.put("status", status == null ? null : status.name());
+        if (reason != null) {
+            attrs.put("reason", reason);
+        }
+        String traceStatus = status == null ? "pending" : status.name().toLowerCase(java.util.Locale.ROOT);
+        traceRecord("approval", name, traceStatus, start, attrs);
+    }
+
     private void recordRequestStart(String rawQuery, String sessionId, AgentScope scope) {
         if (traceRecorder == null) {
             return;
@@ -701,6 +857,40 @@ public class AgentEngine {
         return FALLBACK_MODEL_NAME;
     }
 
+    /**
+     * Effective chat model for a run: an explicit per-run override is resolved through
+     * {@link ModelOptionResolver} and set explicitly on the request options (never the
+     * library's implicit {@code gpt-5-mini} default); otherwise the configured model is
+     * used unchanged.
+     */
+    private String effectiveRunModel(AgentRunOptions options) {
+        if (options == null || options.model() == null || options.model().isBlank()) {
+            return properties.getModel();
+        }
+        String resolved = ModelOptionResolver.resolveModel(
+                options.model(), chatModel, environment, properties.getModel());
+        if (resolved == null || resolved.isBlank()) {
+            throw new IllegalArgumentException(
+                    "per-run agentModel could not be resolved explicitly: " + options.model());
+        }
+        return resolved;
+    }
+
+    private double effectiveRunTemperature(AgentRunOptions options) {
+        if (options != null && options.temperature() != null) {
+            return options.temperature();
+        }
+        return properties.getTemperature();
+    }
+
+    private static String appendSystemPromptSuffix(String base, String suffix) {
+        if (suffix == null || suffix.isBlank()) {
+            return base;
+        }
+        String prefix = base == null ? "" : base;
+        return prefix + "\n\n--- System Prompt Suffix ---\n" + suffix.strip() + "\n";
+    }
+
     private String environmentProperty(String key) {
         if (environment != null) {
             try {
@@ -749,7 +939,8 @@ public class AgentEngine {
      * COORDINATOR hides the orchestration primitives from sub-agents.
      */
     public AgentLoopResult execute(Long userId, String userPrompt, String sessionId, String additionalContext, AgentScope scope) {
-        return executeInternal(userId, userPrompt, sessionId, additionalContext, scope, null);
+        return executeInternal(userId, userPrompt, sessionId, additionalContext, scope, null,
+                defaultDepth(scope), defaultAgentName(scope), null, AgentRunOptions.NONE);
     }
 
     /**
@@ -765,7 +956,49 @@ public class AgentEngine {
                                    String additionalContext, AgentScope scope,
                                    Path workingDirectoryOverride) {
         return executeInternal(userId, userPrompt, sessionId, additionalContext, scope,
-                workingDirectoryOverride);
+                workingDirectoryOverride, defaultDepth(scope), defaultAgentName(scope), null,
+                AgentRunOptions.NONE);
+    }
+
+    /**
+     * Sync entry point with explicit orchestration depth/parent name and an optional
+     * shared cancellation signal (used by {@code agent}/{@code send_message} so a
+     * sub-agent run can be cooperatively stopped from another instance via the shared
+     * registry STOPPED marker). The signal is checked at the same checkpoints as the
+     * local run cancel flag (prompt/RAG/tool-callback/model-retry boundaries); it is
+     * best-effort and throttled by the caller.
+     */
+    public AgentLoopResult execute(Long userId, String userPrompt, String sessionId,
+                                   String additionalContext, AgentScope scope,
+                                   Path workingDirectoryOverride, int agentDepth,
+                                   String agentName, BooleanSupplier externalCancel) {
+        return execute(userId, userPrompt, sessionId, additionalContext, scope,
+                workingDirectoryOverride, agentDepth, agentName, externalCancel,
+                AgentRunOptions.NONE);
+    }
+
+    /**
+     * Sync entry point with explicit per-run execution overrides (model, temperature,
+     * appended system prompt suffix) used by evaluation single-run overrides and A/B
+     * experiment variants. Overrides apply only to this call and never mutate shared
+     * configuration, so concurrent runs stay isolated.
+     */
+    public AgentLoopResult execute(Long userId, String userPrompt, String sessionId,
+                                   String additionalContext, AgentScope scope,
+                                   Path workingDirectoryOverride, int agentDepth,
+                                   String agentName, BooleanSupplier externalCancel,
+                                   AgentRunOptions runOptions) {
+        return executeInternal(userId, userPrompt, sessionId, additionalContext, scope,
+                workingDirectoryOverride, Math.max(0, agentDepth), agentName, externalCancel,
+                runOptions);
+    }
+
+    private static int defaultDepth(AgentScope scope) {
+        return scope == AgentScope.SUBAGENT ? 1 : 0;
+    }
+
+    private static String defaultAgentName(AgentScope scope) {
+        return scope == AgentScope.SUBAGENT ? null : "main";
     }
 
     /**
@@ -773,11 +1006,18 @@ public class AgentEngine {
      * LOCAL hides them from everyone; COORDINATOR hides them from sub-agents
      * (star topology — only the main agent orchestrates); SWARM hides nothing.
      */
-    private Set<String> orchestrationExcludedTools(AgentScope scope) {
+    private Set<String> orchestrationExcludedTools(AgentScope scope, int agentDepth) {
         OrchestrationMode mode = properties.getOrchestration().getMode();
-        return mode.excludesOrchestrationTools(scope == AgentScope.SUBAGENT)
-                ? OrchestrationMode.ORCHESTRATION_TOOLS
-                : Set.of();
+        Set<String> excluded = new java.util.HashSet<>();
+        if (mode.excludesOrchestrationTools(scope == AgentScope.SUBAGENT)) {
+            excluded.addAll(OrchestrationMode.ORCHESTRATION_TOOLS);
+        }
+        int maxDepth = Math.max(0, properties.getOrchestration().getMaxSubagentDepth());
+        if (agentDepth >= maxDepth) {
+            // Recursion depth limit: hide the 'agent' spawn tool at the deepest level.
+            excluded.add("agent");
+        }
+        return excluded.isEmpty() ? Set.of() : Set.copyOf(excluded);
     }
 
     // Bounded thread pool for streaming agent execution (avoids unbounded thread creation).
@@ -864,21 +1104,25 @@ public class AgentEngine {
      * Reactor {@code doOnNext} and by every heavy-stage checkpoint.
      */
     private final class ActiveRun {
+        final String runId = UUID.randomUUID().toString();
         final Long userId;
         final String userPrompt;
         final SseEmitter emitter;
         final boolean sync;
         final AgentScope scope;
         final long requestStart;
+        final BooleanSupplier externalCancel;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         final AtomicBoolean finalized = new AtomicBoolean(false);
         final AtomicBoolean traceCompleted = new AtomicBoolean(false);
         final AtomicReference<Disposable> subscription = new AtomicReference<>();
         final Object textLock = new Object();
+        final Object approvalLock = new Object();
         final StringBuilder partialText = new StringBuilder();
         final AtomicLong inputTokens = new AtomicLong();
         final AtomicLong outputTokens = new AtomicLong();
-        final AgentLoopStats stats = new AgentLoopStats();
+        AgentLoopStats stats = new AgentLoopStats();
+        volatile AgentLoopGuard guard;
         volatile TraceContext traceContext;
         volatile String sessionId;
         volatile SessionManager.ConversationSession session;
@@ -891,7 +1135,8 @@ public class AgentEngine {
         volatile long startTime;
 
         ActiveRun(Long userId, String userPrompt, String sessionId, SseEmitter emitter,
-                  boolean sync, AgentScope scope, long requestStart, TraceContext traceContext) {
+                  boolean sync, AgentScope scope, long requestStart, TraceContext traceContext,
+                  BooleanSupplier externalCancel) {
             this.userId = userId;
             this.userPrompt = userPrompt;
             this.sessionId = sessionId;
@@ -900,11 +1145,25 @@ public class AgentEngine {
             this.scope = scope == null ? AgentScope.MAIN : scope;
             this.requestStart = requestStart;
             this.traceContext = traceContext;
+            this.externalCancel = externalCancel;
             this.resolvedQuery = userPrompt;
         }
 
         boolean isCancelled() {
-            return cancelled.get();
+            if (cancelled.get()) {
+                return true;
+            }
+            if (externalCancel != null) {
+                try {
+                    if (externalCancel.getAsBoolean()) {
+                        cancelled.set(true);
+                        return true;
+                    }
+                } catch (Exception ignored) {
+                    // external cancellation is best-effort; never break the run
+                }
+            }
+            return false;
         }
 
         boolean isFinalized() {
@@ -929,6 +1188,7 @@ public class AgentEngine {
                 return false;
             }
             cancelled.set(true);
+            cancelPendingApprovals();
             if (sync) {
                 Thread worker = workerThread;
                 if (worker != null && worker != Thread.currentThread()) {
@@ -957,6 +1217,7 @@ public class AgentEngine {
                 return;
             }
             cancelled.set(true);
+            cancelPendingApprovals();
             if (sync) {
                 finalizeCancelledSync(reason);
             } else {
@@ -973,6 +1234,7 @@ public class AgentEngine {
             if (!claimFinalized()) {
                 return;
             }
+            cancelPendingApprovals();
             if (sync) {
                 finalizeCancelledSync(reason);
             } else {
@@ -985,6 +1247,14 @@ public class AgentEngine {
                 }
                 finalizeCancelledStream(reason);
                 sendCancelledAndComplete();
+            }
+        }
+
+        /** Wake any tool thread blocked waiting for approval of this run. */
+        void cancelPendingApprovals() {
+            ToolApprovalService service = approvalService;
+            if (service != null) {
+                service.cancelByRun(runId);
             }
         }
 
@@ -1191,7 +1461,7 @@ public class AgentEngine {
             return;
         }
         ActiveRun run = new ActiveRun(userId, userPrompt, sessionId, emitter,
-                false, AgentScope.MAIN, requestStart, traceContext);
+                false, AgentScope.MAIN, requestStart, traceContext, null);
         run.bindEmitterCallbacks();
         // Register as early as possible under the provided session id; the worker
         // re-keys to the actual session.id() if it differs.
@@ -1234,7 +1504,10 @@ public class AgentEngine {
     @SuppressWarnings("unchecked")
     private AgentLoopResult executeInternal(Long userId, String userPrompt, String sessionId,
                                             String additionalContext, AgentScope scope,
-                                            Path workingDirectoryOverride) {
+                                            Path workingDirectoryOverride, int agentDepth,
+                                            String agentName, BooleanSupplier externalCancel,
+                                            AgentRunOptions runOptions) {
+        AgentRunOptions effectiveOptions = runOptions == null ? AgentRunOptions.NONE : runOptions;
         TraceContext previous = TraceContextHolder.current().orElse(null);
         TraceContext traceContext = ensureTraceContext(userId, sessionId);
         long requestStart = System.currentTimeMillis();
@@ -1249,7 +1522,7 @@ public class AgentEngine {
         costTracker.assertQuota(userId);
 
         // Tools hidden from this run: orchestration primitives, per mode topology.
-        Set<String> excludedTools = orchestrationExcludedTools(scope);
+        Set<String> excludedTools = orchestrationExcludedTools(scope, agentDepth);
 
         SessionManager.ConversationSession session = (sessionId != null)
                 ? sessionManager.getSession(userId, sessionId).orElseGet(() -> sessionManager.createSession(userId))
@@ -1260,7 +1533,10 @@ public class AgentEngine {
         final String traceSessionId = session.id();
 
         run = new ActiveRun(userId, userPrompt, session.id(), null, true, scope,
-                requestStart, traceContext);
+                requestStart, traceContext, externalCancel);
+        // Share the same counters between the sync loop/guard and the ActiveRun so
+        // limit/cancel trace records report the true turn/tool-call counts.
+        run.stats = stats;
         run.session = session;
         run.workerThread = Thread.currentThread();
         registerRun(run, session.id());
@@ -1277,7 +1553,9 @@ public class AgentEngine {
                 ? workingDirectoryOverride
                 : Path.of(properties.getWorkingDirectory());
         ToolExecutionContext context = new ToolExecutionContext(
-                session.id(), workingDir, permissionMode);
+                session.id(), workingDir, permissionMode, userId,
+                syncApprovalHandler(userId, session.id()), run.runId, null, run::isCancelled,
+                agentDepth, agentName);
 
         long rewriteStart = System.currentTimeMillis();
         QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, scope);
@@ -1322,6 +1600,10 @@ public class AgentEngine {
         }
         String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, retrievalQuery,
                 additionalContext, excludedTools);
+        if (effectiveOptions.systemPromptSuffix() != null) {
+            baseSystemPrompt = appendSystemPromptSuffix(baseSystemPrompt,
+                    effectiveOptions.systemPromptSuffix());
+        }
         if (run.isCancelled()) {
             completeRecorded = true;
             return cancelledSyncResult(run);
@@ -1336,14 +1618,19 @@ public class AgentEngine {
         run.systemPrompt = systemPrompt;
         run.citations = citations;
 
-        ToolCallback[] callbacks = buildToolCallbacks(userId, context, excludedTools, stats);
+        AgentLoopGuard guard = AgentLoopGuard.forRequest(properties, stats, run::isCancelled,
+                AgentLoopGuard.estimateTokens(systemPrompt)
+                        + AgentLoopGuard.estimateTokens(resolvedQuery));
+        run.guard = guard;
+        ToolCallback[] callbacks = buildToolCallbacks(userId, context, excludedTools, stats, guard);
         if (run.isCancelled()) {
             completeRecorded = true;
             return cancelledSyncResult(run);
         }
         int maxTurns = properties.getMaxTurns();
-        log.info("Starting agent loop for session {} (scope={}, tools: {}, maxTurns: {}{})",
-                session.id(), scope, callbacks.length, maxTurns,
+        log.info("Starting agent loop for session {} (scope={}, depth={}, agent={}, tools: {}, "
+                        + "maxTurns: {}{})",
+                session.id(), scope, agentDepth, agentName, callbacks.length, maxTurns,
                 excludedTools.isEmpty() ? "" : ", excluded=" + excludedTools);
 
         long startTime = System.currentTimeMillis();
@@ -1355,14 +1642,18 @@ public class AgentEngine {
                     ToolCallingManager.builder().build(),
                     ToolCallingAdvisor.DEFAULT_ORDER,
                     true,
-                    stats);
+                    stats,
+                    guard,
+                    ModelRetryPolicy.from(properties),
+                    run::isCancelled,
+                    observabilityMetrics);
 
             // Build default ChatOptions with tool definitions (OpenAiChatOptions extends ToolCallingChatOptions)
             // NOTE: defaultOptions() accepts ChatOptions.Builder (raw type), NOT ChatOptions instance
             OpenAiChatOptions.Builder optionsBuilder = OpenAiChatOptions.builder()
                     .toolCallbacks(List.of(callbacks))
-                    .model(properties.getModel())
-                    .temperature(properties.getTemperature())
+                    .model(effectiveRunModel(effectiveOptions))
+                    .temperature(effectiveRunTemperature(effectiveOptions))
                     // Ask the (OpenAI-compatible) provider to include token usage in
                     // the final streaming chunk, so we can track real token counts.
                     .streamOptions(OpenAiChatOptions.StreamOptions.builder()
@@ -1393,22 +1684,23 @@ public class AgentEngine {
                 completeRecorded = true;
                 return cancelledSyncResult(run);
             }
+            if (guard.isLimitReached()) {
+                completeRecorded = true;
+                return completeSyncLimit(run, userId, session, guard, traceContext, userPrompt,
+                        resolvedQuery, scope, startTime, clientResponse, citations);
+            }
 
             // Extract final response text
             ChatResponse chatResponse = clientResponse.chatResponse();
-            String response = chatResponse != null && chatResponse.getResult() != null
-                    && chatResponse.getResult().getOutput() != null
-                    && chatResponse.getResult().getOutput().getText() != null
-                    ? chatResponse.getResult().getOutput().getText()
-                    : "";
+            String response = extractResponseText(chatResponse);
 
-            TokenUsage usage = extractUsage(chatResponse);
+            TokenUsage usage = guard.totalUsage();
+            if (usage.totalTokens() == 0) {
+                usage = extractUsage(chatResponse);
+            }
 
             // Extract metrics captured by HarnessToolCallingAdvisor
-            List<AgentLoopResult.ToolCallRecord> toolCallRecords =
-                    (List<AgentLoopResult.ToolCallRecord>) clientResponse.context()
-                            .getOrDefault(HarnessToolCallingAdvisor.CONTEXT_TOOL_CALL_RECORDS,
-                                    Collections.emptyList());
+            List<AgentLoopResult.ToolCallRecord> toolCallRecords = extractToolCallRecords(clientResponse);
 
             int[] turnCounter = (int[]) clientResponse.context()
                     .get(HarnessToolCallingAdvisor.CONTEXT_TURNS);
@@ -1480,6 +1772,99 @@ public class AgentEngine {
     }
 
     /**
+     * Finalize a synchronous run that was stopped by a hard limit ({@code max-turns},
+     * {@code max-tool-calls}, token or cost budget). Preserves generated partial text,
+     * accumulates usage/cost once, records trace/metrics with {@code [AGENT-LIMIT]}, and
+     * returns a non-success result carrying the partial response instead of throwing.
+     */
+    private AgentLoopResult completeSyncLimit(ActiveRun run, Long userId,
+                                              SessionManager.ConversationSession session,
+                                              AgentLoopGuard guard, TraceContext traceContext,
+                                              String userPrompt, String resolvedQuery, AgentScope scope,
+                                              long startTime, ChatClientResponse clientResponse,
+                                              List<RagCitation> citations) {
+        String sid = session != null ? session.id() : run.sessionId;
+        int turns = run.stats.turns();
+        int toolCalls = run.stats.toolCalls();
+        List<AgentLoopResult.ToolCallRecord> records = extractToolCallRecords(clientResponse);
+        TokenUsage usage = guard.totalUsage();
+        String partial = guard.partialText();
+        if (partial.isEmpty() && clientResponse != null) {
+            partial = extractResponseText(clientResponse.chatResponse());
+        }
+        String error = guard.limitMessage();
+        long elapsed = startTime > 0 ? Math.max(0, System.currentTimeMillis() - startTime) : 0L;
+        log.warn("[AGENT-LIMIT] userId={} sessionId={} limit={} type={} mode=sync",
+                userId, sid, guard.limitValue(),
+                guard.limit() != null ? guard.limit().name() : null);
+        recordAgentLimit(guard);
+        try {
+            if (!partial.isEmpty()) {
+                sessionManager.addMessage(userId, sid, AgentMessage.assistant(partial));
+            }
+        } catch (Exception e) {
+            log.warn("[AGENT-LIMIT] failed to save partial answer session={}: {}", sid, e.getMessage());
+        }
+        try {
+            if (usage.totalTokens() > 0) {
+                costTracker.record(userId, sid, usage);
+            }
+        } catch (Exception e) {
+            log.warn("[AGENT-LIMIT] failed to record usage session={}: {}", sid, e.getMessage());
+        }
+        chatMetrics.recordFailure(elapsed);
+        Map<String, Object> extra = limitExtra(guard);
+        if (run.traceCompleted.compareAndSet(false, true)) {
+            recordLlmCall(traceContext, "sync", usage, elapsed, "error", error, extra);
+            recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery, scope, sid,
+                    turns, toolCalls, usage.inputTokens(), usage.outputTokens(), usage.cost(),
+                    partial, "error", error, run.requestStart, extra);
+        }
+        return AgentLoopResult.limit(partial, error, turns, records, usage, citations);
+    }
+
+    private static Map<String, Object> limitExtra(AgentLoopGuard guard) {
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("limitReached", true);
+        extra.put("limitType", guard.limit() != null ? guard.limit().name() : null);
+        extra.put("limit", guard.limitValue());
+        return extra;
+    }
+
+    private void recordAgentLimit(AgentLoopGuard guard) {
+        if (guard == null || guard.limit() == null) {
+            return;
+        }
+        try {
+            if (observabilityMetrics != null) {
+                observabilityMetrics.recordAgentLimit(guard.limit().name());
+            }
+        } catch (Exception ignored) {
+            // metrics must never affect the agent loop
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<AgentLoopResult.ToolCallRecord> extractToolCallRecords(
+            ChatClientResponse clientResponse) {
+        if (clientResponse == null || clientResponse.context() == null) {
+            return Collections.emptyList();
+        }
+        return (List<AgentLoopResult.ToolCallRecord>) clientResponse.context()
+                .getOrDefault(HarnessToolCallingAdvisor.CONTEXT_TOOL_CALL_RECORDS,
+                        Collections.emptyList());
+    }
+
+    private static String extractResponseText(ChatResponse chatResponse) {
+        if (chatResponse != null && chatResponse.getResult() != null
+                && chatResponse.getResult().getOutput() != null
+                && chatResponse.getResult().getOutput().getText() != null) {
+            return chatResponse.getResult().getOutput().getText();
+        }
+        return "";
+    }
+
+    /**
      * Streaming variant of the agent loop: subscribes to Spring AI's {@code stream()}
      * Flux and pushes each text token (and tool-call events) to the SSE emitter in
      * real time, so the frontend renders text as it is generated (typewriter effect).
@@ -1518,7 +1903,9 @@ public class AgentEngine {
 
             PermissionMode permissionMode = permissionChecker.getMode();
             Path workingDir = Path.of(properties.getWorkingDirectory());
-            ToolExecutionContext context = new ToolExecutionContext(session.id(), workingDir, permissionMode);
+            ToolExecutionContext context = new ToolExecutionContext(
+                    session.id(), workingDir, permissionMode, userId,
+                    streamApprovalHandler(run), run.runId, null, run::isCancelled);
 
             long rewriteStart = System.currentTimeMillis();
             QueryRewriteResult rewriteResult = resolveQuery(userId, session.id(), userPrompt, AgentScope.MAIN);
@@ -1548,7 +1935,7 @@ public class AgentEngine {
             run.userMessageSaved = true;
 
             String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, retrievalQuery,
-                    null, orchestrationExcludedTools(AgentScope.MAIN));
+                    null, orchestrationExcludedTools(AgentScope.MAIN, 0));
             if (run.isCancelled()) {
                 return;
             }
@@ -1561,8 +1948,12 @@ public class AgentEngine {
             run.systemPrompt = systemPrompt;
             run.citations = citations;
 
+            AgentLoopGuard guard = AgentLoopGuard.forRequest(properties, run.stats, run::isCancelled,
+                    AgentLoopGuard.estimateTokens(systemPrompt)
+                            + AgentLoopGuard.estimateTokens(resolvedQuery));
+            run.guard = guard;
             ToolCallback[] callbacks = buildToolCallbacks(userId, context,
-                    orchestrationExcludedTools(AgentScope.MAIN), run.stats);
+                    orchestrationExcludedTools(AgentScope.MAIN, 0), run.stats, guard);
             if (run.isCancelled()) {
                 return;
             }
@@ -1573,7 +1964,11 @@ public class AgentEngine {
                     ToolCallingManager.builder().build(),
                     ToolCallingAdvisor.DEFAULT_ORDER,
                     true,
-                    run.stats);
+                    run.stats,
+                    guard,
+                    ModelRetryPolicy.from(properties),
+                    run::isCancelled,
+                    observabilityMetrics);
 
             OpenAiChatOptions.Builder optionsBuilder = OpenAiChatOptions.builder()
                     .toolCallbacks(List.of(callbacks))
@@ -1691,6 +2086,10 @@ public class AgentEngine {
         TraceContext prevCtx = TraceContextHolder.get();
         TraceContextHolder.start(run.traceContext);
         try {
+            if (run.guard != null && run.guard.isLimitReached()) {
+                finishStreamLimit(run, run.guard);
+                return;
+            }
             String response;
             synchronized (run.textLock) {
                 response = run.partialText.toString();
@@ -1700,11 +2099,19 @@ public class AgentEngine {
             // Fallback: if the streaming provider did not return usage metadata
             // (DeepSeek streaming omits usage without stream_options.include_usage),
             // estimate tokens so cost tracking still works.
-            long in = run.inputTokens.get() > 0 ? run.inputTokens.get()
-                    : estimateTokens(run.systemPrompt) + estimateTokens(run.resolvedQuery);
-            long out = run.outputTokens.get() > 0 ? run.outputTokens.get()
-                    : estimateTokens(response);
-            TokenUsage usage = TokenUsage.of(in, out);
+            TokenUsage usage;
+            if (run.guard != null && run.guard.hasModelCalls()) {
+                // Accumulated across every model-call round of this request, counted once.
+                usage = run.guard.totalUsage();
+            } else {
+                long fallbackIn = run.inputTokens.get() > 0 ? run.inputTokens.get()
+                        : estimateTokens(run.systemPrompt) + estimateTokens(run.resolvedQuery);
+                long fallbackOut = run.outputTokens.get() > 0 ? run.outputTokens.get()
+                        : estimateTokens(response);
+                usage = TokenUsage.of(fallbackIn, fallbackOut);
+            }
+            long in = usage.inputTokens();
+            long out = usage.outputTokens();
             long streamElapsed = run.elapsed();
             int turns = run.stats.turns() > 0 ? run.stats.turns() : 1;
             int toolCallCount = run.stats.toolCalls();
@@ -1744,6 +2151,78 @@ public class AgentEngine {
         } finally {
             removeActiveRun(run);
             restoreTraceContext(prevCtx);
+        }
+    }
+
+    /**
+     * Streaming counterpart of {@link #completeSyncLimit}: emits an explicit
+     * {@code limit} event followed by a normal {@code done} event (carrying the partial
+     * answer, usage/cost and limit metadata), persists partial text and records usage
+     * exactly once. The emitter completes normally (never a 500/hang).
+     */
+    private void finishStreamLimit(ActiveRun run, AgentLoopGuard guard) {
+        String sid = run.session != null ? run.session.id() : run.sessionId;
+        String partial;
+        synchronized (run.textLock) {
+            partial = run.partialText.toString();
+        }
+        TokenUsage usage = guard.totalUsage();
+        long elapsed = run.elapsed();
+        int turns = run.stats.turns();
+        int toolCalls = run.stats.toolCalls();
+        String error = guard.limitMessage();
+        log.warn("[AGENT-LIMIT] userId={} sessionId={} limit={} type={} mode=stream",
+                run.userId, sid, guard.limitValue(),
+                guard.limit() != null ? guard.limit().name() : null);
+        recordAgentLimit(guard);
+        try {
+            if (!partial.isEmpty()) {
+                sessionManager.addMessage(run.userId, sid, AgentMessage.assistant(partial));
+            }
+        } catch (Exception e) {
+            log.warn("[AGENT-LIMIT] failed to save partial answer session={}: {}", sid, e.getMessage());
+        }
+        try {
+            if (usage.totalTokens() > 0) {
+                costTracker.record(run.userId, sid, usage);
+            }
+        } catch (Exception e) {
+            log.warn("[AGENT-LIMIT] failed to record usage session={}: {}", sid, e.getMessage());
+        }
+        chatMetrics.recordFailure(elapsed);
+        Map<String, Object> extra = limitExtra(guard);
+        if (run.traceCompleted.compareAndSet(false, true)) {
+            recordLlmCall(run.traceContext, "stream", usage, elapsed, "error", error, extra);
+            recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
+                    AgentScope.MAIN, sid, turns, toolCalls, usage.inputTokens(),
+                    usage.outputTokens(), usage.cost(), partial, "error", error,
+                    run.requestStart, extra);
+        }
+        Map<String, Object> limitPayload = new LinkedHashMap<>();
+        limitPayload.put("sessionId", sid);
+        limitPayload.put("type", guard.limit() != null ? guard.limit().name() : null);
+        limitPayload.put("limit", guard.limitValue());
+        limitPayload.put("message", error);
+        Map<String, Object> donePayload = new LinkedHashMap<>();
+        donePayload.put("sessionId", sid);
+        donePayload.put("inputTokens", usage.inputTokens());
+        donePayload.put("outputTokens", usage.outputTokens());
+        donePayload.put("totalTokens", usage.totalTokens());
+        donePayload.put("cost", usage.cost());
+        donePayload.put("citations", run.citations == null ? List.of() : run.citations);
+        donePayload.put("limitReached", true);
+        donePayload.put("limitType", guard.limit() != null ? guard.limit().name() : null);
+        donePayload.put("limit", guard.limitValue());
+        donePayload.put("error", error);
+        try {
+            if (run.emitter != null) {
+                run.emitter.send(SseEmitter.event().name("limit").data(limitPayload));
+                run.emitter.send(SseEmitter.event().name("done").data(donePayload));
+                run.completeEmitterQuietly();
+            }
+        } catch (Exception e) {
+            log.error("Stream limit completion failed", e);
+            run.completeWithErrorQuietly(e);
         }
     }
 
@@ -1789,11 +2268,17 @@ public class AgentEngine {
     /** Backward-compatible overload (fresh stats when callers do not track them). */
     private ToolCallback[] buildToolCallbacks(Long userId, ToolExecutionContext context,
                                               Set<String> excludedTools) {
-        return buildToolCallbacks(userId, context, excludedTools, new AgentLoopStats());
+        return buildToolCallbacks(userId, context, excludedTools, new AgentLoopStats(), null);
     }
 
     private ToolCallback[] buildToolCallbacks(Long userId, ToolExecutionContext context,
                                               Set<String> excludedTools, AgentLoopStats stats) {
+        return buildToolCallbacks(userId, context, excludedTools, stats, null);
+    }
+
+    private ToolCallback[] buildToolCallbacks(Long userId, ToolExecutionContext context,
+                                              Set<String> excludedTools, AgentLoopStats stats,
+                                              AgentLoopGuard guard) {
         List<ToolCallback> callbacks = new ArrayList<>();
         // Capture the request trace context (traceId/userId/sessionId) on the agent
         // thread so it can be re-bound inside tool callbacks executed on Spring AI's
@@ -1806,14 +2291,19 @@ public class AgentEngine {
                 .filter(tool -> !excludedTools.contains(tool.getName()))
                 .map(tool -> (ToolCallback) new TraceContextToolCallback(
                         new HarnessToolCallbackAdapter(tool, toolExecutionService, context),
-                        requestTrace, stats))
+                        requestTrace, stats, guard))
                 .forEach(callbacks::add);
 
         // 2. MCP tools — dynamically connected from the user's own MCP servers
         List<ToolCallback> mcpCallbacks = mcpConnectionManager.getToolCallbacks(userId);
         log.info("Agent tools: {} custom + {} MCP", callbacks.size(), mcpCallbacks.size());
         for (ToolCallback mcpCallback : mcpCallbacks) {
-            callbacks.add(new TraceContextToolCallback(mcpCallback, requestTrace, stats));
+            // MCP/foreign callbacks cannot prove read-only side effects, so permission is
+            // enforced conservatively (readOnly=false) before the callback runs.
+            ToolCallback permissionChecked = new PermissionAwareToolCallback(
+                    mcpCallback, permissionChecker, context,
+                    toolInvocationJournalService, properties);
+            callbacks.add(new TraceContextToolCallback(permissionChecked, requestTrace, stats, guard));
         }
 
         return callbacks.toArray(ToolCallback[]::new);
@@ -1839,7 +2329,6 @@ public class AgentEngine {
      * This is intentionally approximate; cost accounting remains approximately correct.
      */
     private static long estimateTokens(String text) {
-        if (text == null || text.isEmpty()) return 0L;
-        return Math.max(1L, text.length() / 2L);
+        return AgentLoopGuard.estimateTokens(text);
     }
 }

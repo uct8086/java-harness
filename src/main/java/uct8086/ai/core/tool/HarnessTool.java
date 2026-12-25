@@ -38,10 +38,24 @@ public interface HarnessTool {
 
     /**
      * Whether this tool only reads data (no side effects).
-     * Read-only tools may bypass permission checks in some modes.
+     * Server-side permission enforcement uses this declaration: in READ_ONLY mode only
+     * tools that declare {@code true} are allowed, and in PLAN_MODE all tools are denied.
+     * Tools that cannot be confirmed read-only must keep the default {@code false}.
      */
     default boolean isReadOnly() {
         return false;
+    }
+
+    /**
+     * Whether this tool requires explicit user approval in DEFAULT permission mode.
+     * Server-side metadata only (model arguments are never trusted). Defaults to
+     * "every non-read-only tool needs approval" so write/execute tools such as
+     * {@code bash}, {@code write_file} and unknown/MCP callbacks are covered
+     * automatically; read-only tools are exempt. Individual tools may override this
+     * policy only deliberately (documented in docs/configuration.md).
+     */
+    default boolean requiresApproval() {
+        return !isReadOnly();
     }
 
     /**
@@ -49,6 +63,18 @@ public interface HarnessTool {
      */
     default ToolDescriptor toDescriptor() {
         return new ToolDescriptor(getName(), getDescription(), getCategory(), isReadOnly());
+    }
+
+    /**
+     * Optional strict JSON Schema for this tool's input arguments.
+     *
+     * <p>Used both for the model-facing tool definition and for pre-execution input
+     * validation. Returning {@code null} (the default) keeps the legacy permissive
+     * schema ({@code additionalProperties:true}) and skips schema validation, which is
+     * required for MCP/custom tools whose schemas are owned elsewhere.
+     */
+    default String inputSchema() {
+        return null;
     }
 
     /**

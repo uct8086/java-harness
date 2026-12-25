@@ -124,4 +124,23 @@ public class ChatMetrics {
         registry.timer("harness.wiki.build.duration", "status", status)
                 .record(Math.max(0, durationMs), TimeUnit.MILLISECONDS);
     }
+
+    /**
+     * Record one logical tool invocation (P0 batch 2B). Tags intentionally carry only
+     * non-sensitive metadata: tool name, final status and error type (never arguments).
+     */
+    public void recordToolInvocation(String tool, String status, String errorType,
+                                     int attempts, boolean retryable, long durationMs) {
+        String safeTool = tool == null || tool.isBlank() ? "unknown" : tool;
+        String safeStatus = status == null || status.isBlank() ? "unknown" : status;
+        String safeErrorType = errorType == null || errorType.isBlank() ? "NONE" : errorType;
+        registry.counter("harness.tool.invocations",
+                        "tool", safeTool, "status", safeStatus, "error_type", safeErrorType)
+                .increment();
+        registry.timer("harness.tool.duration", "tool", safeTool)
+                .record(Math.max(0, durationMs), TimeUnit.MILLISECONDS);
+        registry.summary("harness.tool.attempts", "tool", safeTool,
+                        "retryable", String.valueOf(retryable))
+                .record(Math.max(0, attempts));
+    }
 }

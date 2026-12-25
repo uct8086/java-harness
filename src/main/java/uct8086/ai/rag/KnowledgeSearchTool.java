@@ -6,11 +6,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolErrorClassifier;
+import uct8086.ai.core.tool.ToolSchemas;
 import uct8086.ai.metrics.ChatMetrics;
 import uct8086.ai.observability.TraceRecorder;
 
@@ -65,6 +68,13 @@ public class KnowledgeSearchTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        int max = properties.getRag().getToolSearchMaxTopK() > 0
+                ? properties.getRag().getToolSearchMaxTopK() : 20;
+        return ToolSchemas.knowledgeSearch(max);
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         long start = System.currentTimeMillis();
         Long userId = KnowledgeToolSupport.resolveUserId(sessionManager, context);
@@ -72,14 +82,15 @@ public class KnowledgeSearchTool extends AbstractTool {
             String error = "Cannot search knowledge: unable to resolve user for session "
                     + KnowledgeToolSupport.sessionId(context);
             recordTool(null, 0, null, List.of(), List.of(), 0, 0, "error", error, start);
-            return ToolResult.error(error);
+            return ToolResult.error(error, ToolErrorType.PERMISSION_DENIED);
         }
         Map<String, Object> args = arguments == null ? Map.of() : arguments;
         String query = KnowledgeToolSupport.trimToNull(args.get("query"));
         if (query == null) {
             recordTool(null, 0, null, List.of(), List.of(), 0, 0, "error",
                     "Missing required argument: query", start);
-            return ToolResult.error("Missing required argument: query");
+            return ToolResult.error("Missing required argument: query",
+                    ToolErrorType.VALIDATION);
         }
 
         HarnessProperties.Rag cfg = properties.getRag();
@@ -103,7 +114,8 @@ public class KnowledgeSearchTool extends AbstractTool {
         } catch (Exception e) {
             log.warn("[KNOWLEDGE-TOOL] search failed userId={} query='{}': {}", userId, query, e.getMessage());
             recordTool(query, topK, collection, List.of(), List.of(), 0, 0, "error", e.getMessage(), start);
-            return ToolResult.error("Knowledge search failed: " + e.getMessage());
+            return ToolResult.error("Knowledge search failed: " + e.getMessage(),
+                    ToolErrorClassifier.classify(e));
         }
 
         List<KnowledgeHit> hits = result == null || result.hits() == null ? List.of() : result.hits();

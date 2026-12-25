@@ -4,11 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolSchemas;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -50,26 +52,33 @@ public class SkillLoadTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        return ToolSchemas.skillLoad();
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         Long userId = SkillToolSupport.resolveUserId(sessionManager, context);
         if (userId == null) {
             return ToolResult.error("Cannot load skill: unable to resolve user for session "
-                    + SkillToolSupport.sessionId(context));
+                    + SkillToolSupport.sessionId(context), ToolErrorType.PERMISSION_DENIED);
         }
         Object nameArg = arguments == null ? null : arguments.get("name");
         String name = nameArg == null ? null : nameArg.toString().trim();
         if (name == null || name.isEmpty()) {
-            return ToolResult.error("Missing required argument: name");
+            return ToolResult.error("Missing required argument: name",
+                    ToolErrorType.VALIDATION);
         }
         if (name.length() > SkillNormalizer.MAX_NAME_CHARS) {
             return ToolResult.error("Invalid skill name: too long (max "
-                    + SkillNormalizer.MAX_NAME_CHARS + " chars)");
+                    + SkillNormalizer.MAX_NAME_CHARS + " chars)", ToolErrorType.VALIDATION);
         }
 
         Optional<Skill> found = skillRegistry.getAvailableSkill(userId, name);
         if (found == null || found.isEmpty()) {
             return ToolResult.error("Skill not found: " + name
-                    + " (only system skills and your own skills can be loaded)");
+                    + " (only system skills and your own skills can be loaded)",
+                    ToolErrorType.NOT_FOUND);
         }
         Skill skill = found.get();
         String content = skill.content() == null ? "" : skill.content();

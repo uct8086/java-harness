@@ -5,6 +5,7 @@ import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import uct8086.ai.core.tool.ToolIdempotencyKeyGenerator;
 import uct8086.ai.core.tool.ToolRegistry;
 
 /**
@@ -53,7 +54,52 @@ public class PromptAssembler {
      */
     public String buildSystemPrompt(String additionalContext, Set<String> excludedTools) {
         StringBuilder sb = new StringBuilder();
+        appendIdentityAndTools(sb, excludedTools);
+        appendKnowledgeGuidance(sb);
 
+        // Additional context (skills, memory, project config)
+        if (additionalContext != null && !additionalContext.isBlank()) {
+            sb.append("\n--- Additional Context ---\n");
+            sb.append(additionalContext);
+            sb.append("\n");
+        }
+
+        appendOrchestrationGuidance(sb, excludedTools);
+        appendSafetyGuidelines(sb);
+
+        String prompt = sb.toString();
+        log.debug("System prompt assembled ({} chars)", prompt.length());
+        return prompt;
+    }
+
+    /**
+     * Build the deterministic static base system prompt (identity + registered tool list
+     * + knowledge guidance + orchestration guidance + safety guidelines), WITHOUT any
+     * per-request dynamic context (skills, memory, RAG, additional context). Used for
+     * evaluation run manifest fingerprinting ({@code systemPromptHash}) so the hash is
+     * stable across runs and changes only when the static prompt skeleton changes.
+     */
+    public String buildBaseSystemPrompt(Set<String> excludedTools) {
+        Set<String> excluded = excludedTools == null ? Set.of() : excludedTools;
+        StringBuilder sb = new StringBuilder();
+        appendIdentityAndTools(sb, excluded);
+        appendKnowledgeGuidance(sb);
+        appendOrchestrationGuidance(sb, excluded);
+        appendSafetyGuidelines(sb);
+        return sb.toString();
+    }
+
+    /** Build the deterministic static base system prompt with no excluded tools. */
+    public String buildBaseSystemPrompt() {
+        return buildBaseSystemPrompt(Set.of());
+    }
+
+    /** SHA-256 hex of {@link #buildBaseSystemPrompt(Set)}. */
+    public String baseSystemPromptHash(Set<String> excludedTools) {
+        return ToolIdempotencyKeyGenerator.sha256Hex(buildBaseSystemPrompt(excludedTools));
+    }
+
+    private void appendIdentityAndTools(StringBuilder sb, Set<String> excludedTools) {
         // Base identity
         sb.append("""
             You are an AI agent powered by the UCT8086 (Open Agent Harness) system.
@@ -74,7 +120,9 @@ public class PromptAssembler {
                       .append(" (").append(desc.category()).append(")")
                       .append(": ").append(desc.description()).append("\n");
                 });
+    }
 
+    private void appendKnowledgeGuidance(StringBuilder sb) {
         // Knowledge/RAG/Wiki guidance is only emitted when the corresponding tools are
         // actually registered (rag.enabled && tools-enabled / wiki tools enabled), so it
         // never misleads the model when the tools are turned off.
@@ -93,14 +141,9 @@ public class PromptAssembler {
             sb.append("- 引用知识库/主题页内容时请注明来源（如 [n] 标题/章节）。\n");
             sb.append("- 如果检索后资料仍不足，请明确说明不知道，不要编造。\n");
         }
+    }
 
-        // Additional context (skills, memory, project config)
-        if (additionalContext != null && !additionalContext.isBlank()) {
-            sb.append("\n--- Additional Context ---\n");
-            sb.append(additionalContext);
-            sb.append("\n");
-        }
-
+    private void appendOrchestrationGuidance(StringBuilder sb, Set<String> excludedTools) {
         // Orchestration guidance (only when the 'agent' tool is registered AND visible here)
         if (toolRegistry.hasTool("agent") && !excludedTools.contains("agent")) {
             sb.append("""
@@ -122,7 +165,9 @@ public class PromptAssembler {
                 Prefer delegating only when it genuinely helps; otherwise solve the task directly.
                 """);
         }
+    }
 
+    private void appendSafetyGuidelines(StringBuilder sb) {
         // Safety guidelines
         sb.append("""
  
@@ -132,10 +177,6 @@ public class PromptAssembler {
             - Ask for confirmation before destructive operations
             - Respect permission modes (DEFAULT, AUTO, PLAN_MODE)
             """);
-
-        String prompt = sb.toString();
-        log.debug("System prompt assembled ({} chars)", prompt.length());
-        return prompt;
     }
 
     /**

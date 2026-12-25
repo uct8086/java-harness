@@ -100,4 +100,75 @@ public class ToolRegistry {
     public Collection<HarnessTool> getAll() {
         return Collections.unmodifiableCollection(tools.values());
     }
+
+    /** Fallback input schema used for tools that do not declare a strict schema. */
+    private static final String PERMISSIVE_SCHEMA = """
+            {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+            }""";
+
+    /**
+     * Deterministic fingerprint entry for one model-facing tool definition.
+     * Used to extend the built-in registry hash with dynamic (e.g. MCP) tools.
+     */
+    public record ToolSchemaEntry(String name, String description, String inputSchema) {
+        public ToolSchemaEntry {
+            name = name == null ? "" : name;
+            description = description == null ? "" : description;
+            inputSchema = inputSchema == null || inputSchema.isBlank() ? PERMISSIVE_SCHEMA : inputSchema;
+        }
+    }
+
+    /**
+     * SHA-256 hex over the current built-in tool definitions (name + description +
+     * inputSchema + category + readOnly), sorted by tool name. Deterministic regardless
+     * of registration order.
+     */
+    public String toolSchemasHash() {
+        return toolSchemasHash(List.of());
+    }
+
+    /**
+     * SHA-256 hex over built-in tools plus optional extra tool definitions (for example
+     * dynamically connected MCP tools), sorted by name. Extra entries never overwrite a
+     * built-in tool with the same name.
+     */
+    public String toolSchemasHash(Collection<ToolSchemaEntry> extraTools) {
+        Map<String, String> canonicalByName = new TreeMap<>();
+        for (HarnessTool tool : tools.values()) {
+            if (tool == null || tool.getName() == null || tool.getName().isBlank()) {
+                continue;
+            }
+            String schema = tool.inputSchema();
+            if (schema == null || schema.isBlank()) {
+                schema = PERMISSIVE_SCHEMA;
+            }
+            String category = tool.getCategory() == null ? "" : tool.getCategory().name();
+            canonicalByName.put(tool.getName(), tool.getName()
+                    + "\n" + (tool.getDescription() == null ? "" : tool.getDescription())
+                    + "\n" + schema
+                    + "\n" + category
+                    + "\n" + tool.isReadOnly());
+        }
+        if (extraTools != null) {
+            for (ToolSchemaEntry entry : extraTools) {
+                if (entry == null || entry.name() == null || entry.name().isBlank()) {
+                    continue;
+                }
+                canonicalByName.putIfAbsent(entry.name(), entry.name()
+                        + "\n" + entry.description()
+                        + "\n" + entry.inputSchema()
+                        + "\n" + ""
+                        + "\n" + false);
+            }
+        }
+        StringBuilder canonical = new StringBuilder();
+        for (Map.Entry<String, String> entry : canonicalByName.entrySet()) {
+            canonical.append(entry.getKey()).append('\u0000')
+                    .append(entry.getValue()).append('\u001e');
+        }
+        return ToolIdempotencyKeyGenerator.sha256Hex(canonical.toString());
+    }
 }

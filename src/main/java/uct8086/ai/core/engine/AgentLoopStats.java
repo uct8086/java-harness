@@ -27,6 +27,25 @@ public final class AgentLoopStats {
         toolCalls.incrementAndGet();
     }
 
+    /**
+     * Atomically record one tool-callback execution only while the total stays within
+     * {@code maxToolCalls} ({@code <= 0} = unlimited).
+     *
+     * @return {@code true} when the counter was incremented (call may proceed),
+     *         {@code false} when the limit has already been reached
+     */
+    public boolean tryIncrementToolCalls(int maxToolCalls) {
+        while (true) {
+            int current = toolCalls.get();
+            if (maxToolCalls > 0 && current >= maxToolCalls) {
+                return false;
+            }
+            if (toolCalls.compareAndSet(current, current + 1)) {
+                return true;
+            }
+        }
+    }
+
     public int turns() {
         return turns.get();
     }

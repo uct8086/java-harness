@@ -5,11 +5,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolErrorClassifier;
+import uct8086.ai.core.tool.ToolSchemas;
 import uct8086.ai.metrics.ChatMetrics;
 import uct8086.ai.observability.TraceRecorder;
 
@@ -53,6 +56,11 @@ public class KnowledgeReadTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        return ToolSchemas.knowledgeRead();
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         long start = System.currentTimeMillis();
         Long userId = KnowledgeToolSupport.resolveUserId(sessionManager, context);
@@ -60,14 +68,15 @@ public class KnowledgeReadTool extends AbstractTool {
             String error = "Cannot read knowledge: unable to resolve user for session "
                     + KnowledgeToolSupport.sessionId(context);
             recordTool(null, null, null, 0, false, "error", error, start);
-            return ToolResult.error(error);
+            return ToolResult.error(error, ToolErrorType.PERMISSION_DENIED);
         }
         Map<String, Object> args = arguments == null ? Map.of() : arguments;
         String chunkId = KnowledgeToolSupport.trimToNull(args.get("chunkId"));
         String documentId = KnowledgeToolSupport.trimToNull(args.get("documentId"));
         if (chunkId == null && documentId == null) {
             recordTool(null, null, null, 0, false, "error", "missing_chunkId_or_documentId", start);
-            return ToolResult.error("Provide either chunkId or documentId");
+            return ToolResult.error("Provide either chunkId or documentId",
+                    ToolErrorType.VALIDATION);
         }
 
         KnowledgeHit hit;
@@ -77,13 +86,14 @@ public class KnowledgeReadTool extends AbstractTool {
             log.warn("[KNOWLEDGE-TOOL] read failed userId={} chunkId={} documentId={}: {}",
                     userId, chunkId, documentId, e.getMessage());
             recordTool(chunkId, documentId, null, 0, false, "error", e.getMessage(), start);
-            return ToolResult.error("Knowledge read failed: " + e.getMessage());
+            return ToolResult.error("Knowledge read failed: " + e.getMessage(),
+                    ToolErrorClassifier.classify(e));
         }
         if (hit == null) {
             String error = "Knowledge not found or access denied: "
                     + (chunkId != null ? "chunkId=" + chunkId : "documentId=" + documentId);
             recordTool(chunkId, documentId, null, 0, false, "error", "not_found_or_denied", start);
-            return ToolResult.error(error);
+            return ToolResult.error(error, ToolErrorType.NOT_FOUND);
         }
 
         HarnessProperties.Rag cfg = properties.getRag();

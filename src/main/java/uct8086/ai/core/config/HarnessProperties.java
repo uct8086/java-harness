@@ -5,7 +5,9 @@ import lombok.Setter;
 import java.util.ArrayList;
 import java.util.List;
 import uct8086.ai.common.enums.PermissionMode;
+import uct8086.ai.common.enums.SandboxMode;
 import uct8086.ai.coordinator.OrchestrationMode;
+import uct8086.ai.coordinator.RegistryMode;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -20,9 +22,29 @@ public class HarnessProperties {
     @Getter
     private PermissionMode permissionMode = PermissionMode.DEFAULT;
 
-    /** Maximum number of agent loop iterations */
+    /** Maximum number of model-call rounds per request (agent loop iterations).
+     *  When a round at the limit still requests tool calls, tools are not executed and
+     *  the loop stops. Values {@code <= 0} mean unlimited. Default 50. */
     @Getter
     private int maxTurns = 50;
+
+    /** Maximum number of tool-callback executions per request (built-in + MCP tools).
+     *  Once the limit is reached, later tool calls in that request are not executed and
+     *  the loop stops. Values {@code <= 0} mean unlimited. Default 100. */
+    @Getter
+    private int maxToolCalls = 100;
+
+    /** Per-request token budget (input + output tokens across all model calls).
+     *  Once exceeded, no further model or tool calls are made. 0 = unlimited.
+     *  Default 200000. */
+    @Getter
+    private long requestMaxTokens = 200000L;
+
+    /** Per-request cost budget in CNY (yuan), computed from configured model pricing
+     *  (same pricing as CostTracker). Once exceeded, no further model or tool calls
+     *  are made. 0 = unlimited. Default 5.0. */
+    @Getter
+    private double requestMaxCost = 5.0;
 
     /** Maximum number of past messages to inject into the prompt as conversation history */
     @Getter
@@ -57,23 +79,51 @@ public class HarnessProperties {
     @Getter
     private int mcpRequestTimeoutSeconds = 30;
 
-    /** Whether to enable API retry with exponential backoff */
+    /** Whether to retry retryable model API errors (408/429/5xx, timeout, connection)
+     *  with exponential backoff. Only errors before any output is produced are retried. */
+    @Getter
     private boolean retryEnabled = true;
 
-    /** Maximum API retry attempts */
+    /** Maximum retries per model call (in addition to the initial attempt). 0 = no retry. */
+    @Getter
     private int maxRetries = 3;
 
-    /** Initial retry delay in milliseconds */
+    /** Initial retry delay in milliseconds; doubles after each attempt (capped at 60s). */
+    @Getter
     private long retryDelayMs = 1000;
 
-    /** Whether to enable parallel tool execution */
-    private boolean parallelToolExecution = true;
+    // ========== Tool retry / execution hardening (P0 batch 2B) ==========
 
-    /** Whether to enable context compression (auto-compact) */
-    private boolean contextCompression = true;
+    /** Whether read-only/idempotent tools may be retried on TRANSIENT failures.
+     *  Independent from model API retry ({@code retry-enabled}); writes/side-effecting
+     *  and requiresApproval tools are never auto-retried. Default true. */
+    @Getter
+    private boolean toolRetryEnabled = true;
 
-    /** Token threshold for triggering context compression */
-    private int compressionThreshold = 100000;
+    /** Total physical attempts allowed for one logical tool call, including the first.
+     *  Default 2 (1 initial + 1 retry); values are clamped to 1..10. */
+    @Getter
+    private int toolRetryMaxAttempts = 2;
+
+    /** Initial tool retry backoff in milliseconds; doubles per retry and is capped at
+     *  2000ms. Default 200. */
+    @Getter
+    private long toolRetryBackoffMs = 200;
+
+    /** Maximum bytes accepted for {@code write_file} content (1 MiB default). Append mode
+     *  checks existing size + new bytes against this bound. */
+    @Getter
+    private int fileWriteMaxBytes = 1024 * 1024;
+
+    /** Master switch for best-effort tool invocation journal persistence
+     *  ({@code harness_tool_invocation}) and side-effect idempotency. Default true. */
+    @Getter
+    private boolean toolInvocationJournalEnabled = true;
+
+    /** Maximum characters kept for sanitized/truncated tool arguments and result text
+     *  in the journal. Default 2000. */
+    @Getter
+    private int toolJournalMaxChars = 2000;
 
     /** System prompt template (null = use default) */
     @Getter
@@ -110,6 +160,18 @@ public class HarnessProperties {
     /** Agent evaluation settings (suite DSL, runner, grader/judge, gate defaults). */
     @Getter
     private final Eval eval = new Eval();
+
+    /** Shell command sandbox settings (process hardening vs optional Docker container). */
+    @Getter
+    private final Sandbox sandbox = new Sandbox();
+
+    /** Interactive tool-approval settings (DEFAULT mode write/execute confirmation). */
+    @Getter
+    private final Approval approval = new Approval();
+
+    /** Stale tool-invocation journal cleanup settings (P1 phase A). */
+    @Getter
+    private final ToolInvocation toolInvocation = new ToolInvocation();
 
     // ========== Command sandbox (allow-list) ==========
 
@@ -194,6 +256,131 @@ public class HarnessProperties {
          * SWARM — recursive topology, sub-agents can spawn further agents too.
          */
         private OrchestrationMode mode = OrchestrationMode.COORDINATOR;
+
+        /**
+         * Sub-agent registry backend: AUTO (Redis when reachable, else warn + memory),
+         * REDIS (prefer Redis, degrade to memory on failure) or MEMORY (tests/single node).
+         */
+        private RegistryMode registryMode = RegistryMode.AUTO;
+
+        /**
+         * Maximum allowed sub-agent depth. The main agent is depth 0 and a directly
+         * spawned sub-agent is depth 1; an orchestrator at depth {@code d} may spawn a
+         * child only while {@code d < max-subagent-depth} (so at the limit the 'agent'
+         * tool is rejected and hidden from that run). Default 2 (main → child → grandchild).
+         */
+        private int maxSubagentDepth = 2;
+
+        /** TTL seconds of a RUNNING sub-agent state in Redis (renewed by heartbeat). Default 1800. */
+        private long subagentTtlSeconds = 1800L;
+
+        /** Heartbeat interval seconds refreshing RUNNING sub-agent state/claim lock. Default 30. */
+        private long subagentHeartbeatSeconds = 30L;
+
+        /** TTL seconds of terminal sub-agent state (enough for send_message follow-ups). Default 86400. */
+        private long subagentTerminalTtlSeconds = 86400L;
+    }
+
+    /**
+     * Stale tool-invocation journal cleanup (P1 phase A). A RUNNING row in
+     * {@code harness_tool_invocation} older than {@link #staleSeconds} (process crash /
+     * interrupted execution) is marked FAILED with error_type=INTERNAL by a periodic
+     * cleanup (and after startup); the audit row is never deleted.
+     */
+    @Getter
+    @Setter
+    public static class ToolInvocation {
+
+        /** RUNNING rows older than this many seconds are recovered as FAILED. Default 1800. */
+        private long staleSeconds = 1800L;
+
+        /** Spring 6-field cron for periodic stale cleanup. Default every 10 minutes. */
+        private String cleanupCron = "0 */10 * * * *";
+
+        /** Run one cleanup pass when the application is ready. Default true. */
+        private boolean cleanupOnStartup = true;
+
+        /** Maximum stale rows processed per cleanup pass. Default 500. */
+        private int cleanupBatchSize = 500;
+    }
+
+    /**
+     * Shell command sandbox configuration. Maps to {@code uct8086.ai.sandbox.*}.
+     * Default is safe-but-local ({@link SandboxMode#PROCESS}): workdir locked,
+     * environment cleared to an allow-list, timeout + bounded output. Docker mode is
+     * opt-in and requires a reachable Docker daemon (fail-closed when unavailable,
+     * unless {@code fallback-to-process} is explicitly enabled).
+     */
+    @Getter
+    @Setter
+    public static class Sandbox {
+
+        /** Execution mode: {@code process} (default, hardened local process) or {@code docker}. */
+        private SandboxMode mode = SandboxMode.PROCESS;
+
+        /** Container image used in docker mode (must contain a POSIX {@code sh}). */
+        private String dockerImage = "eclipse-temurin:21-jre";
+
+        /** Upper bound in seconds for one docker-mode command (also caps the tool timeout). */
+        private int dockerTimeoutSeconds = 120;
+
+        /** Docker mode: when false (default) containers run with {@code --network none}. */
+        private boolean networkEnabled = false;
+
+        /** Docker mode: when true (default) containers run with a read-only rootfs + tmpfs /tmp. */
+        private boolean readOnlyRootfs = true;
+
+        /** Docker mode: {@code --memory} limit (e.g. {@code 512m}). Blank = omit. */
+        private String memoryLimit = "512m";
+
+        /** Docker mode: {@code --cpus} limit (e.g. {@code 1.0}). Blank or <= 0 = omit. */
+        private String cpus = "1.0";
+
+        /** Docker mode: {@code --pids-limit} (positive; <= 0 = omit). */
+        private int pidsLimit = 128;
+
+        /**
+         * Environment allow-list. In process mode the inherited environment is cleared
+         * and only these keys (plus mandatory PATH / Windows essentials) are passed.
+         * In docker mode host environment is never inherited; listed keys (except PATH
+         * and Windows essentials) are forwarded via {@code -e KEY=VALUE} when present.
+         */
+        private List<String> envAllowlist = new ArrayList<>(List.of(
+                "PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+                "HOME", "TEMP", "TMP", "LANG", "LC_ALL", "TERM"));
+
+        /**
+         * Docker mode only: when true, an unavailable Docker daemon falls back to the
+         * hardened process mode. Default false = fail closed (never silently bypass).
+         */
+        private boolean fallbackToProcess = false;
+
+        /** Docker CLI executable name/path (default {@code docker}). */
+        private String dockerBinary = "docker";
+    }
+
+    /**
+     * Interactive tool approval configuration (DEFAULT permission mode). Maps to
+     * {@code uct8086.ai.approval.*}. In DEFAULT mode non-read-only tools (bash,
+     * write_file, MCP/unknown non-read-only callbacks, ...) require explicit approval;
+     * a timeout is treated as a denial.
+     */
+    @Getter
+    @Setter
+    public static class Approval {
+
+        /** Seconds to wait for a user decision before denying the tool (default 60). */
+        private int timeoutSeconds = 60;
+
+        /**
+         * Synchronous endpoints (e.g. {@code /api/chat-with-context}) have no interactive
+         * approval channel. Default false = deny tools that require approval; set true
+         * only to explicitly auto-approve them (discouraged).
+         */
+        private boolean syncAutoApprove = false;
+
+        /** Hard cap on concurrent pending approval requests; excess requests fail closed. */
+        private int maxPending = 100;
     }
 
     /**
@@ -706,6 +893,10 @@ public class HarnessProperties {
 
         /** Max total characters across all draft input turns after redaction. */
         private int draftMaxTotalChars = 12000;
+
+        /** Startup warning threshold (seconds) for PENDING/RUNNING runs that may be
+         *  leftovers from a crashed instance. Read-only warning; never auto-cancels. */
+        private long staleRunWarnSeconds = 3600L;
 
         /** Default gate thresholds (suite gate: overrides these; run gateOverrides override both). */
         @Getter

@@ -9,6 +9,7 @@ import uct8086.ai.common.model.ToolDescriptor;
 import uct8086.ai.core.cost.CostTracker;
 import uct8086.ai.core.engine.AgentEngine;
 import uct8086.ai.core.engine.AgentLoopResult;
+import uct8086.ai.core.approval.ToolApprovalService;
 import uct8086.ai.core.permission.PermissionChecker;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.ToolRegistry;
@@ -108,6 +109,9 @@ public class HarnessController {
 
     @Autowired(required = false)
     private LegacyKnowledgeMigrator legacyKnowledgeMigrator;
+
+    @Autowired(required = false)
+    private ToolApprovalService toolApprovalService;
 
     public HarnessController(AgentEngine agentEngine,
                              ToolRegistry toolRegistry,
@@ -216,6 +220,69 @@ public class HarnessController {
         body.put("stopped", stopped);
         body.put("sessionId", trimmed);
         return ResponseEntity.ok(body);
+    }
+
+    /**
+     * Resolve a pending DEFAULT-mode tool approval ({@code {"decision":"approve"|"deny"}}).
+     * Requires login; only the approval's owner may decide (other users get 403). The
+     * decision is one-shot: unknown/expired ids → 404, already-finalized ids → 409, and
+     * an invalid decision → 400. Approving wakes the blocked streaming tool call
+     * immediately; denying/timeout/cancel returns a ToolResult error without executing.
+     */
+    @PostMapping("/chat/approvals/{approvalId}")
+    public ResponseEntity<Map<String, Object>> resolveToolApproval(
+            @PathVariable String approvalId,
+            @RequestBody(required = false) ApprovalDecisionRequest request) {
+        Long userId = CurrentUser.requireId();
+        if (approvalId == null || approvalId.isBlank()) {
+            return ResponseEntity.badRequest().body(approvalError("bad_request", "approvalId 不能为空"));
+        }
+        if (toolApprovalService == null) {
+            return ResponseEntity.status(503)
+                    .body(approvalError("service_unavailable", "审批服务不可用"));
+        }
+        String decision = request == null ? null : request.decision();
+        ToolApprovalService.DecideResult result =
+                toolApprovalService.decide(approvalId.trim(), userId, decision);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("approvalId", result.approvalId() != null ? result.approvalId() : approvalId.trim());
+        switch (result.outcome()) {
+            case RESOLVED -> {
+                body.put("decision", result.status() == uct8086.ai.common.approval.ApprovalStatus.APPROVED
+                        ? "approve" : "deny");
+                body.put("status", result.status() != null ? result.status().name() : null);
+                return ResponseEntity.ok(body);
+            }
+            case INVALID -> {
+                return ResponseEntity.badRequest()
+                        .body(approvalError("bad_request", "decision 必须为 approve 或 deny"));
+            }
+            case NOT_FOUND -> {
+                return ResponseEntity.status(404)
+                        .body(approvalError("not_found", "审批请求不存在或已过期"));
+            }
+            case FORBIDDEN -> {
+                return ResponseEntity.status(403)
+                        .body(approvalError("forbidden", "无权处理该审批请求"));
+            }
+            case ALREADY_FINALIZED -> {
+                body.put("error", "conflict");
+                body.put("message", "审批请求已结束");
+                body.put("status", result.status() != null ? result.status().name() : null);
+                return ResponseEntity.status(409).body(body);
+            }
+            default -> {
+                return ResponseEntity.badRequest()
+                        .body(approvalError("bad_request", "无法处理审批请求"));
+            }
+        }
+    }
+
+    private static Map<String, Object> approvalError(String error, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", error);
+        body.put("message", message);
+        return body;
     }
 
     // ========== Sessions ==========
@@ -904,6 +971,8 @@ public class HarnessController {
     public record ChatWithContextRequest(String prompt, String sessionId, String additionalContext) {}
 
     public record StopStreamRequest(String sessionId) {}
+
+    public record ApprovalDecisionRequest(String decision) {}
 
     public record AddMemoryRequest(String category, String content) {}
 

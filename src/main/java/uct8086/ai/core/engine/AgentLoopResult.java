@@ -67,6 +67,18 @@ public record AgentLoopResult(
     }
 
     /**
+     * Request stopped by a hard limit (max-turns / max-tool-calls / token or cost
+     * budget). Not successful, but any text generated before the limit is preserved in
+     * {@code response} together with usage/cost and tool-call records.
+     */
+    public static AgentLoopResult limit(String partialResponse, String error, int turns,
+                                        List<ToolCallRecord> toolCalls, TokenUsage usage,
+                                        List<RagCitation> citations) {
+        return new AgentLoopResult(partialResponse, turns, toolCalls, usage,
+                false, error, null, citations);
+    }
+
+    /**
      * Successful short-circuit result asking the user for clarification instead of
      * invoking the model. No tokens are consumed and the question is also persisted
      * as an assistant message in the session history.

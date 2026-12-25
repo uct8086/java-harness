@@ -30,6 +30,21 @@ public interface PermissionChecker {
     PermissionResult check(String toolName, Map<String, Object> arguments, ToolExecutionContext context);
 
     /**
+     * Check if a tool can be executed, using the server-side read-only metadata of the
+     * tool itself (never a model-supplied argument). The default delegates to the
+     * 3-argument form with {@code readOnly=false} (conservative: unknown tools are
+     * treated as non-read-only).
+     *
+     * @param readOnly server-side declaration that the tool has no write/execute side
+     *                 effects (e.g. {@code HarnessTool.isReadOnly()}); MCP/unknown tools
+     *                 must pass {@code false}
+     */
+    default PermissionResult check(String toolName, Map<String, Object> arguments,
+                                   ToolExecutionContext context, boolean readOnly) {
+        return check(toolName, arguments, context);
+    }
+
+    /**
      * Get the current permission mode.
      */
     PermissionMode getMode();

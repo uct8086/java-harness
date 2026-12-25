@@ -4,11 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolSchemas;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -47,23 +49,30 @@ public class MemorySaveTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        return ToolSchemas.memorySave();
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         Long userId = MemoryToolSupport.resolveUserId(sessionManager, context);
         if (userId == null) {
             return ToolResult.error("Cannot save memory: unable to resolve user for session "
-                    + MemoryToolSupport.sessionId(context));
+                    + MemoryToolSupport.sessionId(context), ToolErrorType.PERMISSION_DENIED);
         }
 
         Object contentArg = arguments.get("content");
         String content = contentArg == null ? null : contentArg.toString();
         if (content == null || content.isBlank()) {
-            return ToolResult.error("Missing required argument: content");
+            return ToolResult.error("Missing required argument: content",
+                    ToolErrorType.VALIDATION);
         }
 
         String kindRaw = arguments.get("kind") == null ? null : arguments.get("kind").toString();
         MemoryKind kind = kindRaw == null || kindRaw.isBlank() ? MemoryKind.FACT : MemoryKind.from(kindRaw);
         if (kind == null) {
-            return ToolResult.error("Invalid kind '" + kindRaw + "'. Allowed: fact, preference, rule, summary");
+            return ToolResult.error("Invalid kind '" + kindRaw
+                    + "'. Allowed: fact, preference, rule, summary", ToolErrorType.VALIDATION);
         }
 
         String category = arguments.get("category") == null ? null : arguments.get("category").toString().trim();
@@ -109,7 +118,8 @@ public class MemorySaveTool extends AbstractTool {
         } catch (MemoryValidationException e) {
             Map<String, Object> metadata = new LinkedHashMap<>();
             metadata.put("reason", e.getMessage());
-            return ToolResult.error("Memory not saved: " + e.getMessage(), metadata);
+            return ToolResult.error("Memory not saved: " + e.getMessage(),
+                    ToolErrorType.VALIDATION, metadata);
         }
     }
 

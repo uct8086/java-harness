@@ -4,11 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolSchemas;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,16 +49,21 @@ public class MemoryForgetTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        return ToolSchemas.memoryForget();
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         Long userId = MemoryToolSupport.resolveUserId(sessionManager, context);
         if (userId == null) {
             return ToolResult.error("Cannot forget memory: unable to resolve user for session "
-                    + MemoryToolSupport.sessionId(context));
+                    + MemoryToolSupport.sessionId(context), ToolErrorType.PERMISSION_DENIED);
         }
         String id = arguments.get("id") == null ? null : arguments.get("id").toString().trim();
         String fact = arguments.get("fact") == null ? null : arguments.get("fact").toString().trim();
         if ((id == null || id.isBlank()) && (fact == null || fact.isBlank())) {
-            return ToolResult.error("Provide either 'id' or 'fact'");
+            return ToolResult.error("Provide either 'id' or 'fact'", ToolErrorType.VALIDATION);
         }
 
         if (id != null && !id.isBlank()) {
@@ -69,7 +76,8 @@ public class MemoryForgetTool extends AbstractTool {
         MemorySearchResult result = memoryService.search(userId, fact, MemorySearchOptions.of(limit));
         List<MemoryEntry> entries = result == null ? List.of() : result.entries();
         if (entries.isEmpty()) {
-            return ToolResult.error("No memory found matching fact: " + fact);
+            return ToolResult.error("No memory found matching fact: " + fact,
+                    ToolErrorType.NOT_FOUND);
         }
         MemoryEntry exact = entries.stream()
                 .filter(e -> e.content() != null && normalize(e.content()).equalsIgnoreCase(normalize(fact)))
@@ -82,7 +90,7 @@ public class MemoryForgetTool extends AbstractTool {
             for (MemoryEntry e : entries) {
                 sb.append("\n- id=").append(e.id()).append(" :: ").append(e.content());
             }
-            return ToolResult.error(sb.toString());
+            return ToolResult.error(sb.toString(), ToolErrorType.VALIDATION);
         }
         return forgetById(userId, target.id());
     }
@@ -97,7 +105,8 @@ public class MemoryForgetTool extends AbstractTool {
             log.info("[MEMORY-FORGET] tool forgot id={} userId={}", id, userId);
             return ToolResult.success("Memory forgotten (soft-deleted, restorable): id=" + id, metadata);
         }
-        return ToolResult.error("Memory not found or not owned by current user: id=" + id, metadata);
+        return ToolResult.error("Memory not found or not owned by current user: id=" + id,
+                ToolErrorType.NOT_FOUND, metadata);
     }
 
     private static String normalize(String text) {

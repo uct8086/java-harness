@@ -1,0 +1,4 @@
+# Spring Boot 4 EnvironmentPostProcessors are still discovered from META-INF/spring.factories
+# under the org.springframework.boot.EnvironmentPostProcessor key.
+org.springframework.boot.EnvironmentPostProcessor=\
+uct8086.ai.config.SecretFileEnvironmentPostProcessor

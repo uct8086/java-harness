@@ -5,11 +5,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
+import uct8086.ai.common.enums.ToolErrorType;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.AbstractTool;
+import uct8086.ai.core.tool.ToolErrorClassifier;
+import uct8086.ai.core.tool.ToolSchemas;
 import uct8086.ai.metrics.ChatMetrics;
 import uct8086.ai.observability.TraceRecorder;
 
@@ -54,6 +57,11 @@ public class WikiReadTool extends AbstractTool {
     }
 
     @Override
+    public String inputSchema() {
+        return ToolSchemas.wikiRead();
+    }
+
+    @Override
     protected ToolResult doExecute(Map<String, Object> arguments, ToolExecutionContext context) {
         long start = System.currentTimeMillis();
         Long userId = WikiToolSupport.resolveUserId(sessionManager, context);
@@ -61,7 +69,7 @@ public class WikiReadTool extends AbstractTool {
             String error = "Cannot read wiki: unable to resolve user for session "
                     + WikiToolSupport.sessionId(context);
             recordTrace(null, null, null, 0, false, "error", error, start);
-            return ToolResult.error(error);
+            return ToolResult.error(error, ToolErrorType.PERMISSION_DENIED);
         }
         Map<String, Object> args = arguments == null ? Map.of() : arguments;
         String wikiId = WikiToolSupport.trimToNull(args.get("wikiId"));
@@ -69,7 +77,8 @@ public class WikiReadTool extends AbstractTool {
         if (wikiId == null && title == null) {
             recordTrace(null, null, null, 0, false, "error",
                     "missing_wikiId_or_title", start);
-            return ToolResult.error("Provide either wikiId or title");
+            return ToolResult.error("Provide either wikiId or title",
+                    ToolErrorType.VALIDATION);
         }
         KnowledgeWikiDetail detail;
         try {
@@ -79,13 +88,14 @@ public class WikiReadTool extends AbstractTool {
             log.warn("[WIKI-TOOL] read failed userId={} wikiId={} title={}: {}",
                     userId, wikiId, title, e.getMessage());
             recordTrace(wikiId, title, null, 0, false, "error", e.getMessage(), start);
-            return ToolResult.error("Wiki read failed: " + e.getMessage());
+            return ToolResult.error("Wiki read failed: " + e.getMessage(),
+                    ToolErrorClassifier.classify(e));
         }
         if (detail == null) {
             String error = "Wiki page not found or access denied: "
                     + (wikiId != null ? "wikiId=" + wikiId : "title=" + title);
             recordTrace(wikiId, title, null, 0, false, "error", "not_found_or_denied", start);
-            return ToolResult.error(error);
+            return ToolResult.error(error, ToolErrorType.NOT_FOUND);
         }
 
         HarnessProperties.Rag cfg = properties.getRag();

@@ -106,6 +106,13 @@ public class DefaultPermissionChecker implements PermissionChecker {
 
     @Override
     public PermissionResult check(String toolName, Map<String, Object> arguments, ToolExecutionContext context) {
+        // Unknown read-only status: conservative (treated as non-read-only).
+        return check(toolName, arguments, context, false);
+    }
+
+    @Override
+    public PermissionResult check(String toolName, Map<String, Object> arguments,
+                                  ToolExecutionContext context, boolean readOnly) {
         // Resolve the effective mode per-request: prefer the context's mode, fall
         // back to the default mode. This removes the global mutable state that caused
         // concurrent requests to overwrite each other's permission mode.
@@ -118,11 +125,13 @@ public class DefaultPermissionChecker implements PermissionChecker {
             return PermissionResult.allowed();
         }
 
-        // READ_ONLY mode allows only read-only operations
+        // READ_ONLY mode allows only tools the server knows to be read-only.
+        // The decision comes from the tool's own server-side metadata (isReadOnly()),
+        // never from model-supplied arguments such as "__read_only".
         if (mode == PermissionMode.READ_ONLY) {
-            Boolean isReadOnly = arguments.containsKey("__read_only") ? (Boolean) arguments.get("__read_only") : false;
-            if (!isReadOnly) {
-                return PermissionResult.denied("Read-only mode: write/execute operations are blocked");
+            if (!readOnly) {
+                return PermissionResult.denied(
+                        "Read-only mode: tool '" + toolName + "' is not confirmed read-only; write/execute operations are blocked");
             }
             return PermissionResult.allowed();
         }
