@@ -31,7 +31,7 @@ async function copy() {
 <template>
   <button
     type="button"
-    class="copy-btn"
+    class="copy-action"
     :class="{ 'is-icon': iconOnly }"
     :title="title"
     :aria-label="copyAria"
@@ -47,13 +47,13 @@ async function copy() {
         stroke-linecap="round"
       />
     </svg>
-    <span v-if="!iconOnly" class="copy-btn-label">{{ label }}</span>
+    <span v-if="!iconOnly" class="copy-action-label">{{ label }}</span>
     <span v-else class="sr-only">{{ label }}</span>
   </button>
 </template>
 
 <style scoped>
-.copy-btn {
+.copy-action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -72,24 +72,24 @@ async function copy() {
   transition: border-color .15s ease, background .15s ease, color .15s ease;
 }
 
-.copy-btn.is-icon {
+.copy-action.is-icon {
   width: 24px;
   padding: 0;
   flex-shrink: 0;
 }
 
-.copy-btn:hover {
+.copy-action:hover {
   border-color: var(--primary-line);
   background: var(--primary-soft);
   color: var(--primary);
 }
 
-.copy-btn:focus-visible {
+.copy-action:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
 
-.copy-btn-label {
+.copy-action-label {
   line-height: 1;
 }
 </style>
