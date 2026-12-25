@@ -6,9 +6,11 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.core.lock.RedisLockService;
 import uct8086.ai.eval.api.EvalApiModels.RunDetail;
 import uct8086.ai.eval.api.EvalApiModels.RunSummary;
 import uct8086.ai.eval.api.EvalCanaryModels.CanaryEventView;
@@ -24,13 +26,16 @@ import uct8086.ai.eval.persistence.EvalCanaryEventEntity;
 import uct8086.ai.eval.service.EvalAccessService;
 import uct8086.ai.eval.service.EvalCanaryEventService;
 import uct8086.ai.eval.service.EvalRunService;
+import uct8086.ai.metrics.HarnessObservabilityMetrics;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,9 +47,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * (gate failure / baseline regression / run error / timeout), applies a per-suite webhook
  * cooldown, sends the configured webhook and records one {@code eval_canary_event} row.
  *
- * <p>Concurrency is guarded by an in-memory {@link AtomicBoolean} (single instance): only
- * one canary may run at a time; a second trigger gets {@link EvalError.Conflict} (HTTP 409
- * via the manual API, skipped tick in the scheduler).
+ * <p>Concurrency is guarded by a distributed lock ({@code harness:eval:canary:lock} via
+ * {@link RedisLockService}, TTL = timeout + 60s, owner-token safe release, best-effort
+ * renewal while polling) plus a local {@link AtomicBoolean}: only one instance may run
+ * the canary; a second trigger gets {@link EvalError.Conflict} (HTTP 409 via the manual
+ * API, skipped tick in the scheduler). When Redis is unavailable the lock degrades to an
+ * in-memory lock with a warning (multi-instance exclusion is then disabled). On timeout
+ * the monitor calls the idempotent {@link EvalRunService#cancelRun(String, String, Long)},
+ * refreshes the run detail (a CANCELLED run contributes the usual {@code run_CANCELLED}
+ * reason) and records exactly one event.
  */
 @Service
 public class EvalCanaryService {
@@ -58,6 +69,10 @@ public class EvalCanaryService {
     public static final String WEBHOOK_COOLDOWN = "COOLDOWN";
     public static final int STATUS_RECENT_EVENTS = 10;
     public static final int EVENTS_MAX_LIMIT = 100;
+    /** Distributed lock key guarding one canary execution across instances. */
+    public static final String LOCK_KEY = "harness:eval:canary:lock";
+    /** Lock TTL = monitor timeout + this margin. */
+    private static final long LOCK_MARGIN_MS = 60_000L;
     private static final String CANARY_NAME_PREFIX_MARKER = "[CANARY]";
     private static final String CI_NAME_PREFIX_MARKER = "[CI]";
 
@@ -74,12 +89,20 @@ public class EvalCanaryService {
     private final EvalCanaryEventService eventService;
     private final EvalAlertNotifier notifier;
     private final ObjectMapper objectMapper;
+    private final RedisLockService lockService;
+    private final CanaryRuntimeStore runtimeStore;
+    private final String instanceId = UUID.randomUUID().toString();
     private final Clock clock;
     private final Executor monitorExecutor;
     private final ExecutorService ownedExecutor;
     private final Sleeper sleeper;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile String currentRunId;
+    private volatile Instant currentStartedAt;
+    private volatile String currentTrigger;
+
+    @Autowired(required = false)
+    private HarnessObservabilityMetrics observabilityMetrics;
 
     @Autowired
     public EvalCanaryService(HarnessProperties properties,
@@ -88,9 +111,38 @@ public class EvalCanaryService {
                              EvalAccessService evalAccessService,
                              EvalCanaryEventService eventService,
                              EvalAlertNotifier notifier,
+                             ObjectMapper objectMapper,
+                             RedisLockService lockService,
+                             CanaryRuntimeStore runtimeStore) {
+        this(properties, evalRunService, suiteRegistry, evalAccessService, eventService, notifier,
+                objectMapper, lockService, runtimeStore, Clock.systemDefaultZone(),
+                Executors.newVirtualThreadPerTaskExecutor(), true, Thread::sleep);
+    }
+
+    /** Backward-compatible constructor (uses an in-memory runtime store). */
+    public EvalCanaryService(HarnessProperties properties,
+                             EvalRunService evalRunService,
+                             SuiteRegistry suiteRegistry,
+                             EvalAccessService evalAccessService,
+                             EvalCanaryEventService eventService,
+                             EvalAlertNotifier notifier,
+                             ObjectMapper objectMapper,
+                             RedisLockService lockService) {
+        this(properties, evalRunService, suiteRegistry, evalAccessService, eventService, notifier,
+                objectMapper, lockService, null, Clock.systemDefaultZone(),
+                Executors.newVirtualThreadPerTaskExecutor(), true, Thread::sleep);
+    }
+
+    /** Backward-compatible constructor (uses an in-memory lock service). */
+    public EvalCanaryService(HarnessProperties properties,
+                             EvalRunService evalRunService,
+                             SuiteRegistry suiteRegistry,
+                             EvalAccessService evalAccessService,
+                             EvalCanaryEventService eventService,
+                             EvalAlertNotifier notifier,
                              ObjectMapper objectMapper) {
         this(properties, evalRunService, suiteRegistry, evalAccessService, eventService, notifier,
-                objectMapper, Clock.systemDefaultZone(),
+                objectMapper, memoryLockService(), null, Clock.systemDefaultZone(),
                 Executors.newVirtualThreadPerTaskExecutor(), true, Thread::sleep);
     }
 
@@ -106,13 +158,48 @@ public class EvalCanaryService {
                              Executor monitorExecutor,
                              Sleeper sleeper) {
         this(properties, evalRunService, suiteRegistry, evalAccessService, eventService, notifier,
-                objectMapper, clock, monitorExecutor, false, sleeper);
+                objectMapper, memoryLockService(), null, clock, monitorExecutor, false, sleeper);
+    }
+
+    /** Constructor for tests that inject a shared/distributed lock service. */
+    public EvalCanaryService(HarnessProperties properties,
+                             EvalRunService evalRunService,
+                             SuiteRegistry suiteRegistry,
+                             EvalAccessService evalAccessService,
+                             EvalCanaryEventService eventService,
+                             EvalAlertNotifier notifier,
+                             ObjectMapper objectMapper,
+                             RedisLockService lockService,
+                             Clock clock,
+                             Executor monitorExecutor,
+                             Sleeper sleeper) {
+        this(properties, evalRunService, suiteRegistry, evalAccessService, eventService, notifier,
+                objectMapper, lockService, null, clock, monitorExecutor, false, sleeper);
+    }
+
+    /** Constructor for tests that inject a shared runtime store (Redis or memory). */
+    public EvalCanaryService(HarnessProperties properties,
+                             EvalRunService evalRunService,
+                             SuiteRegistry suiteRegistry,
+                             EvalAccessService evalAccessService,
+                             EvalCanaryEventService eventService,
+                             EvalAlertNotifier notifier,
+                             ObjectMapper objectMapper,
+                             RedisLockService lockService,
+                             CanaryRuntimeStore runtimeStore,
+                             Clock clock,
+                             Executor monitorExecutor,
+                             Sleeper sleeper) {
+        this(properties, evalRunService, suiteRegistry, evalAccessService, eventService, notifier,
+                objectMapper, lockService, runtimeStore, clock, monitorExecutor, false, sleeper);
     }
 
     private EvalCanaryService(HarnessProperties properties, EvalRunService evalRunService,
                               SuiteRegistry suiteRegistry, EvalAccessService evalAccessService,
                               EvalCanaryEventService eventService, EvalAlertNotifier notifier,
-                              ObjectMapper objectMapper, Clock clock, Executor monitorExecutor,
+                              ObjectMapper objectMapper, RedisLockService lockService,
+                              CanaryRuntimeStore runtimeStore,
+                              Clock clock, Executor monitorExecutor,
                               boolean owned, Sleeper sleeper) {
         this.properties = properties;
         this.evalRunService = evalRunService;
@@ -121,10 +208,18 @@ public class EvalCanaryService {
         this.eventService = eventService;
         this.notifier = notifier;
         this.objectMapper = objectMapper;
+        this.lockService = lockService != null ? lockService : memoryLockService();
+        this.runtimeStore = runtimeStore != null ? runtimeStore
+                : new CanaryRuntimeStore((StringRedisTemplate) null, objectMapper);
         this.clock = clock == null ? Clock.systemDefaultZone() : clock;
         this.monitorExecutor = monitorExecutor;
         this.ownedExecutor = owned && monitorExecutor instanceof ExecutorService es ? es : null;
         this.sleeper = sleeper == null ? Thread::sleep : sleeper;
+    }
+
+    private static RedisLockService memoryLockService() {
+        return new RedisLockService(
+                (org.springframework.data.redis.core.StringRedisTemplate) null);
     }
 
     @PreDestroy
@@ -132,6 +227,11 @@ public class EvalCanaryService {
         if (ownedExecutor != null) {
             ownedExecutor.shutdownNow();
         }
+    }
+
+    /** Test/diagnostic hook to attach observability metrics manually. */
+    public void setObservabilityMetrics(HarnessObservabilityMetrics observabilityMetrics) {
+        this.observabilityMetrics = observabilityMetrics;
     }
 
     // ========== Trigger ==========
@@ -163,44 +263,96 @@ public class EvalCanaryService {
     public CanaryTriggerResult trigger(String triggeredBy, Long operatorUserId) {
         String trigger = normalizeTrigger(triggeredBy);
         if (!running.compareAndSet(false, true)) {
+            recordCanary("locked");
             throw new EvalError.Conflict("Canary 正在运行");
         }
+        RedisLockService.LockHandle lock = null;
+        CanaryRuntimeState runtimeState = null;
         boolean submitted = false;
         try {
             HarnessProperties.Eval.Canary canary = canaryConfig();
-            String suiteId = canary.getSuiteId() == null ? "" : canary.getSuiteId().trim();
-            if (suiteId.isEmpty()) {
-                throw new EvalError.Validation("canary suiteId is required");
+            long timeoutMs = Math.max(1L, canary.getTimeoutMs());
+            try {
+                lock = lockService.tryLock(LOCK_KEY,
+                        Duration.ofMillis(timeoutMs + LOCK_MARGIN_MS));
+            } catch (RuntimeException e) {
+                recordCanary("error");
+                throw e;
             }
-            if (suiteRegistry.find(suiteId).isEmpty()) {
-                throw new EvalError.Validation("canary suite not found: " + suiteId);
+            if (lock == null) {
+                recordCanary("locked");
+                throw new EvalError.Conflict("Canary 正在运行");
             }
-            int epochs = resolveEpochs(canary);
-            Long evalUserId = evalAccessService.resolveEvalUserId(null);
-            if (evalUserId == null) {
-                String username = properties.getEval().getEvalUsername();
-                throw new EvalError.Validation("cannot resolve eval user for canary"
-                        + (username == null || username.isBlank() ? "" : ": " + username));
+            try {
+                String suiteId = canary.getSuiteId() == null ? "" : canary.getSuiteId().trim();
+                if (suiteId.isEmpty()) {
+                    throw new EvalError.Validation("canary suiteId is required");
+                }
+                if (suiteRegistry.find(suiteId).isEmpty()) {
+                    throw new EvalError.Validation("canary suite not found: " + suiteId);
+                }
+                int epochs = resolveEpochs(canary);
+                Long evalUserId = evalAccessService.resolveEvalUserId(null);
+                if (evalUserId == null) {
+                    String username = properties.getEval().getEvalUsername();
+                    throw new EvalError.Validation("cannot resolve eval user for canary"
+                            + (username == null || username.isBlank() ? "" : ": " + username));
+                }
+                String baselineRunId = selectBaseline(suiteId);
+                String name = buildRunName(canary, suiteId);
+                EvalRunRequest request = new EvalRunRequest(suiteId, epochs, name,
+                        "scheduled synthetic canary", null, baselineRunId, List.of());
+                RunSummary run = evalRunService.startRun(request, evalUserId);
+                if (run == null || run.id() == null || run.id().isBlank()) {
+                    throw new IllegalStateException("eval run service returned no run for canary");
+                }
+                String runId = run.id();
+                String ownerToken = instanceId + ":" + UUID.randomUUID();
+                runtimeState = new CanaryRuntimeState(runId, Instant.now(clock), trigger,
+                        ownerToken, instanceId, RunStatus.RUNNING.name());
+                currentRunId = runId;
+                currentStartedAt = runtimeState.startedAt();
+                currentTrigger = trigger;
+                try {
+                    runtimeStore.set(runtimeState, Duration.ofMillis(timeoutMs + LOCK_MARGIN_MS));
+                } catch (Exception e) {
+                    log.warn("[EVAL-CANARY] failed to publish shared runtime state runId={}: {}",
+                            runId, safeMessage(e));
+                }
+                log.info("[EVAL-CANARY] triggered runId={} suite={} trigger={} operator={} baseline={} epochs={}",
+                        runId, suiteId, trigger, operatorUserId, baselineRunId, epochs);
+                final RedisLockService.LockHandle monitorLock = lock;
+                final CanaryRuntimeState monitorState = runtimeState;
+                monitorExecutor.execute(() -> monitor(runId, suiteId, trigger, baselineRunId,
+                        operatorUserId, monitorLock, monitorState));
+                submitted = true;
+                lock = null; // ownership transferred to the monitor task
+                return new CanaryTriggerResult(true, run);
+            } catch (RuntimeException e) {
+                recordCanary("error");
+                throw e;
             }
-            String baselineRunId = selectBaseline(suiteId);
-            String name = buildRunName(canary, suiteId);
-            EvalRunRequest request = new EvalRunRequest(suiteId, epochs, name,
-                    "scheduled synthetic canary", null, baselineRunId, List.of());
-            RunSummary run = evalRunService.startRun(request, evalUserId);
-            if (run == null || run.id() == null || run.id().isBlank()) {
-                throw new IllegalStateException("eval run service returned no run for canary");
-            }
-            String runId = run.id();
-            currentRunId = runId;
-            log.info("[EVAL-CANARY] triggered runId={} suite={} trigger={} operator={} baseline={} epochs={}",
-                    runId, suiteId, trigger, operatorUserId, baselineRunId, epochs);
-            monitorExecutor.execute(() -> monitor(runId, suiteId, trigger, baselineRunId,
-                    operatorUserId));
-            submitted = true;
-            return new CanaryTriggerResult(true, run);
         } finally {
             if (!submitted) {
+                if (lock != null) {
+                    try {
+                        lockService.unlock(lock);
+                    } catch (Exception e) {
+                        log.warn("[EVAL-CANARY] failed to release lock after trigger failure: {}",
+                                safeMessage(e));
+                    }
+                }
                 currentRunId = null;
+                currentStartedAt = null;
+                currentTrigger = null;
+                if (runtimeState != null) {
+                    try {
+                        runtimeStore.clear(runtimeState.owner());
+                    } catch (Exception e) {
+                        log.warn("[EVAL-CANARY] failed to clear shared runtime state after trigger "
+                                + "failure: {}", safeMessage(e));
+                    }
+                }
                 running.set(false);
             }
         }
@@ -267,12 +419,16 @@ public class EvalCanaryService {
     // ========== Monitor ==========
 
     private void monitor(String runId, String suiteId, String triggeredBy, String baselineRunId,
-                         Long operatorUserId) {
+                         Long operatorUserId, RedisLockService.LockHandle lock,
+                         CanaryRuntimeState runtimeState) {
+        boolean outcomeRecorded = false;
         try {
             HarnessProperties.Eval.Canary canary = canaryConfig();
             long timeoutMs = Math.max(1L, canary.getTimeoutMs());
             long pollMs = Math.max(1L, canary.getPollIntervalMs());
             long deadline = clock.millis() + timeoutMs;
+            long renewIntervalMs = Math.max(1000L, (timeoutMs + LOCK_MARGIN_MS) / 3);
+            long nextRenewAt = clock.millis() + renewIntervalMs;
             RunDetail detail = null;
             boolean timedOut = false;
             String status;
@@ -286,12 +442,62 @@ public class EvalCanaryService {
                     timedOut = true;
                     break;
                 }
+                if (lock != null && clock.millis() >= nextRenewAt) {
+                    try {
+                        lockService.renew(lock);
+                    } catch (Exception e) {
+                        log.warn("[EVAL-CANARY] lock renew failed runId={}: {}",
+                                runId, safeMessage(e));
+                    }
+                    if (runtimeState != null) {
+                        try {
+                            runtimeStore.renew(runtimeState,
+                                    Duration.ofMillis(timeoutMs + LOCK_MARGIN_MS));
+                        } catch (Exception e) {
+                            log.warn("[EVAL-CANARY] runtime state renew failed runId={}: {}",
+                                    runId, safeMessage(e));
+                        }
+                    }
+                    nextRenewAt = clock.millis() + renewIntervalMs;
+                }
                 try {
                     sleeper.sleep(pollMs);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     timedOut = true;
                     break;
+                }
+            }
+            // Timeout: cancel the run (idempotent: an already-terminal run is returned
+            // unchanged). Cancellation failures are contained so the timeout event/alert
+            // is still recorded and the lock is always released in finally.
+            if (timedOut) {
+                try {
+                    RunSummary cancelResult = evalRunService.cancelRun(runId,
+                            "canary timeout after " + timeoutMs + "ms", null);
+                    if (cancelResult != null) {
+                        log.warn("[EVAL-CANARY] timeout cancelled runId={} suite={} cancelStatus={}",
+                                runId, suiteId, cancelResult.status());
+                        try {
+                            RunDetail refreshed = evalRunService.getRunDetail(runId, baselineRunId);
+                            if (refreshed != null) {
+                                detail = refreshed;
+                                status = detail.run() == null ? status : detail.run().status();
+                            }
+                        } catch (Throwable t) {
+                            log.warn("[EVAL-CANARY] timeout detail refresh failed runId={} type={} "
+                                    + "message={}", runId, t.getClass().getSimpleName(), safeMessage(t));
+                        }
+                    } else {
+                        log.warn("[EVAL-CANARY] timeout cancel returned no summary runId={} suite={}",
+                                runId, suiteId);
+                    }
+                } catch (EvalError.NotFound e) {
+                    log.warn("[EVAL-CANARY] timeout cancel skipped (run not found) runId={}",
+                            runId);
+                } catch (Throwable t) {
+                    log.warn("[EVAL-CANARY] timeout cancel failed runId={} suite={} type={} message={}",
+                            runId, suiteId, t.getClass().getSimpleName(), safeMessage(t));
                 }
             }
             // Baseline policy: only evaluate regression against an explicitly selected
@@ -304,19 +510,40 @@ public class EvalCanaryService {
                     canary.isAlertOnRunError());
             handleOutcome(runId, suiteId, triggeredBy, baselineRunId, evaluated, reasons,
                     timedOut, status, operatorUserId);
+            outcomeRecorded = true;
         } catch (Throwable t) {
             log.error("[EVAL-CANARY] monitor error runId={} suite={} type={} message={}",
                     runId, suiteId, t.getClass().getSimpleName(), safeMessage(t));
-            try {
-                handleOutcome(runId, suiteId, triggeredBy, baselineRunId, null,
-                        List.of(CanaryAlertSupport.REASON_MONITOR_ERROR), false, null,
-                        operatorUserId);
-            } catch (Throwable inner) {
-                log.error("[EVAL-CANARY] failed to record monitor error runId={} type={} message={}",
-                        runId, inner.getClass().getSimpleName(), safeMessage(inner));
+            if (!outcomeRecorded) {
+                try {
+                    handleOutcome(runId, suiteId, triggeredBy, baselineRunId, null,
+                            List.of(CanaryAlertSupport.REASON_MONITOR_ERROR), false, null,
+                            operatorUserId);
+                } catch (Throwable inner) {
+                    log.error("[EVAL-CANARY] failed to record monitor error runId={} type={} message={}",
+                            runId, inner.getClass().getSimpleName(), safeMessage(inner));
+                }
             }
         } finally {
+            if (lock != null) {
+                try {
+                    lockService.unlock(lock);
+                } catch (Throwable t) {
+                    log.warn("[EVAL-CANARY] lock release failed key={} runId={}: {}",
+                            LOCK_KEY, runId, safeMessage(t));
+                }
+            }
+            if (runtimeState != null) {
+                try {
+                    runtimeStore.clear(runtimeState.owner());
+                } catch (Throwable t) {
+                    log.warn("[EVAL-CANARY] runtime state clear failed key={} runId={}: {}",
+                            CanaryRuntimeStore.CURRENT_KEY, runId, safeMessage(t));
+                }
+            }
             currentRunId = null;
+            currentStartedAt = null;
+            currentTrigger = null;
             running.set(false);
         }
     }
@@ -325,6 +552,7 @@ public class EvalCanaryService {
                                String baselineRunId, RunDetail detail, List<String> reasons,
                                boolean timedOut, String runStatus, Long operatorUserId) {
         HarnessProperties.Eval.Canary canary = canaryConfig();
+        recordCanaryOutcome(timedOut, detail, runStatus);
         LocalDateTime now = LocalDateTime.now(clock);
         boolean alertTriggered = reasons != null && !reasons.isEmpty();
         String webhookStatus;
@@ -417,6 +645,30 @@ public class EvalCanaryService {
         return detail.run() == null ? null : detail.run().gatePassed();
     }
 
+    private void recordCanaryOutcome(boolean timedOut, RunDetail detail, String runStatus) {
+        String outcome;
+        if (timedOut) {
+            outcome = "timeout";
+        } else if (detail == null || runStatus == null) {
+            outcome = "error";
+        } else {
+            Boolean gatePassed = extractGatePassed(detail);
+            outcome = RunStatus.COMPLETED.name().equals(runStatus)
+                    && Boolean.TRUE.equals(gatePassed) ? "passed" : "failed";
+        }
+        recordCanary(outcome);
+    }
+
+    private void recordCanary(String outcome) {
+        try {
+            if (observabilityMetrics != null) {
+                observabilityMetrics.recordCanaryRun(outcome);
+            }
+        } catch (Exception ignored) {
+            // metrics must never affect canary execution
+        }
+    }
+
     // ========== Read model ==========
 
     /** Current configuration, running state and recent events for GET /canary/status. */
@@ -432,6 +684,27 @@ public class EvalCanaryService {
             last = recent.isEmpty() ? null : recent.get(0);
         }
         String webhookUrl = canary.getAlertWebhookUrl();
+        CanaryRuntimeState sharedState = null;
+        try {
+            sharedState = runtimeStore.read().orElse(null);
+        } catch (Exception e) {
+            log.warn("[EVAL-CANARY] failed to read shared runtime state: {}", safeMessage(e));
+        }
+        boolean localRunning = running.get();
+        boolean lockHeld = false;
+        try {
+            lockHeld = lockService.isLocked(LOCK_KEY);
+        } catch (Exception ignored) {
+            // status must stay available even when lock backend is temporarily failing
+        }
+        boolean effectiveRunning = sharedState != null || localRunning || lockHeld;
+        String effectiveRunId = sharedState != null ? sharedState.runId() : currentRunId;
+        Instant startedAt = sharedState != null ? sharedState.startedAt() : currentStartedAt;
+        String trigger = sharedState != null ? sharedState.trigger() : currentTrigger;
+        String ownerInstance = sharedState != null ? sharedState.ownerInstance()
+                : (localRunning ? instanceId : null);
+        String runStatus = sharedState != null ? sharedState.status()
+                : (localRunning ? RunStatus.RUNNING.name() : null);
         return new CanaryStatus(
                 canary.isEnabled(),
                 canary.getCron(),
@@ -440,10 +713,14 @@ public class EvalCanaryService {
                 webhookUrl != null && !webhookUrl.isBlank(),
                 canary.getAlertFormat(),
                 canary.getAlertCooldownSeconds(),
-                running.get(),
-                currentRunId,
+                effectiveRunning,
+                effectiveRunId,
                 last == null ? null : toView(last),
-                recent.stream().map(this::toView).toList());
+                recent.stream().map(this::toView).toList(),
+                startedAt,
+                trigger,
+                ownerInstance,
+                runStatus);
     }
 
     /** Recent events newest first; limit clamped to 1..100. */
@@ -507,6 +784,18 @@ public class EvalCanaryService {
 
     private HarnessProperties.Eval.Canary canaryConfig() {
         return properties.getEval().getCanary();
+    }
+
+    /** Local monitor running, or the distributed canary lock held by any instance. */
+    private boolean isRunning() {
+        if (running.get()) {
+            return true;
+        }
+        try {
+            return lockService.isLocked(LOCK_KEY);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static String safeMessage(Throwable e) {

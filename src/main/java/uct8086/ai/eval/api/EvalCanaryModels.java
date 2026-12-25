@@ -50,10 +50,24 @@ public final class EvalCanaryModels {
             boolean running,
             String currentRunId,
             CanaryEventView lastEvent,
-            List<CanaryEventView> recentEvents
+            List<CanaryEventView> recentEvents,
+            Instant currentRunStartedAt,
+            String currentTrigger,
+            String currentOwnerInstance,
+            String currentRunStatus
     ) {
         public CanaryStatus {
             recentEvents = recentEvents == null ? List.of() : List.copyOf(recentEvents);
+        }
+
+        /** Backward-compatible constructor (pre shared runtime state fields). */
+        public CanaryStatus(boolean enabled, String cron, String suiteId, int epochs,
+                            boolean webhookConfigured, String alertFormat,
+                            long alertCooldownSeconds, boolean running, String currentRunId,
+                            CanaryEventView lastEvent, List<CanaryEventView> recentEvents) {
+            this(enabled, cron, suiteId, epochs, webhookConfigured, alertFormat,
+                    alertCooldownSeconds, running, currentRunId, lastEvent, recentEvents,
+                    null, null, null, null);
         }
     }
 }

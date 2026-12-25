@@ -17,4 +17,12 @@ public interface EvalGrader {
     String version();
 
     GraderResult grade(EvalCase caseDef, TrialEvidence evidence);
+
+    /**
+     * Grade with an optional per-run judge model override. Deterministic graders ignore
+     * it; the LLM judge uses it explicitly (when present) instead of configuration.
+     */
+    default GraderResult grade(EvalCase caseDef, TrialEvidence evidence, String judgeModelOverride) {
+        return grade(caseDef, evidence);
+    }
 }

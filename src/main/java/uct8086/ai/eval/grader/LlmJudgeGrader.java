@@ -79,6 +79,11 @@ public class LlmJudgeGrader implements EvalGrader {
 
     @Override
     public GraderResult grade(EvalCase caseDef, TrialEvidence evidence) {
+        return grade(caseDef, evidence, null);
+    }
+
+    @Override
+    public GraderResult grade(EvalCase caseDef, TrialEvidence evidence, String judgeModelOverride) {
         List<String> rubric = caseDef.qualityRubric();
         if (rubric == null || rubric.isEmpty()) {
             return GraderResult.skip(NAME, VERSION, "quality_rubric is empty");
@@ -95,8 +100,12 @@ public class LlmJudgeGrader implements EvalGrader {
         }
         double threshold = caseDef.qualityThreshold() != null
                 ? caseDef.qualityThreshold() : cfg.getJudgePassThreshold();
+        String overrideModel = judgeModelOverride == null || judgeModelOverride.isBlank()
+                ? null : judgeModelOverride.trim();
         String configuredModel = cfg.getJudgeModel();
-        String requestModel = configuredModel == null || configuredModel.isBlank() ? null : configuredModel.trim();
+        String requestModel = overrideModel != null
+                ? overrideModel
+                : (configuredModel == null || configuredModel.isBlank() ? null : configuredModel.trim());
         String userPrompt = buildUserPrompt(caseDef, evidence, rubric, threshold);
         int maxAttempts = 1 + Math.max(0, cfg.getJudgeMaxRetries());
         JudgeClient.JudgeRequest request = new JudgeClient.JudgeRequest(
@@ -114,14 +123,15 @@ public class LlmJudgeGrader implements EvalGrader {
                     continue;
                 }
                 ParsedJudge parsed = parse(response.content(), rubric);
-                return toResult(parsed, response, threshold, attempts, requestModel);
+                return toResult(parsed, response, threshold, attempts, requestModel,
+                        overrideModel != null ? "run-override" : "configured");
             } catch (Exception e) {
                 lastError = e;
                 log.warn("[EVAL-JUDGE] attempt {}/{} failed for case {}: {}",
                         attempt, maxAttempts, caseDef.id(), e.getMessage());
             }
         }
-        return errorResult(lastError, attempts, requestModel, rubric.size());
+        return errorResult(lastError, attempts, requestModel, rubric.size(), overrideModel != null);
     }
 
     private JudgeClient.JudgeResponse callWithTimeout(JudgeClient.JudgeRequest request, long timeoutMs)
@@ -140,13 +150,15 @@ public class LlmJudgeGrader implements EvalGrader {
     }
 
     private GraderResult toResult(ParsedJudge parsed, JudgeClient.JudgeResponse response,
-                                  double threshold, int attempts, String requestModel) {
+                                  double threshold, int attempts, String requestModel,
+                                  String judgeModelSource) {
         String model = resolveModel(response.model(), requestModel);
         TokenUsage usage = TokenUsage.of(response.inputTokens(), response.outputTokens());
         boolean pass = parsed.score >= threshold
                 && parsed.perRubric.stream().allMatch(r -> r.score >= threshold);
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("judgeModel", model);
+        ev.put("judgeModelSource", judgeModelSource);
         ev.put("judgePromptVersion", PROMPT_VERSION);
         ev.put("threshold", threshold);
         ev.put("score", parsed.score);
@@ -176,10 +188,12 @@ public class LlmJudgeGrader implements EvalGrader {
                 usage.cost(), response.inputTokens(), response.outputTokens(), model);
     }
 
-    private GraderResult errorResult(Exception error, int attempts, String requestModel, int rubricCount) {
+    private GraderResult errorResult(Exception error, int attempts, String requestModel,
+                                     int rubricCount, boolean runOverride) {
         String model = resolveModel(null, requestModel);
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("judgeModel", model);
+        ev.put("judgeModelSource", runOverride ? "run-override" : "configured");
         ev.put("judgePromptVersion", PROMPT_VERSION);
         ev.put("attempts", attempts);
         ev.put("errorType", error == null ? "unknown" : error.getClass().getSimpleName());

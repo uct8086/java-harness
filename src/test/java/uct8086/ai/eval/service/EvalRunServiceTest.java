@@ -35,6 +35,7 @@ import uct8086.ai.eval.runner.TrialRunner;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -346,9 +347,10 @@ class EvalRunServiceTest {
             assertThat(detail.metrics().counts().pass()).isEqualTo(1);
             assertThat(detail.metrics().counts().coverage()).isCloseTo(0.25,
                     org.assertj.core.data.Offset.offset(1e-9));
-            // cancelled run can no longer be cancelled again
-            assertThatThrownBy(() -> service.cancelRun(initial.id(), "again", 7L))
-                    .isInstanceOf(EvalError.Conflict.class);
+            // cancel is idempotent: repeating it on a terminal run returns it unchanged
+            RunSummary again = service.cancelRun(initial.id(), "again", 7L);
+            assertThat(again.status()).isEqualTo(RunStatus.CANCELLED.name());
+            assertThat(again.errorMessage()).contains("operator stop");
         }
     }
 
@@ -522,6 +524,44 @@ class EvalRunServiceTest {
         TrialDetail td = service.getTrial(service.listTrials(summary.id(), 10, 0, null, null)
                 .get(0).id());
         assertThat(td.evidence().userId()).isEqualTo(99L);
+    }
+
+    @Test
+    void warnStaleActiveRunsIsReadOnlyAndCountsOldPendingOrRunningRuns() {
+        properties.getEval().setStaleRunWarnSeconds(60);
+        EvalRunService service = syncService(c -> "OK");
+        LocalDateTime old = LocalDateTime.now().minusSeconds(3600);
+        EvalRunEntity staleRunning = new EvalRunEntity();
+        staleRunning.setId("stale-run");
+        staleRunning.setSuiteId("test-suite");
+        staleRunning.setStatus(RunStatus.RUNNING.name());
+        staleRunning.setCreatedAt(old);
+        staleRunning.setStartedAt(old);
+        store.insertRun(staleRunning);
+        EvalRunEntity stalePending = new EvalRunEntity();
+        stalePending.setId("stale-pending");
+        stalePending.setSuiteId("test-suite");
+        stalePending.setStatus(RunStatus.PENDING.name());
+        stalePending.setCreatedAt(old);
+        store.insertRun(stalePending);
+        EvalRunEntity freshRunning = new EvalRunEntity();
+        freshRunning.setId("fresh-running");
+        freshRunning.setSuiteId("test-suite");
+        freshRunning.setStatus(RunStatus.RUNNING.name());
+        freshRunning.setCreatedAt(LocalDateTime.now());
+        freshRunning.setStartedAt(LocalDateTime.now());
+        store.insertRun(freshRunning);
+
+        assertThat(service.warnStaleActiveRuns()).isEqualTo(2);
+        service.warnStaleActiveRunsOnStartup();
+
+        // Read-only: no run status is mutated by the warning scan.
+        assertThat(store.findRun("stale-run").orElseThrow().getStatus())
+                .isEqualTo(RunStatus.RUNNING.name());
+        assertThat(store.findRun("stale-pending").orElseThrow().getStatus())
+                .isEqualTo(RunStatus.PENDING.name());
+        assertThat(store.findRun("fresh-running").orElseThrow().getStatus())
+                .isEqualTo(RunStatus.RUNNING.name());
     }
 
     private EvalRunEntity awaitRun(EvalRunService service, String runId,

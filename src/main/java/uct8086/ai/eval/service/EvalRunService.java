@@ -6,6 +6,8 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.eval.api.EvalApiModels;
@@ -16,6 +18,11 @@ import uct8086.ai.eval.api.EvalApiModels.SuiteDetail;
 import uct8086.ai.eval.api.EvalApiModels.SuiteSummary;
 import uct8086.ai.eval.api.EvalApiModels.TrialDetail;
 import uct8086.ai.eval.api.EvalApiModels.TrialSummary;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentRequest;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentRun;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentSummary;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentVariant;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentView;
 import uct8086.ai.eval.dsl.SuiteRegistry;
 import uct8086.ai.eval.grader.EvalGrader;
 import uct8086.ai.eval.grader.LlmJudgeGrader;
@@ -24,6 +31,7 @@ import uct8086.ai.eval.model.BaselineComparison;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.EvalError;
 import uct8086.ai.eval.model.EvalRunRequest;
+import uct8086.ai.eval.model.EvalRunOverrides;
 import uct8086.ai.eval.model.EvalSuite;
 import uct8086.ai.eval.model.GateConfig;
 import uct8086.ai.eval.model.GateConfigPatch;
@@ -50,6 +58,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -161,6 +170,64 @@ public class EvalRunService {
         }
     }
 
+    /**
+     * Startup warning for potentially orphaned PENDING/RUNNING runs left by a crashed
+     * instance. Read-only and safe in multi-replica deployments (never auto-cancels or
+     * mutates a run that another instance might still be executing). Operators resolve
+     * them via the existing cancel/resume APIs.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void warnStaleActiveRunsOnStartup() {
+        int count = warnStaleActiveRuns();
+        if (count > 0) {
+            log.warn("[EVAL] startup found {} stale PENDING/RUNNING run(s) older than {}s; "
+                            + "inspect GET /api/eval/runs and use cancel/resume if the owning "
+                            + "instance is gone",
+                    count, Math.max(1L, properties.getEval().getStaleRunWarnSeconds()));
+        }
+    }
+
+    /**
+     * Count/log PENDING or RUNNING runs whose last lifecycle timestamp is older than
+     * {@code uct8086.ai.eval.stale-run-warn-seconds}. Never changes run state.
+     */
+    public int warnStaleActiveRuns() {
+        long thresholdSeconds = Math.max(1L, properties.getEval().getStaleRunWarnSeconds());
+        LocalDateTime cutoff = LocalDateTime.now().minusSeconds(thresholdSeconds);
+        List<EvalRunEntity> runs;
+        try {
+            runs = store.listRuns(200, 0);
+        } catch (Exception e) {
+            log.warn("[EVAL] stale-run scan failed (non-blocking): {}", e.getMessage());
+            return 0;
+        }
+        if (runs == null || runs.isEmpty()) {
+            return 0;
+        }
+        List<String> stale = new ArrayList<>();
+        for (EvalRunEntity run : runs) {
+            if (run == null || run.getId() == null) {
+                continue;
+            }
+            String status = run.getStatus();
+            if (!RunStatus.PENDING.name().equals(status)
+                    && !RunStatus.RUNNING.name().equals(status)) {
+                continue;
+            }
+            LocalDateTime stamp = run.getStartedAt() != null
+                    ? run.getStartedAt() : run.getCreatedAt();
+            if (stamp != null && stamp.isBefore(cutoff)) {
+                stale.add(run.getId() + "(" + status + ")");
+            }
+        }
+        if (!stale.isEmpty()) {
+            log.warn("[EVAL] stale active runs detected (older than {}s): count={} ids={}",
+                    thresholdSeconds, stale.size(),
+                    stale.size() <= 20 ? stale : stale.subList(0, 20) + "...");
+        }
+        return stale.size();
+    }
+
     // ========== Suites ==========
 
     public List<SuiteSummary> listSuites() {
@@ -191,6 +258,19 @@ public class EvalRunService {
     // ========== Start run ==========
 
     public RunSummary startRun(EvalRunRequest request, Long createdBy) {
+        PlannedRun plan = planRun(request, createdBy, null, null, null);
+        persistRun(plan);
+        submitRun(plan);
+        return toSummary(store.findRun(plan.run().getId()).orElse(plan.run()));
+    }
+
+    private record PlannedRun(EvalRunEntity run, List<EvalCase> cases, int epochs,
+                              GateConfig gate, Long createdBy, Long evalUserId,
+                              EvalRunOverrides overrides) {
+    }
+
+    private PlannedRun planRun(EvalRunRequest request, Long createdBy, String experimentId,
+                               String experimentName, String forcedVariantName) {
         if (!properties.getEval().isEnabled()) {
             throw new EvalError.Validation("evaluation is disabled (uct8086.ai.eval.enabled=false)");
         }
@@ -228,11 +308,12 @@ public class EvalRunService {
                 throw new EvalError.Validation("baseline run belongs to a different suite");
             }
         }
+        EvalRunOverrides runOverrides = normalizeOverrides(request, forcedVariantName);
         int planned = cases.size() * epochs;
         Instant started = Instant.now();
         Long evalUserId = resolveEvalUserId(createdBy);
         String manifestJson = writeJson(manifestBuilder.build(suite, cases, epochs, planned, gate,
-                createdBy, evalUserId, started, trialRunner.graderDescriptors()));
+                createdBy, evalUserId, started, trialRunner.graderDescriptors(), runOverrides));
 
         EvalRunEntity run = new EvalRunEntity();
         run.setId(UUID.randomUUID().toString());
@@ -255,12 +336,24 @@ public class EvalRunService {
         run.setZeroedCount(0);
         run.setManifestJson(manifestJson);
         run.setBaselineRunId(request.baselineRunId());
+        run.setExperimentId(experimentId);
+        run.setExperimentName(experimentName);
+        run.setVariantName(runOverrides.variantName());
         run.setCreatedBy(createdBy);
         run.setCreatedAt(LocalDateTime.now());
+        return new PlannedRun(run, cases, epochs, gate, createdBy, evalUserId, runOverrides);
+    }
+
+    private void persistRun(PlannedRun plan) {
+        EvalRunEntity run = plan.run();
         store.insertRun(run);
         cancelFlags.put(run.getId(), new AtomicBoolean(false));
-        submitExecution(run.getId(), cases, epochs, gate, createdBy, evalUserId);
-        return toSummary(store.findRun(run.getId()).orElse(run));
+    }
+
+    private void submitRun(PlannedRun plan) {
+        EvalRunEntity run = plan.run();
+        submitExecution(run.getId(), plan.cases(), plan.epochs(), plan.gate(), plan.createdBy(),
+                plan.evalUserId(), plan.overrides());
     }
 
     private Long resolveEvalUserId(Long callerUserId) {
@@ -294,20 +387,117 @@ public class EvalRunService {
         return out;
     }
 
+    // ========== Override validation / normalization (single run + A/B variants) ==========
+
+    private EvalRunOverrides normalizeOverrides(EvalRunRequest request, String forcedVariantName) {
+        if (request == null) {
+            return EvalRunOverrides.empty();
+        }
+        String agentModel = normalizeModelName(request.agentModel(), "agentModel");
+        String judgeModel = normalizeModelName(request.judgeModel(), "judgeModel");
+        Double temperature = normalizeTemperature(request.temperature());
+        String suffix = normalizeSystemPromptSuffix(request.systemPromptSuffix());
+        String promptVariant = normalizeName(request.promptVariant(), "promptVariant", 64);
+        String rawVariant = forcedVariantName != null ? forcedVariantName : request.variantName();
+        String variantName = normalizeName(rawVariant, "variantName", 64);
+        return new EvalRunOverrides(agentModel, judgeModel, temperature, suffix, promptVariant,
+                variantName);
+    }
+
+    private static String normalizeModelName(String value, String field) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if (trimmed.length() > 128) {
+            throw new EvalError.Validation(field + " must be at most 128 characters");
+        }
+        if (containsControlOrWhitespace(trimmed)) {
+            throw new EvalError.Validation(field + " contains invalid characters");
+        }
+        return trimmed;
+    }
+
+    private static Double normalizeTemperature(Double value) {
+        if (value == null) {
+            return null;
+        }
+        if (value.isNaN() || value.isInfinite() || value < 0.0 || value > 2.0) {
+            throw new EvalError.Validation("temperature must be between 0 and 2");
+        }
+        return value;
+    }
+
+    /** Strip dangerous control characters (except newline/tab); whitespace-only becomes null. */
+    static String normalizeSystemPromptSuffix(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String normalized = value.replace("\r\n", "\n").replace('\r', '\n');
+        StringBuilder sb = new StringBuilder(normalized.length());
+        for (int i = 0; i < normalized.length(); i++) {
+            char ch = normalized.charAt(i);
+            if (ch == '\n' || ch == '\t') {
+                sb.append(ch);
+            } else if (ch < 0x20 || (ch >= 0x7f && ch <= 0x9f)) {
+                // drop C0/C1 control characters and DEL
+            } else {
+                sb.append(ch);
+            }
+        }
+        String cleaned = sb.toString().trim();
+        if (cleaned.isEmpty()) {
+            return null;
+        }
+        if (cleaned.length() > 2000) {
+            throw new EvalError.Validation("systemPromptSuffix must be at most 2000 characters");
+        }
+        return cleaned;
+    }
+
+    private static String normalizeName(String value, String field, int maxChars) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if (trimmed.length() > maxChars) {
+            throw new EvalError.Validation(field + " must be at most " + maxChars + " characters");
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch < 0x20 || (ch >= 0x7f && ch <= 0x9f)) {
+                throw new EvalError.Validation(field + " contains invalid control characters");
+            }
+        }
+        return trimmed;
+    }
+
+    private static boolean containsControlOrWhitespace(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch <= 0x20 || (ch >= 0x7f && ch <= 0x9f)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void submitExecution(String runId, List<EvalCase> cases, int epochs,
-                                 GateConfig gate, Long createdBy, Long evalUserId) {
+                                 GateConfig gate, Long createdBy, Long evalUserId,
+                                 EvalRunOverrides overrides) {
         long generation = generationSeq.incrementAndGet();
         runGenerations.put(runId, generation);
         try {
             runExecutor.execute(() -> executeRun(runId, generation, cases, epochs, gate,
-                    createdBy, evalUserId));
+                    createdBy, evalUserId, overrides == null ? EvalRunOverrides.empty() : overrides));
         } catch (RejectedExecutionException e) {
             markFailed(runId, "execution rejected: " + e.getMessage());
         }
     }
 
     private void executeRun(String runId, long generation, List<EvalCase> cases,
-                            int epochs, GateConfig gate, Long createdBy, Long evalUserId) {
+                            int epochs, GateConfig gate, Long createdBy, Long evalUserId,
+                            EvalRunOverrides overrides) {
         if (!activeRuns.add(runId)) {
             log.warn("[EVAL] duplicate execution attempt ignored for run {}", runId);
             return;
@@ -359,7 +549,8 @@ public class EvalRunService {
                 String trialId = existing.map(EvalTrialEntity::getId)
                         .orElse(UUID.randomUUID().toString());
                 TrialRecord record = trialRunner.runTrial(runId, p.caseDef(), p.epoch(),
-                        evalUserId != null ? evalUserId : createdBy, timeoutMs, Instant.now(), trialId);
+                        evalUserId != null ? evalUserId : createdBy, timeoutMs, Instant.now(), trialId,
+                        overrides);
                 EvalTrialEntity entity = toTrialEntity(record);
                 if (existing.isPresent()) {
                     entity.setCreatedAt(existing.get().getCreatedAt() == null
@@ -461,39 +652,313 @@ public class EvalRunService {
         RunManifest manifest = parseManifest(run.getManifestJson());
         RunMetrics metrics = parseMetrics(run.getMetricsJson());
         GateResult gate = parseGate(run.getGateJson());
-        BaselineComparison comparison = null;
-        if (metrics != null) {
-            String effectiveBaselineId = baselineId;
-            if ((effectiveBaselineId == null || effectiveBaselineId.isBlank())
-                    && run.getBaselineRunId() != null && !run.getBaselineRunId().isBlank()) {
-                effectiveBaselineId = run.getBaselineRunId();
+        BaselineComparison comparison = metrics == null ? null
+                : computeBaselineComparison(run, metrics, baselineId);
+        return new RunDetail(summary, manifest, metrics,
+                metrics == null ? List.of() : metrics.slices(), gate, comparison);
+    }
+
+    private BaselineComparison computeBaselineComparison(EvalRunEntity run, RunMetrics metrics,
+                                                        String baselineId) {
+        if (metrics == null) {
+            return null;
+        }
+        String effectiveBaselineId = baselineId;
+        if ((effectiveBaselineId == null || effectiveBaselineId.isBlank())
+                && run.getBaselineRunId() != null && !run.getBaselineRunId().isBlank()) {
+            effectiveBaselineId = run.getBaselineRunId();
+        }
+        if (effectiveBaselineId != null && !effectiveBaselineId.isBlank()) {
+            EvalRunEntity baseline = requireRun(effectiveBaselineId);
+            if (!Objects.equals(baseline.getSuiteId(), run.getSuiteId())) {
+                throw new EvalError.Validation("baseline run belongs to a different suite");
             }
-            if (effectiveBaselineId != null && !effectiveBaselineId.isBlank()) {
-                EvalRunEntity baseline = requireRun(effectiveBaselineId);
-                if (!Objects.equals(baseline.getSuiteId(), run.getSuiteId())) {
-                    throw new EvalError.Validation("baseline run belongs to a different suite");
-                }
-                RunMetrics baselineMetrics = parseMetrics(baseline.getMetricsJson());
-                if (baselineMetrics == null) {
-                    throw new EvalError.Validation("baseline run has no metrics (status="
-                            + baseline.getStatus() + ")");
-                }
-                comparison = BaselineComparator.compare(baseline.getId(), baseline.getSuiteId(),
-                        metrics, baselineMetrics);
-            } else if (properties.getEval().isAutoBaseline() && run.getCreatedAt() != null) {
-                Optional<EvalRunEntity> baseline = store.findLatestCompletedBaseline(
-                        run.getSuiteId(), run.getId(), run.getCreatedAt());
-                if (baseline.isPresent()) {
-                    RunMetrics baselineMetrics = parseMetrics(baseline.get().getMetricsJson());
-                    if (baselineMetrics != null) {
-                        comparison = BaselineComparator.compare(baseline.get().getId(),
-                                baseline.get().getSuiteId(), metrics, baselineMetrics);
-                    }
+            RunMetrics baselineMetrics = parseMetrics(baseline.getMetricsJson());
+            if (baselineMetrics == null) {
+                throw new EvalError.Validation("baseline run has no metrics (status="
+                        + baseline.getStatus() + ")");
+            }
+            return BaselineComparator.compare(baseline.getId(), baseline.getSuiteId(),
+                    metrics, baselineMetrics);
+        }
+        if (properties.getEval().isAutoBaseline() && run.getCreatedAt() != null) {
+            Optional<EvalRunEntity> baseline = store.findLatestCompletedBaseline(
+                    run.getSuiteId(), run.getId(), run.getCreatedAt());
+            if (baseline.isPresent()) {
+                RunMetrics baselineMetrics = parseMetrics(baseline.get().getMetricsJson());
+                if (baselineMetrics != null) {
+                    return BaselineComparator.compare(baseline.get().getId(),
+                            baseline.get().getSuiteId(), metrics, baselineMetrics);
                 }
             }
         }
-        return new RunDetail(summary, manifest, metrics,
-                metrics == null ? List.of() : metrics.slices(), gate, comparison);
+        return null;
+    }
+
+    // ========== A/B experiments ==========
+
+    /**
+     * Create one run per variant sharing an {@code experimentId}/{@code experimentName}.
+     * All variants are validated and planned before any row is inserted so validation
+     * failures are atomic; if a DB insert still fails, previously inserted runs are
+     * marked FAILED and never started. Runs execute asynchronously like single runs.
+     */
+    public ExperimentView startExperiment(ExperimentRequest request, Long createdBy) {
+        if (!properties.getEval().isEnabled()) {
+            throw new EvalError.Validation("evaluation is disabled (uct8086.ai.eval.enabled=false)");
+        }
+        if (request == null || request.suiteId() == null || request.suiteId().isBlank()) {
+            throw new EvalError.Validation("suiteId is required");
+        }
+        String suiteId = request.suiteId().trim();
+        EvalSuite suite = suiteRegistry.require(suiteId);
+        if (!suite.valid()) {
+            throw new EvalError.Validation("suite '" + suite.id() + "' is invalid: "
+                    + String.join("; ", suite.errors()));
+        }
+        int epochs = request.epochs() != null ? request.epochs()
+                : properties.getEval().getDefaultEpochs();
+        int maxEpochs = Math.max(1, properties.getEval().getMaxEpochs());
+        if (epochs < 1 || epochs > maxEpochs) {
+            throw new EvalError.Validation("epochs must be between 1 and " + maxEpochs);
+        }
+        GateConfigPatch overrides = request.gateOverrides() == null
+                ? GateConfigPatch.empty() : request.gateOverrides();
+        try {
+            overrides.validate();
+            suite.gate().validate();
+        } catch (IllegalArgumentException e) {
+            throw new EvalError.Validation(e.getMessage());
+        }
+        if (request.baselineRunId() != null && !request.baselineRunId().isBlank()) {
+            EvalRunEntity baseline = store.findRun(request.baselineRunId())
+                    .orElseThrow(() -> new EvalError.NotFound(
+                            "baseline run not found: " + request.baselineRunId()));
+            if (!Objects.equals(baseline.getSuiteId(), suite.id())) {
+                throw new EvalError.Validation("baseline run belongs to a different suite");
+            }
+        }
+        List<ExperimentVariant> variants = request.variants();
+        if (variants == null || variants.isEmpty() || variants.size() > 8) {
+            throw new EvalError.Validation("variants must contain between 1 and 8 items");
+        }
+        LinkedHashSet<String> seenNames = new LinkedHashSet<>();
+        List<String> normalizedNames = new ArrayList<>();
+        for (ExperimentVariant variant : variants) {
+            if (variant == null) {
+                throw new EvalError.Validation("variant must not be null");
+            }
+            String name = normalizeName(variant.name(), "variant.name", 64);
+            if (name == null) {
+                throw new EvalError.Validation("variant.name is required");
+            }
+            if (!seenNames.add(name.toLowerCase(Locale.ROOT))) {
+                throw new EvalError.Validation("duplicate variant name: " + name);
+            }
+            normalizeModelName(variant.agentModel(), "variant.agentModel");
+            normalizeModelName(variant.judgeModel(), "variant.judgeModel");
+            normalizeTemperature(variant.temperature());
+            normalizeSystemPromptSuffix(variant.systemPromptSuffix());
+            normalizeName(variant.promptVariant(), "variant.promptVariant", 64);
+            normalizedNames.add(name);
+        }
+        String requestedName = normalizeName(request.name(), "name", 200);
+        String experimentId = UUID.randomUUID().toString();
+        String experimentName = requestedName != null
+                ? requestedName
+                : suite.name() + " A/B " + experimentId.substring(0, 8);
+        String experimentNote = request.note();
+        List<PlannedRun> plans = new ArrayList<>();
+        for (int i = 0; i < variants.size(); i++) {
+            ExperimentVariant variant = variants.get(i);
+            String variantName = normalizedNames.get(i);
+            String runName = experimentName + " · " + variantName;
+            if (runName.length() > 200) {
+                runName = runName.substring(0, 200);
+            }
+            String variantNote = variant.note() != null && !variant.note().isBlank()
+                    ? variant.note() : experimentNote;
+            EvalRunRequest runRequest = new EvalRunRequest(suiteId, epochs, runName, variantNote,
+                    request.gateOverrides(), request.baselineRunId(), List.of(),
+                    variant.agentModel(), variant.judgeModel(), variant.temperature(),
+                    variant.systemPromptSuffix(), variant.promptVariant(), variantName);
+            plans.add(planRun(runRequest, createdBy, experimentId, experimentName, variantName));
+        }
+        List<EvalRunEntity> inserted = new ArrayList<>();
+        try {
+            for (PlannedRun plan : plans) {
+                persistRun(plan);
+                inserted.add(plan.run());
+            }
+        } catch (RuntimeException e) {
+            for (EvalRunEntity run : inserted) {
+                markFailed(run.getId(), "experiment creation failed: " + e.getMessage());
+                cancelFlags.remove(run.getId());
+            }
+            throw e;
+        }
+        for (PlannedRun plan : plans) {
+            submitRun(plan);
+        }
+        return getExperiment(experimentId);
+    }
+
+    public ExperimentView getExperiment(String experimentId) {
+        if (experimentId == null || experimentId.isBlank()) {
+            throw new EvalError.Validation("experimentId is required");
+        }
+        List<EvalRunEntity> runs = store.listRunsByExperiment(experimentId.trim());
+        if (runs == null || runs.isEmpty()) {
+            throw new EvalError.NotFound("experiment not found: " + experimentId);
+        }
+        return toExperimentView(runs);
+    }
+
+    public List<ExperimentSummary> listExperiments(String suiteId) {
+        List<EvalRunEntity> rows = store.listExperimentRuns(suiteId);
+        if (rows == null || rows.isEmpty()) {
+            return List.of();
+        }
+        Map<String, List<EvalRunEntity>> byExperiment = new LinkedHashMap<>();
+        for (EvalRunEntity row : rows) {
+            if (row == null || row.getExperimentId() == null
+                    || row.getExperimentId().isBlank()) {
+                continue;
+            }
+            byExperiment.computeIfAbsent(row.getExperimentId(), k -> new ArrayList<>()).add(row);
+        }
+        List<ExperimentSummary> out = new ArrayList<>();
+        for (Map.Entry<String, List<EvalRunEntity>> entry : byExperiment.entrySet()) {
+            List<EvalRunEntity> runs = entry.getValue();
+            EvalRunEntity first = runs.get(0);
+            out.add(new ExperimentSummary(
+                    entry.getKey(),
+                    firstExperimentName(runs),
+                    first.getSuiteId(),
+                    aggregateExperimentStatus(runs),
+                    runs.size(),
+                    earliestCreatedAt(runs)));
+        }
+        return out;
+    }
+
+    private ExperimentView toExperimentView(List<EvalRunEntity> runs) {
+        EvalRunEntity first = runs.get(0);
+        String experimentId = first.getExperimentId();
+        String name = firstExperimentName(runs);
+        String note = null;
+        String baselineRunId = null;
+        for (EvalRunEntity run : runs) {
+            if (note == null && run.getNote() != null && !run.getNote().isBlank()) {
+                note = run.getNote();
+            }
+            if (baselineRunId == null && run.getBaselineRunId() != null
+                    && !run.getBaselineRunId().isBlank()) {
+                baselineRunId = run.getBaselineRunId();
+            }
+        }
+        int epochs = 0;
+        for (EvalRunEntity run : runs) {
+            if (run.getEpochs() != null && run.getEpochs() > epochs) {
+                epochs = run.getEpochs();
+            }
+        }
+        List<ExperimentRun> views = new ArrayList<>();
+        for (EvalRunEntity run : runs) {
+            views.add(toExperimentRun(run));
+        }
+        return new ExperimentView(
+                experimentId,
+                name,
+                first.getSuiteId(),
+                epochs,
+                note,
+                baselineRunId,
+                earliestCreatedAt(runs),
+                aggregateExperimentStatus(runs),
+                views);
+    }
+
+    private ExperimentRun toExperimentRun(EvalRunEntity run) {
+        RunSummary summary = toSummary(run);
+        RunManifest manifest = parseManifest(run.getManifestJson());
+        RunMetrics metrics = parseMetrics(run.getMetricsJson());
+        GateResult gate = parseGate(run.getGateJson());
+        BaselineComparison comparison = null;
+        if (metrics != null) {
+            try {
+                comparison = computeBaselineComparison(run, metrics, null);
+            } catch (RuntimeException e) {
+                log.warn("[EVAL] experiment run {} baseline comparison unavailable: {}",
+                        run.getId(), e.getMessage());
+            }
+        }
+        ExperimentVariant variant = new ExperimentVariant(
+                run.getVariantName(),
+                manifest == null ? null : manifest.agentModel(),
+                manifest == null ? null : manifest.judgeModel(),
+                manifest == null ? null : manifest.temperature(),
+                manifest == null ? null : manifest.systemPromptSuffix(),
+                manifest == null ? null : manifest.promptVariant(),
+                run.getNote());
+        return new ExperimentRun(
+                run.getId(),
+                run.getVariantName(),
+                variant,
+                run.getStatus(),
+                summary,
+                metrics,
+                metrics == null ? List.of() : metrics.slices(),
+                gate,
+                comparison);
+    }
+
+    private static String firstExperimentName(List<EvalRunEntity> runs) {
+        for (EvalRunEntity run : runs) {
+            if (run.getExperimentName() != null && !run.getExperimentName().isBlank()) {
+                return run.getExperimentName();
+            }
+        }
+        return null;
+    }
+
+    private static Instant earliestCreatedAt(List<EvalRunEntity> runs) {
+        Instant earliest = null;
+        for (EvalRunEntity run : runs) {
+            Instant created = toInstant(run.getCreatedAt());
+            if (created != null && (earliest == null || created.isBefore(earliest))) {
+                earliest = created;
+            }
+        }
+        return earliest;
+    }
+
+    private static String aggregateExperimentStatus(List<EvalRunEntity> runs) {
+        boolean anyActive = false;
+        boolean anyCompleted = false;
+        boolean anyFailed = false;
+        for (EvalRunEntity run : runs) {
+            String status = run.getStatus();
+            if (RunStatus.PENDING.name().equals(status)
+                    || RunStatus.RUNNING.name().equals(status)) {
+                anyActive = true;
+            } else if (RunStatus.COMPLETED.name().equals(status)) {
+                anyCompleted = true;
+            } else if (RunStatus.FAILED.name().equals(status)
+                    || RunStatus.CANCELLED.name().equals(status)) {
+                anyFailed = true;
+            }
+        }
+        if (anyActive) {
+            return "RUNNING";
+        }
+        if (anyFailed && anyCompleted) {
+            return "PARTIAL";
+        }
+        if (anyFailed) {
+            return "FAILED";
+        }
+        return "COMPLETED";
     }
 
     public List<TrialSummary> listTrials(String runId, int limit, int offset,
@@ -534,13 +999,21 @@ public class EvalRunService {
 
     // ========== Cancel / Resume / Rescore ==========
 
+    /**
+     * Cancel a PENDING/RUNNING run. Idempotent: cancelling an already terminal run
+     * (COMPLETED/FAILED/CANCELLED) is a no-op that returns its current summary without
+     * throwing, so timeout/retry callers (e.g. the canary monitor) can safely call it
+     * even when the run finished concurrently.
+     */
     public RunSummary cancelRun(String runId, String reason, Long userId) {
         EvalRunEntity run = requireRun(runId);
         synchronized (runLock(runId)) {
             run = requireRun(runId);
             if (!RunStatus.PENDING.name().equals(run.getStatus())
                     && !RunStatus.RUNNING.name().equals(run.getStatus())) {
-                throw new EvalError.Conflict("run cannot be cancelled in status " + run.getStatus());
+                log.info("[EVAL] cancel ignored (already terminal) runId={} status={}",
+                        runId, run.getStatus());
+                return toSummary(run);
             }
             String text = "cancelled by user " + userId
                     + (reason != null && !reason.isBlank() ? ": " + reason.trim() : "");
@@ -617,7 +1090,15 @@ public class EvalRunService {
         }
         Long evalUserId = manifest.evalUserId() != null
                 ? manifest.evalUserId() : resolveEvalUserId(run.getCreatedBy());
-        submitExecution(runId, cases, epochs, gate, run.getCreatedBy(), evalUserId);
+        String resumeModel = manifest.agentModel() == null || manifest.agentModel().isBlank()
+                || "unknown".equals(manifest.agentModel()) ? null : manifest.agentModel();
+        String resumeJudge = manifest.judgeModel() == null || manifest.judgeModel().isBlank()
+                ? null : manifest.judgeModel();
+        EvalRunOverrides resumedOverrides = new EvalRunOverrides(
+                resumeModel, resumeJudge, manifest.temperature(), manifest.systemPromptSuffix(),
+                manifest.promptVariant(), run.getVariantName());
+        submitExecution(runId, cases, epochs, gate, run.getCreatedBy(), evalUserId,
+                resumedOverrides);
         return toSummary(store.findRun(runId).orElse(run));
     }
 
@@ -694,7 +1175,10 @@ public class EvalRunService {
                     manifest.javaVersion(), manifest.os(), trialRunner.graderDescriptors(),
                     manifest.caseIds(), manifest.concurrency(), manifest.trialTimeoutMs(),
                     manifest.maxTurns(), manifest.createdBy(), manifest.evalUserId(),
-                    manifest.startedAt(), Instant.now(), manifest.gate(), snapshot);
+                    manifest.startedAt(), Instant.now(), manifest.gate(), snapshot,
+                    manifest.systemPromptHash(), manifest.toolSchemasHash(),
+                    manifest.promptVariant(), manifest.systemPromptSuffix(),
+                    manifest.systemPromptSuffixHash());
             run.setManifestJson(writeJson(updated));
         }
         applyMetrics(run, metrics, gateResult);
@@ -865,7 +1349,8 @@ public class EvalRunService {
                 counts.coverage(),
                 gate == null ? null : gate.passed(),
                 toInstant(e.getCreatedAt()), toInstant(e.getStartedAt()),
-                toInstant(e.getFinishedAt()));
+                toInstant(e.getFinishedAt()),
+                e.getExperimentId(), e.getExperimentName(), e.getVariantName());
     }
 
     private RunManifest parseManifest(String json) {

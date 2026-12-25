@@ -7,6 +7,7 @@ import uct8086.ai.eval.model.BaselineComparison;
 import uct8086.ai.eval.model.ConfidenceInterval;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.EvalSuite;
+import uct8086.ai.eval.model.GateConfigPatch;
 import uct8086.ai.eval.model.GateResult;
 import uct8086.ai.eval.model.GraderResult;
 import uct8086.ai.eval.model.GraderVerdict;
@@ -156,8 +157,21 @@ public final class EvalApiModels {
             Boolean gatePassed,
             Instant createdAt,
             Instant startedAt,
-            Instant finishedAt
+            Instant finishedAt,
+            String experimentId,
+            String experimentName,
+            String variantName
     ) {
+        /** Backward-compatible constructor (pre A/B experiment fields). */
+        public RunSummary(String id, String suiteId, int suiteVersion, String suiteHash,
+                          String name, String note, String status, int epochs, int plannedTrials,
+                          Long createdBy, String baselineRunId, String errorMessage,
+                          RunCounts counts, Double passAt1, Double coverage, Boolean gatePassed,
+                          Instant createdAt, Instant startedAt, Instant finishedAt) {
+            this(id, suiteId, suiteVersion, suiteHash, name, note, status, epochs, plannedTrials,
+                    createdBy, baselineRunId, errorMessage, counts, passAt1, coverage, gatePassed,
+                    createdAt, startedAt, finishedAt, null, null, null);
+        }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -238,6 +252,83 @@ public final class EvalApiModels {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record CancelRequest(String reason) {
+    }
+
+    // ========== P2 phase A: A/B experiments (multi-variant parallel runs) ==========
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ExperimentVariant(
+            String name,
+            String agentModel,
+            String judgeModel,
+            Double temperature,
+            String systemPromptSuffix,
+            String promptVariant,
+            String note
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ExperimentRequest(
+            String name,
+            String suiteId,
+            Integer epochs,
+            String note,
+            GateConfigPatch gateOverrides,
+            String baselineRunId,
+            List<ExperimentVariant> variants
+    ) {
+        public ExperimentRequest {
+            variants = variants == null ? List.of() : List.copyOf(variants);
+        }
+    }
+
+    /** One variant run inside an A/B experiment (summary + metrics + gate + baseline deltas). */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ExperimentRun(
+            String runId,
+            String variantName,
+            ExperimentVariant variant,
+            String status,
+            RunSummary run,
+            RunMetrics metrics,
+            List<SliceMetrics> slices,
+            GateResult gate,
+            BaselineComparison baselineComparison
+    ) {
+        public ExperimentRun {
+            slices = slices == null ? List.of() : List.copyOf(slices);
+        }
+    }
+
+    /** GET/POST /api/eval/experiments response: experiment metadata + per-variant runs. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ExperimentView(
+            String experimentId,
+            String name,
+            String suiteId,
+            int epochs,
+            String note,
+            String baselineRunId,
+            Instant createdAt,
+            String status,
+            List<ExperimentRun> runs
+    ) {
+        public ExperimentView {
+            runs = runs == null ? List.of() : List.copyOf(runs);
+        }
+    }
+
+    /** GET /api/eval/experiments list item. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ExperimentSummary(
+            String experimentId,
+            String name,
+            String suiteId,
+            String status,
+            int runCount,
+            Instant createdAt
+    ) {
     }
 
     // Re-exported helper record names for documentation/tests.

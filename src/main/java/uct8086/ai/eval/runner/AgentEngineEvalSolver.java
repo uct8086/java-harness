@@ -11,6 +11,7 @@ import uct8086.ai.auth.mapper.UserMapper;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.engine.AgentEngine;
 import uct8086.ai.core.engine.AgentLoopResult;
+import uct8086.ai.core.engine.AgentRunOptions;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.coordinator.AgentScope;
 import uct8086.ai.eval.model.EvalCase;
@@ -113,11 +114,19 @@ public class AgentEngineEvalSolver implements EvalSolver {
             AgentLoopResult result;
             try {
                 TraceContextHolder.start(traceCtx);
-                result = ctx.workspace() != null
-                        ? agentEngine.execute(effectiveUserId, userMessage, sessionId,
-                        additionalContext, AgentScope.MAIN, ctx.workspace())
-                        : agentEngine.execute(effectiveUserId, userMessage, sessionId,
-                        additionalContext);
+                AgentRunOptions runOptions = AgentRunOptions.of(ctx.agentModel(),
+                        ctx.temperature(), ctx.systemPromptSuffix());
+                if (!runOptions.isEmpty()) {
+                    result = agentEngine.execute(effectiveUserId, userMessage, sessionId,
+                            additionalContext, AgentScope.MAIN, ctx.workspace(), 0,
+                            "main", null, runOptions);
+                } else if (ctx.workspace() != null) {
+                    result = agentEngine.execute(effectiveUserId, userMessage, sessionId,
+                            additionalContext, AgentScope.MAIN, ctx.workspace());
+                } else {
+                    result = agentEngine.execute(effectiveUserId, userMessage, sessionId,
+                            additionalContext);
+                }
             } catch (Exception e) {
                 log.warn("[EVAL-SOLVER] turn failed for case {}: {}", caseDef.id(), e.getMessage());
                 TrialEvidence.TurnEvidence failedTurn = new TrialEvidence.TurnEvidence(

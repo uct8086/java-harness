@@ -62,6 +62,33 @@ class InMemoryEvalStore implements EvalStore {
     }
 
     @Override
+    public synchronized List<EvalRunEntity> listRunsByExperiment(String experimentId) {
+        if (experimentId == null || experimentId.isBlank()) {
+            return List.of();
+        }
+        return runs.values().stream()
+                .filter(r -> experimentId.equals(r.getExperimentId()))
+                .map(this::copyRun)
+                .sorted(Comparator.comparing(EvalRunEntity::getCreatedAt,
+                                Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(EvalRunEntity::getId))
+                .toList();
+    }
+
+    @Override
+    public synchronized List<EvalRunEntity> listExperimentRuns(String suiteId) {
+        String suiteFilter = suiteId == null || suiteId.isBlank() ? null : suiteId.trim();
+        return runs.values().stream()
+                .filter(r -> r.getExperimentId() != null && !r.getExperimentId().isBlank())
+                .filter(r -> suiteFilter == null || suiteFilter.equals(r.getSuiteId()))
+                .map(this::copyRun)
+                .sorted(Comparator.comparing(EvalRunEntity::getCreatedAt,
+                                Comparator.nullsLast(Comparator.naturalOrder())).reversed()
+                        .thenComparing(EvalRunEntity::getId, Comparator.reverseOrder()))
+                .toList();
+    }
+
+    @Override
     public synchronized void insertTrial(EvalTrialEntity trial) {
         String key = trial.getRunId() + "|" + trial.getCaseId() + "|" + trial.getEpoch();
         if (trialKeys.containsKey(key)) {
@@ -95,6 +122,26 @@ class InMemoryEvalStore implements EvalStore {
                 .map(this::copyTrial)
                 .sorted(Comparator.comparing(EvalTrialEntity::getCaseId)
                         .thenComparing(EvalTrialEntity::getEpoch))
+                .toList();
+    }
+
+    @Override
+    public synchronized List<EvalTrialEntity> listTrialsBySuiteId(String suiteId) {
+        if (suiteId == null || suiteId.isBlank()) {
+            return List.of();
+        }
+        return trials.values().stream()
+                .filter(t -> {
+                    EvalRunEntity run = runs.get(t.getRunId());
+                    return run != null && suiteId.equals(run.getSuiteId());
+                })
+                .map(this::copyTrial)
+                .sorted(Comparator.comparing(EvalTrialEntity::getRunId,
+                                Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(EvalTrialEntity::getCaseId,
+                                Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(EvalTrialEntity::getEpoch,
+                                Comparator.nullsLast(Comparator.naturalOrder())))
                 .toList();
     }
 
@@ -133,6 +180,9 @@ class InMemoryEvalStore implements EvalStore {
         c.setGateJson(e.getGateJson());
         c.setManifestJson(e.getManifestJson());
         c.setBaselineRunId(e.getBaselineRunId());
+        c.setExperimentId(e.getExperimentId());
+        c.setExperimentName(e.getExperimentName());
+        c.setVariantName(e.getVariantName());
         c.setCreatedBy(e.getCreatedBy());
         c.setErrorMessage(e.getErrorMessage());
         c.setStartedAt(e.getStartedAt());

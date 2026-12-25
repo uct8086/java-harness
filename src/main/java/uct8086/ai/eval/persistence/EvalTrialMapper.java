@@ -25,4 +25,12 @@ public interface EvalTrialMapper extends BaseMapper<EvalTrialEntity> {
     EvalTrialEntity findByKey(@Param("runId") String runId,
                               @Param("caseId") String caseId,
                               @Param("epoch") int epoch);
+
+    @Select("""
+            SELECT t.* FROM eval_trial t
+            JOIN eval_run r ON r.id = t.run_id
+            WHERE r.suite_id = #{suiteId}
+            ORDER BY t.run_id ASC, t.case_id ASC, t.epoch ASC
+            """)
+    List<EvalTrialEntity> findBySuiteId(@Param("suiteId") String suiteId);
 }

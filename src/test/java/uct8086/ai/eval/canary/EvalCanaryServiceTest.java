@@ -1,10 +1,12 @@
 package uct8086.ai.eval.canary;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.core.lock.RedisLockService;
 import uct8086.ai.eval.EvalTestSupport;
 import uct8086.ai.eval.api.EvalApiModels.RunDetail;
 import uct8086.ai.eval.api.EvalApiModels.RunSummary;
@@ -19,6 +21,7 @@ import uct8086.ai.eval.persistence.EvalCanaryEventEntity;
 import uct8086.ai.eval.service.EvalAccessService;
 import uct8086.ai.eval.service.EvalCanaryEventService;
 import uct8086.ai.eval.service.EvalRunService;
+import uct8086.ai.metrics.HarnessObservabilityMetrics;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -32,6 +35,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -39,6 +43,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -186,6 +191,46 @@ class EvalCanaryServiceTest {
         verify(runService, never()).listRuns(anyInt(), anyInt());
         verify(eventService, never()).save(any());
         assertThat(service.status().running()).isFalse();
+    }
+
+    @Test
+    void canaryOutcomeMetricsRecordPassFailErrorAndLocked() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        HarnessObservabilityMetrics metrics = new HarnessObservabilityMetrics(registry);
+        service.setObservabilityMetrics(metrics);
+
+        // validation error
+        properties.getEval().getCanary().setSuiteId("missing-suite");
+        when(suiteRegistry.find("missing-suite")).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> service.trigger("MANUAL", 7L))
+                .isInstanceOf(EvalError.Validation.class);
+        assertThat(registry.get("uct8086.eval.canary.runs")
+                .tag("outcome", "error").counter().count()).isEqualTo(1.0);
+
+        // passed
+        properties.getEval().getCanary().setSuiteId("smoke-compliance");
+        stubSingleRun("run-pass", CanaryTestSupport.passDetail("run-pass"));
+        service.scheduledTick();
+        assertThat(registry.get("uct8086.eval.canary.runs")
+                .tag("outcome", "passed").counter().count()).isEqualTo(1.0);
+
+        // failed (gate failure)
+        stubSingleRun("run-fail", CanaryTestSupport.gateFailDetail("run-fail", "min_coverage"));
+        service.scheduledTick();
+        assertThat(registry.get("uct8086.eval.canary.runs")
+                .tag("outcome", "failed").counter().count()).isEqualTo(1.0);
+
+        // locked: another canary is still being monitored (non-executing executor)
+        EvalCanaryService busy = new EvalCanaryService(properties, runService, suiteRegistry,
+                accessService, eventService, notifier, mapper, clock, runnable -> { },
+                millis -> { });
+        busy.setObservabilityMetrics(metrics);
+        stubSingleRun("run-busy", CanaryTestSupport.passDetail("run-busy"));
+        assertThat(busy.trigger("MANUAL", 7L).accepted()).isTrue();
+        assertThatThrownBy(() -> busy.trigger("MANUAL", 7L))
+                .isInstanceOf(EvalError.Conflict.class);
+        assertThat(registry.get("uct8086.eval.canary.runs")
+                .tag("outcome", "locked").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -387,6 +432,123 @@ class EvalCanaryServiceTest {
         // timeout 5000 / poll 1000 => 6 polls (first + 5 sleeps)
         verify(runService, times(6)).getRunDetail("run-1", null);
         assertThat(service.status().running()).isFalse();
+    }
+
+    // ========== P1 phase A: distributed lock / timeout cancellation ==========
+
+    @Test
+    void distributedLockAllowsOnlyOneInstanceToTriggerCanary() {
+        RedisLockService sharedLock = new RedisLockService((StringRedisTemplate) null);
+        List<Runnable> tasksA = new ArrayList<>();
+        List<Runnable> tasksB = new ArrayList<>();
+        EvalCanaryService instanceA = new EvalCanaryService(properties, runService,
+                suiteRegistry, accessService, eventService, notifier, mapper, sharedLock,
+                clock, tasksA::add, millis -> clock.advance(Duration.ofMillis(millis)));
+        EvalCanaryService instanceB = new EvalCanaryService(properties, runService,
+                suiteRegistry, accessService, eventService, notifier, mapper, sharedLock,
+                clock, tasksB::add, millis -> clock.advance(Duration.ofMillis(millis)));
+        when(runService.startRun(any(EvalRunRequest.class), eq(42L)))
+                .thenReturn(runningSummary("run-1"), runningSummary("run-2"));
+        when(runService.getRunDetail("run-1", null))
+                .thenReturn(CanaryTestSupport.passDetail("run-1"));
+        when(runService.getRunDetail("run-2", null))
+                .thenReturn(CanaryTestSupport.passDetail("run-2"));
+
+        CanaryTriggerResult first = instanceA.trigger("MANUAL", 7L);
+        assertThat(first.accepted()).isTrue();
+        assertThat(sharedLock.isLocked(EvalCanaryService.LOCK_KEY)).isTrue();
+        assertThat(instanceA.status().running()).isTrue();
+        // Another instance observes the shared lock: 409 conflict, no second run.
+        assertThat(instanceB.status().running()).isTrue();
+        assertThatThrownBy(() -> instanceB.trigger("MANUAL", 7L))
+                .isInstanceOf(EvalError.Conflict.class)
+                .hasMessageContaining("Canary");
+        verify(runService, times(1)).startRun(any(), eq(42L));
+        assertThat(tasksA).hasSize(1);
+        assertThat(tasksB).isEmpty();
+
+        tasksA.remove(0).run();
+        assertThat(sharedLock.isLocked(EvalCanaryService.LOCK_KEY)).isFalse();
+        assertThat(instanceA.status().running()).isFalse();
+
+        CanaryTriggerResult second = instanceB.trigger("SCHEDULE", null);
+        assertThat(second.accepted()).isTrue();
+        tasksB.remove(0).run();
+        verify(runService, times(2)).startRun(any(), eq(42L));
+        assertThat(savedEvents).hasSize(2);
+    }
+
+    @Test
+    void timeoutCancelsRunIdempotentlyAndRecordsTimeoutAndCancelledReasons() {
+        RedisLockService sharedLock = new RedisLockService((StringRedisTemplate) null);
+        EvalCanaryService lockedService = new EvalCanaryService(properties, runService,
+                suiteRegistry, accessService, eventService, notifier, mapper, sharedLock,
+                clock, Runnable::run, millis -> clock.advance(Duration.ofMillis(millis)));
+        RunDetail running = CanaryTestSupport.statusDetail("run-1", "RUNNING");
+        RunDetail cancelled = CanaryTestSupport.statusDetail("run-1", "CANCELLED");
+        when(runService.startRun(any(EvalRunRequest.class), eq(42L)))
+                .thenReturn(runningSummary("run-1"));
+        AtomicInteger detailCalls = new AtomicInteger();
+        when(runService.getRunDetail("run-1", null)).thenAnswer(inv ->
+                detailCalls.getAndIncrement() < 6 ? running : cancelled);
+        when(runService.cancelRun(eq("run-1"), anyString(), isNull()))
+                .thenReturn(CanaryTestSupport.summary("run-1", "smoke-compliance",
+                        "[CANARY] run", "CANCELLED", null, null, null, null));
+
+        CanaryTriggerResult result = lockedService.trigger("MANUAL", 7L);
+
+        assertThat(result.accepted()).isTrue();
+        ArgumentCaptor<String> reasonCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runService).cancelRun(eq("run-1"), reasonCaptor.capture(), isNull());
+        assertThat(reasonCaptor.getValue()).contains("timeout");
+        assertThat(savedEvents).hasSize(1);
+        EvalCanaryEventEntity event = savedEvents.get(0);
+        assertThat(event.getAlertTriggered()).isTrue();
+        assertThat(event.getAlertReasonsJson()).contains("canary_timeout")
+                .contains("run_CANCELLED");
+        assertThat(sharedLock.isLocked(EvalCanaryService.LOCK_KEY)).isFalse();
+        assertThat(lockedService.status().running()).isFalse();
+    }
+
+    @Test
+    void timeoutCancelExceptionIsContainedAndLockIsReleased() {
+        RedisLockService sharedLock = new RedisLockService((StringRedisTemplate) null);
+        EvalCanaryService lockedService = new EvalCanaryService(properties, runService,
+                suiteRegistry, accessService, eventService, notifier, mapper, sharedLock,
+                clock, Runnable::run, millis -> clock.advance(Duration.ofMillis(millis)));
+        stubSingleRun("run-1", CanaryTestSupport.statusDetail("run-1", "RUNNING"));
+        when(runService.cancelRun(eq("run-1"), anyString(), isNull()))
+                .thenThrow(new RuntimeException("cancel db down"));
+
+        CanaryTriggerResult result = lockedService.trigger("SCHEDULE", null);
+
+        assertThat(result.accepted()).isTrue();
+        assertThat(savedEvents).hasSize(1);
+        EvalCanaryEventEntity event = savedEvents.get(0);
+        assertThat(event.getAlertReasonsJson()).isEqualTo("[\"canary_timeout\"]");
+        assertThat(event.getWebhookStatus()).isEqualTo("SENT");
+        assertThat(sharedLock.isLocked(EvalCanaryService.LOCK_KEY)).isFalse();
+        assertThat(lockedService.status().running()).isFalse();
+        assertThat(lockedService.status().currentRunId()).isNull();
+    }
+
+    @Test
+    void lockIsReleasedWhenValidationFails() {
+        RedisLockService sharedLock = new RedisLockService((StringRedisTemplate) null);
+        EvalCanaryService lockedService = new EvalCanaryService(properties, runService,
+                suiteRegistry, accessService, eventService, notifier, mapper, sharedLock,
+                clock, Runnable::run, millis -> clock.advance(Duration.ofMillis(millis)));
+        when(accessService.resolveEvalUserId(null)).thenReturn(null);
+
+        assertThatThrownBy(() -> lockedService.trigger("MANUAL", 7L))
+                .isInstanceOf(EvalError.Validation.class);
+
+        assertThat(sharedLock.isLocked(EvalCanaryService.LOCK_KEY)).isFalse();
+        assertThat(lockedService.status().running()).isFalse();
+        // A subsequent valid trigger can acquire the lock again.
+        when(accessService.resolveEvalUserId(null)).thenReturn(42L);
+        stubSingleRun("run-1", CanaryTestSupport.passDetail("run-1"));
+        assertThat(lockedService.trigger("MANUAL", 7L).accepted()).isTrue();
     }
 
     // ========== cooldown ==========

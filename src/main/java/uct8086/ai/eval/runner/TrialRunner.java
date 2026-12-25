@@ -8,6 +8,7 @@ import uct8086.ai.eval.grader.EvalGrader;
 import uct8086.ai.eval.grader.TrialScorer;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.EvalFixture;
+import uct8086.ai.eval.model.EvalRunOverrides;
 import uct8086.ai.eval.model.FixtureEvidence;
 import uct8086.ai.eval.model.GraderResult;
 import uct8086.ai.eval.model.OutcomeEvidence;
@@ -95,6 +96,15 @@ public class TrialRunner {
 
     public TrialRecord runTrial(String runId, EvalCase caseDef, int epoch, Long userId,
                                 long timeoutMs, Instant createdAt, String trialId) {
+        return runTrial(runId, caseDef, epoch, userId, timeoutMs, createdAt, trialId,
+                EvalRunOverrides.empty());
+    }
+
+    public TrialRecord runTrial(String runId, EvalCase caseDef, int epoch, Long userId,
+                                long timeoutMs, Instant createdAt, String trialId,
+                                EvalRunOverrides overrides) {
+        EvalRunOverrides effectiveOverrides = overrides == null
+                ? EvalRunOverrides.empty() : overrides;
         Instant startedAt = Instant.now();
         Long effectiveUserId = accessService != null
                 ? accessService.resolveEvalUserId(userId) : userId;
@@ -136,7 +146,9 @@ public class TrialRunner {
                         elapsedMs(startNanos));
             } else {
                 TrialContext ctx = new TrialContext(runId, caseDef.id(), epoch, effectiveUserId,
-                        (int) Math.min(Integer.MAX_VALUE, Math.max(1, timeoutMs)), sink, workspace);
+                        (int) Math.min(Integer.MAX_VALUE, Math.max(1, timeoutMs)), sink, workspace,
+                        effectiveOverrides.agentModel(), effectiveOverrides.temperature(),
+                        effectiveOverrides.systemPromptSuffix(), effectiveOverrides.judgeModel());
                 execution = executeSolver(caseDef, ctx, timeoutMs, sink, startNanos);
                 if (outcomeCollector != null && caseDef.assertions().hasOutcomeRules()) {
                     try {
@@ -236,7 +248,7 @@ public class TrialRunner {
         } else {
             for (EvalGrader grader : graders) {
                 try {
-                    scores.add(grader.grade(caseDef, evidence));
+                    scores.add(grader.grade(caseDef, evidence, effectiveOverrides.judgeModel()));
                 } catch (Exception e) {
                     scores.add(GraderResult.error(grader.name(), grader.version(), true,
                             "grader threw exception: " + e.getMessage(),

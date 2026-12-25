@@ -56,6 +56,22 @@ public class MyBatisEvalStore implements EvalStore {
     }
 
     @Override
+    public List<EvalRunEntity> listRunsByExperiment(String experimentId) {
+        if (experimentId == null || experimentId.isBlank()) {
+            return List.of();
+        }
+        List<EvalRunEntity> rows = runMapper.findByExperimentId(experimentId);
+        return rows == null ? List.of() : rows;
+    }
+
+    @Override
+    public List<EvalRunEntity> listExperimentRuns(String suiteId) {
+        List<EvalRunEntity> rows = runMapper.findExperimentRuns(
+                suiteId == null || suiteId.isBlank() ? null : suiteId.trim());
+        return rows == null ? List.of() : rows;
+    }
+
+    @Override
     public void insertTrial(EvalTrialEntity trial) {
         trialMapper.insert(trial);
     }
@@ -78,6 +94,15 @@ public class MyBatisEvalStore implements EvalStore {
     @Override
     public List<EvalTrialEntity> listTrials(String runId) {
         List<EvalTrialEntity> rows = trialMapper.findByRunId(runId);
+        return rows == null ? List.of() : rows;
+    }
+
+    @Override
+    public List<EvalTrialEntity> listTrialsBySuiteId(String suiteId) {
+        if (suiteId == null || suiteId.isBlank()) {
+            return List.of();
+        }
+        List<EvalTrialEntity> rows = trialMapper.findBySuiteId(suiteId.trim());
         return rows == null ? List.of() : rows;
     }
 

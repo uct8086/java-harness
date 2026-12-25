@@ -30,4 +30,23 @@ public interface EvalRunMapper extends BaseMapper<EvalRunEntity> {
     EvalRunEntity findLatestCompletedBaseline(@Param("suiteId") String suiteId,
                                               @Param("excludeRunId") String excludeRunId,
                                               @Param("createdAt") LocalDateTime createdAt);
+
+    @Select("""
+            SELECT * FROM eval_run
+            WHERE experiment_id = #{experimentId}
+            ORDER BY created_at ASC, id ASC
+            """)
+    List<EvalRunEntity> findByExperimentId(@Param("experimentId") String experimentId);
+
+    @Select("""
+            <script>
+            SELECT * FROM eval_run
+            WHERE experiment_id IS NOT NULL
+            <if test="suiteId != null and suiteId != ''">
+              AND suite_id = #{suiteId}
+            </if>
+            ORDER BY created_at DESC, id DESC
+            </script>
+            """)
+    List<EvalRunEntity> findExperimentRuns(@Param("suiteId") String suiteId);
 }

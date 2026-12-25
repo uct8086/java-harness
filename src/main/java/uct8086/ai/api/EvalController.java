@@ -19,6 +19,9 @@ import uct8086.ai.eval.api.EvalApiModels.CustomCaseView;
 import uct8086.ai.eval.api.EvalApiModels.DeleteCaseResponse;
 import uct8086.ai.eval.api.EvalApiModels.EvalCaseDraft;
 import uct8086.ai.eval.api.EvalApiModels.EvalCaseDraftRequest;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentRequest;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentSummary;
+import uct8086.ai.eval.api.EvalApiModels.ExperimentView;
 import uct8086.ai.eval.api.EvalApiModels.RunDetail;
 import uct8086.ai.eval.api.EvalApiModels.RunSummary;
 import uct8086.ai.eval.api.EvalApiModels.SaveCustomCaseRequest;
@@ -26,10 +29,15 @@ import uct8086.ai.eval.api.EvalApiModels.SuiteDetail;
 import uct8086.ai.eval.api.EvalApiModels.SuiteSummary;
 import uct8086.ai.eval.api.EvalApiModels.TrialDetail;
 import uct8086.ai.eval.api.EvalApiModels.TrialSummary;
+import uct8086.ai.eval.api.EvalJudgeReviewModels.CalibrationReport;
+import uct8086.ai.eval.api.EvalJudgeReviewModels.DeleteJudgeReviewResponse;
+import uct8086.ai.eval.api.EvalJudgeReviewModels.JudgeReviewRequest;
+import uct8086.ai.eval.api.EvalJudgeReviewModels.JudgeReviewView;
 import uct8086.ai.eval.model.EvalError;
 import uct8086.ai.eval.model.EvalRunRequest;
 import uct8086.ai.eval.service.EvalCaseDraftService;
 import uct8086.ai.eval.service.EvalCustomCaseService;
+import uct8086.ai.eval.service.EvalJudgeReviewService;
 import uct8086.ai.eval.service.EvalRunService;
 
 import java.util.List;
@@ -46,19 +54,29 @@ public class EvalController {
     private final EvalRunService evalRunService;
     private final EvalCaseDraftService evalCaseDraftService;
     private final EvalCustomCaseService evalCustomCaseService;
+    private final EvalJudgeReviewService evalJudgeReviewService;
 
     /** Backward-compatible constructor for standalone tests that only cover run endpoints. */
     public EvalController(EvalRunService evalRunService) {
-        this(evalRunService, null, null);
+        this(evalRunService, null, null, null);
+    }
+
+    /** Backward-compatible constructor (pre P2 phase B judge review endpoints). */
+    public EvalController(EvalRunService evalRunService,
+                          EvalCaseDraftService evalCaseDraftService,
+                          EvalCustomCaseService evalCustomCaseService) {
+        this(evalRunService, evalCaseDraftService, evalCustomCaseService, null);
     }
 
     @Autowired
     public EvalController(EvalRunService evalRunService,
                           EvalCaseDraftService evalCaseDraftService,
-                          EvalCustomCaseService evalCustomCaseService) {
+                          EvalCustomCaseService evalCustomCaseService,
+                          EvalJudgeReviewService evalJudgeReviewService) {
         this.evalRunService = evalRunService;
         this.evalCaseDraftService = evalCaseDraftService;
         this.evalCustomCaseService = evalCustomCaseService;
+        this.evalJudgeReviewService = evalJudgeReviewService;
     }
 
     @GetMapping("/suites")
@@ -120,6 +138,27 @@ public class EvalController {
     public RunSummary resume(@PathVariable String id) {
         Long userId = CurrentUser.requireId();
         return evalRunService.resumeRun(id, userId);
+    }
+
+    // ========== P2-A: A/B experiments ==========
+
+    @PostMapping("/experiments")
+    public ResponseEntity<ExperimentView> startExperiment(
+            @RequestBody(required = false) ExperimentRequest request) {
+        Long userId = CurrentUser.requireId();
+        ExperimentView view = evalRunService.startExperiment(request, userId);
+        return ResponseEntity.status(HttpStatus.CREATED).body(view);
+    }
+
+    @GetMapping("/experiments")
+    public List<ExperimentSummary> listExperiments(
+            @RequestParam(required = false) String suiteId) {
+        return evalRunService.listExperiments(suiteId);
+    }
+
+    @GetMapping("/experiments/{experimentId}")
+    public ExperimentView getExperiment(@PathVariable String experimentId) {
+        return evalRunService.getExperiment(experimentId);
     }
 
     // ========== B1: draft generation & custom case persistence ==========
@@ -193,6 +232,46 @@ public class EvalController {
     private void requireCustomCaseService() {
         if (evalCustomCaseService == null) {
             throw new IllegalStateException("eval custom case service unavailable");
+        }
+    }
+
+    // ========== P2 phase B: LLM judge human review + calibration ==========
+
+    @PostMapping("/trials/{trialId}/judge-review")
+    public JudgeReviewView saveJudgeReview(@PathVariable String trialId,
+                                           @RequestBody(required = false) JudgeReviewRequest body) {
+        requireJudgeReviewService();
+        Long userId = CurrentUser.requireId();
+        AuthUserPrincipal principal = CurrentUser.principal();
+        String username = principal == null ? null : principal.username();
+        return evalJudgeReviewService.saveReview(trialId, body, userId, username);
+    }
+
+    @GetMapping("/trials/{trialId}/judge-review")
+    public JudgeReviewView getJudgeReview(@PathVariable String trialId) {
+        requireJudgeReviewService();
+        return evalJudgeReviewService.getReview(trialId);
+    }
+
+    @DeleteMapping("/trials/{trialId}/judge-review")
+    public DeleteJudgeReviewResponse deleteJudgeReview(@PathVariable String trialId) {
+        requireJudgeReviewService();
+        Long userId = CurrentUser.requireId();
+        AuthUserPrincipal principal = CurrentUser.principal();
+        String username = principal == null ? null : principal.username();
+        return evalJudgeReviewService.deleteReview(trialId, userId, username);
+    }
+
+    @GetMapping("/calibration")
+    public CalibrationReport getCalibration(@RequestParam(required = false) String suiteId,
+                                            @RequestParam(required = false) String runId) {
+        requireJudgeReviewService();
+        return evalJudgeReviewService.calibration(suiteId, runId);
+    }
+
+    private void requireJudgeReviewService() {
+        if (evalJudgeReviewService == null) {
+            throw new IllegalStateException("eval judge review service unavailable");
         }
     }
 }

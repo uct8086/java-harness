@@ -79,6 +79,15 @@ public class EvalRunEntity {
     @TableField("baseline_run_id")
     private String baselineRunId;
 
+    @TableField("experiment_id")
+    private String experimentId;
+
+    @TableField("experiment_name")
+    private String experimentName;
+
+    @TableField("variant_name")
+    private String variantName;
+
     @TableField("created_by")
     private Long createdBy;
 
