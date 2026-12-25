@@ -16,14 +16,14 @@ UCT8086-AI（Open Agent Harness）是一个用 Java 技术栈实现的 AI Agent 
 | **Permission System** | 四级安全模式（DEFAULT / AUTO / PLAN_MODE / READ_ONLY），路径级规则控制，危险命令拦截 |
 | **Hook System** | PreToolUse / PostToolUse 生命周期钩子，支持阻止执行或修改结果 |
 | **Skill System** | 系统技能（代码目录 Markdown）+ 用户技能（MySQL `harness_skill` 表） |
-| **Memory System** | 跨会话记忆，**MySQL 持久化 + 系统自动总结 + pgvector 相关检索** |
+| **Memory System** | 跨会话记忆，**MySQL 持久化 + 系统自动总结（现有记忆上下文 + ADD/UPDATE/MERGE/SUPERSEDE/SKIP 操作语义 + profileSummary 用户档案聚合）+ pgvector 相关检索/语义去重/维护合并** |
 | **Session Management** | 会话创建、恢复、历史记录（Redis ZSET + meta 缓存），消息缓存限 100 条 |
 | **Cost Tracking** | Token 用量与成本追踪（MySQL `cost_usage` 明细），**按用户配额熔断** |
 | **Multi-Agent Coordination** | LLM 驱动的动态 Agent 编排：`agent`/`send_message`/`task_stop` 三原语 + LOCAL/COORDINATOR/SWARM 拓扑约束 + Redis Stream 分布式派发 |
 | **RAG Knowledge Base** | 基于 pgvector + Ollama 的语义检索，与记忆按 userId/type 隔离 |
-| **MCP Client** | Model Context Protocol 客户端集成（Streamable HTTP，超时 + 自动连接） |
+| **MCP Client** | Model Context Protocol 客户端集成（Streamable HTTP，超时 + 自动连接；服务器配置持久化 MySQL `harness_mcp_server`） |
 | **Metrics** | Actuator + Prometheus 指标（请求、Token、耗时） |
-| **Agent Evaluation** | 原生 Java 评测后端：YAML Suite/Case、Trial Runner（独立 session/epochs/超时/取消/续跑）、四类证据、确定性 Grader + 可选 LLM Judge、离线重评、pass@1/pass@k/pass^k/Wilson/bootstrap、切片、门禁与基线对比（`/api/eval/*`；V1 不含 Outcome/环境隔离） |
+| **Agent Evaluation** | 原生 Java 评测后端 + Web 评测工作台：YAML Suite/Case、Trial Runner（独立 session/epochs/超时/取消/续跑）、四类证据、确定性 Grader + 可选 LLM Judge、离线重评、pass@1/pass@k/pass^k/Wilson/bootstrap、切片、门禁与基线对比（`/api/eval/*`）；评测专用用户 `mofete` + `/api/eval/**` 权限隔离、fixture 自包含 seed/清理、每 trial workspace 沙箱 + Outcome 文件/只读 DB 终态断言（P1 部分；写库副作用/完整 DB 重置/容器隔离仍不支持）；B1 生产失败回灌：trial/trace/session 脱敏草稿（`EvalRedactor`）+ 人工确认保存自定义 Case 到 MySQL `eval_custom_case` + `SuiteRegistry` 动态合并（可运行/rescore/列表）；B2 定时/手动 synthetic Canary + Webhook 告警（json/slack、冷却、`eval_canary_event`、`/api/eval/canary/*`）+ CI/发布门禁（`scripts/eval-gate.sh` / `scripts/eval-gate.ps1`、GitHub Actions workflow、`deploy --eval-gate`）；C 阶段 `/eval` 前端工作台仅 `mofete` 等允许名单用户可见（路由/导航守卫、回灌草稿弹窗、自定义 Case 删除、Canary 弹窗、指标 hover 解释） |
 | **REST API** | 全功能 HTTP API，暴露所有子系统 |
 
 ## 技术栈
@@ -52,12 +52,12 @@ uct8086-ai/
 ├── persistence/              # 持久化：会话/消息 Entity + Mapper（MyBatis-Plus）
 ├── core/                     # 核心模块：Agent 引擎、工具、权限、Hook、会话、成本、Prompt
 ├── skills/                   # 技能模块：系统技能加载 + 用户技能（MySQL）
-├── memory/                   # 记忆模块：MySQL 存储 + 向量检索 + 自动总结
+├── memory/                   # 记忆模块：MySQL 存储 + 向量检索 + 语义去重 + 自动总结/档案聚合/维护合并
 ├── tasks/                    # 任务模块：Redis Stream 分布式任务
 ├── coordinator/              # 协调模块：多 Agent 协作
 ├── mcp/                      # MCP 模块：Model Context Protocol 客户端
 ├── metrics/                  # 指标：ChatMetrics（Actuator/Prometheus）
-├── eval/                     # Agent 评测：model/dsl/grader/runner/stats/service/api（YAML 套件在 resources/eval/suites）
+├── eval/                     # Agent 评测：model/dsl/grader/runner/stats/service/canary/api（YAML 套件在 resources/eval/suites）
 ├── config/                   # 配置：RedisConfig、PgVectorConfig 等
 ├── api/                      # REST API：HarnessController、全局异常处理
 └── web/                      # 前端模块：Vue 3 + Vite Web UI
@@ -74,7 +74,7 @@ uct8086-ai/
       ▼
 ┌─────────────────────────────┐
 │  buildSystemPrompt (AgentEngine)  │  组装上下文：基础系统提示 + 系统/用户技能
-│                                  │  + 相关记忆（pgvector 检索 top5）+ RAG 文档
+│                                  │  + profile summary 优先 + 相关记忆（总注入上限 top8）+ RAG 文档（默认 top4）
 └──────┬───────────────────────┘
        │
        ▼
@@ -130,6 +130,16 @@ uct8086-ai/
 | `READ_ONLY` | 仅允许只读操作 |
 
 > **注意**：当前 `DEFAULT` 模式下，危险命令检测仅对 `bash`（SHELL 类）工具生效，文件工具内容不会被误判。写操作的「用户确认审批」机制尚未实现（`askUser` 为 TODO），属已知待办。
+
+### 记忆系统（Memory）
+
+项目提供「**MySQL 真相源 + pgvector 可选相似度索引 + 增量整理 + 用户档案聚合 + 语义去重/维护**」的跨会话长期记忆，详见 [docs/memory.md](./docs/memory.md) 与 [docs/configuration.md](./docs/configuration.md)。
+
+- **写入/检索/审计**：`memory_save` / `memory_search` / `memory_forget` 工具与 `/api/memory*`；写入前 sanitize，exact hash 去重后执行语义去重/合并，所有变更写 `harness_memory_history` 并同步向量；`GET /api/memory/{id}/history` 与 `POST /api/memory/{id}/restore` 可审计/恢复。
+- **自动整理（Consolidation，默认每小时）**：Redis 锁 + 水位线增量读取新消息，`MemoryContextSelector` 注入现有 active 记忆（profile summary 优先 → 相关 → 优先级补足），LLM 输出 `ADD/UPDATE/MERGE/SUPERSEDE/SKIP` 操作 + `profileSummary`；手动 `POST /api/memory/consolidate`（`saved` 为 affected count）。
+- **语义去重（save 热路径）**：向量 `findSimilar`（默认阈值 0.86、topK 5、同主题）+ 确定性包含合并 + 快速模型 `MemoryMergeAdvisor`（`semantic-dedupe-model` / `MEMORY_MERGE_MODEL`，默认 `deepseek-flash`，超时 `semantic-dedupe-llm-timeout-ms` 默认 8000ms）；LLM 失败/超时/ADD 回落普通 insert。
+- **维护/整理（默认 03:30 + 手动 API）**：补齐缺失向量 → exact content_hash 合并 → 跨类别语义合并（向量 + 词面 Dice 候选 + 包含/LLM）→ profile summary 合成；`POST /api/memory/reorganize` 支持 `dryRun`、`maxMerges`（别名 `limit`），返回分项统计、`merges` 合并对、`hasMore/remainingMergeable` 收敛提示，可多轮执行；前端暂未提供 reorganize 按钮/历史恢复 UI，需通过 API 调用。
+- **注入**：`MemoryContextBuilder` 始终把 active profile summary 排最前（即使 query 无关），随后相关记忆、pinned 补充；总条数 ≤ `inject-top-k`（默认 8），硬预算 3500 字符，保留去重/未验证标注/秘密过滤。
 
 ### RAG 知识库
 
@@ -190,7 +200,7 @@ Wiki（阶段 B）：
 - Agent 工具：`knowledge_search`、`knowledge_read`（`uct8086.ai.rag.enabled && tools-enabled` 时注册）；`wiki_search`、`wiki_read`（`rag.enabled && wiki-enabled && wiki-tools-enabled` 时注册）
 - 配置：`uct8086.ai.rag.*`（见 [docs/configuration.md](./docs/configuration.md) 与 [docs/rag.md](./docs/rag.md)）
 - 可观测 / Trace：每次 HTTP/Agent 请求生成/透传 `X-Trace-Id`，全流程 stage 事件（`request.start/complete`、`query_rewrite`、`skill_route`、`memory_retrieve`、`rag_route`、`rag_retrieve` + `vector_recall/sparse_recall/fusion/rerank/context_build`、`llm_call`、`knowledge_*`、`knowledge_tool.*`、`wiki_search/wiki_read/wiki_build/wiki_stale`）best-effort 写入 MySQL `harness_trace_event`，日志带 `[traceId]`；工具回调（含流式 `boundedElastic` 线程）继承父请求 trace/user/session（工具内 `knowledge_tool.*`/`wiki_*`/`vector_recall`/`sparse_recall` 同 trace_id 且带 userId/sessionId）；`request.complete` 的 `turns` 为真实模型调用轮次、`toolCallCount` 为工具回调执行次数（同步/流式/异常路径一致）；`llm_call.attributes.model` 始终非空（取 `uct8086.ai.model` 或 `spring.ai.openai.chat.options.model` / `SPRING_AI_MODEL`，否则 fallback）；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`；配置 `uct8086.ai.observability.*`，详见 [docs/rag.md](./docs/rag.md) 第 10 节
-- 对话理解 / 查询改写：LLM 结构化理解为主、规则只做领域无关规范化与快路径（无 state/无历史/无依赖信号的独立问题走 `FAST_STANDALONE` 跳过 LLM）；`slots` 任意 key/value、无假期/公司等业务词表；LLM 超时（`conversation.timeout-ms`，默认 `4000`）/异常/非法 JSON/低置信一律 PASSTHROUGH（保留规范化原问题与上一轮状态、绝不规则澄清），并自动用上一轮 `subject` 补 `retrievalQuery` 供 Memory/RAG 使用；`query_rewrite` trace 增加 source/model/confidence/degraded/errorReason/slots/retrievalQuery；配置 `uct8086.ai.conversation.*`（旧 `rewrite-*` 已 deprecated），详见 [docs/conversation.md](./docs/conversation.md) 与 [docs/configuration.md](./docs/configuration.md)
+- 对话理解 / 查询改写：LLM 结构化理解为主、规则只做领域无关规范化与快路径（无 state/无历史/无依赖信号的独立问题走 `FAST_STANDALONE` 跳过 LLM）；`slots` 任意 key/value、无假期/公司等业务词表；LLM 超时（`conversation.timeout-ms`，默认 `6000`）/异常/非法 JSON/低置信一律 PASSTHROUGH（保留规范化原问题与上一轮状态、绝不规则澄清），并自动用上一轮 `subject` 补 `retrievalQuery` 供 Memory/RAG 使用；`query_rewrite` trace 增加 source/model/confidence/degraded/errorReason/slots/retrievalQuery；配置 `uct8086.ai.conversation.*`（旧 `rewrite-*` 已 deprecated），详见 [docs/conversation.md](./docs/conversation.md) 与 [docs/configuration.md](./docs/configuration.md)
 
 ### 内置工具
 
@@ -249,8 +259,15 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d -
 - 后端健康检查：<http://127.0.0.1:9081/actuator/health>（默认仅本机回环映射；前端经 Nginx 同源反代 `/api`，SSE `/api/chat/stream` 已透传）。
 - 应用日志：后端同时输出控制台（Docker 日志）与文件，容器内 `/app/logs/uct8086-ai.log` 默认挂载到宿主机 `./logs/uct8086-ai.log`（`LOG_HOST_DIR` 可改宿主机目录；`LOG_DIR` 可覆盖应用日志目录，容器默认 `/app/logs`）；按 50MB/天滚动，保留 30 天、总上限 5GB。
 - 常用命令：`docker compose ps` 查看状态、`docker compose logs -f backend` 或 `tail -f logs/uct8086-ai.log` 查看日志、`docker compose down` 停止、`docker compose down -v` 重置数据卷（默认模式仅删 PostgreSQL/Redis 卷，宿主机 MySQL 与 `logs/` 日志不受影响；bundled 模式额外删除 `mysql-data`）。bundled 模式下上述 `docker compose` 命令需带 `-f docker-compose.yml -f docker-compose.bundled-mysql.yml`。
-- 已有数据库升级 `state_json` / 知识库表 / Trace 表：默认宿主机 MySQL 需手动执行迁移脚本；可选内置模式的 `mysql-migrate` 每次启动都会幂等检查缺列与缺表，执行 `migration_add_session_state.sql` / `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`（新库由 `init.sql` 直接建出完整 schema）。
+- 已有数据库升级 `state_json` / 知识库表 / Trace 表 / 评测表 / 自定义用例表 / Canary 事件表 / MCP 配置表 / 评测账号 seed：默认宿主机 MySQL 需手动执行迁移脚本（含 `migration_add_mcp_v1.sql`、`migration_add_eval_v2.sql`、`migration_add_eval_v3.sql`、`migration_add_eval_v4.sql`）；可选内置模式的 `mysql-migrate` 每次启动都会幂等检查缺列与缺表，执行 `migration_add_session_state.sql` / `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql` / `migration_add_eval_v1.sql` / `migration_add_mcp_v1.sql` / `migration_add_eval_v2.sql` / `migration_add_eval_v3.sql` / `migration_add_eval_v4.sql`（新库由 `init.sql` 直接建出完整 schema）；评测账号 seed 为 `mofete` / `mofete123`（`ROLE_EVAL`），生产请修改密码并通过 `EVAL_PASSWORD`/CI secret 注入门禁脚本。
 - 完整说明（服务拓扑、端口、`.env` 配置、日志、重置数据、已有库迁移与排障）见 [docs/deployment.md](./docs/deployment.md)。
+
+**评测工作台与评测专用账号（mofete）**
+
+- **账号与权限**：默认评测专用账号 `mofete / mofete123`（`ROLE_EVAL`，由 `init.sql` / `migration_add_eval_v2.sql` 幂等 seed，**生产务必修改密码**）；只有 `EVAL_ALLOWED_USERS`（默认 `mofete`，不按 `ROLE_ADMIN` 放行）名单内的用户能看到「评测」菜单与 `/eval`，`admin`/`Cruise` 无评测菜单、直达 `/eval` 被重定向 `/`、调用 `/api/eval/**` 返回 403。
+- **快速开始**：先按下方「MySQL 数据库初始化」执行 `init.sql`（旧库按需补 `migration_add_eval_v1/v2/v3/v4.sql` 与 `migration_add_mcp_v1.sql`）→ 配置 `.env` 的 `EVAL_ALLOWED_USERS/EVAL_USERNAME/EVAL_PASSWORD`（可选 `EVAL_JUDGE_MODEL`、`EVAL_KEEP_WORKSPACE`、`EVAL_CANARY_*`；compose 会注入 backend，`EVAL_BASE_URL` 在 shell 环境 export 或门禁传 `--eval-base-url`）→ 用 `mofete` 登录 `http://localhost:8081` 进入「评测」查看套件/运行/Trials/门禁/基线 → 使用「＋ 回灌用例」/「＋ 发起评测」/Canary 弹窗。完整步骤（迁移、跑 suite、epochs/pass@k、回灌、Canary、CI 门禁）见 [docs/evaluation.md](./docs/evaluation.md) §0。
+- **入口与运维**：前端组件与已知限制见 [docs/web-frontend.md](./docs/web-frontend.md)「评测工作台」；部署/迁移/CI 门禁/Canary 运维见 [docs/deployment.md](./docs/deployment.md) 第 6、6.5 节；门禁脚本 `scripts/eval-gate.sh`（curl+python3）/`scripts/eval-gate.ps1`（PowerShell）、GitHub Actions `.github/workflows/eval-gate.yml`、`deploy.sh --eval-gate` / `deploy.ps1 -EvalGate`（默认关闭，失败阻断部署）；报告输出到 `eval-reports/`（已 gitignore）。
+- **容器配置与脚本注意**：`docker-compose.yml` 已显式透传 `CONVERSATION_LLM_MODEL` / `RAG_RERANK_MODEL` / `EVAL_ALLOWED_USERS` / `EVAL_USERNAME` / `EVAL_JUDGE_MODEL` / `EVAL_KEEP_WORKSPACE` / `EVAL_CANARY_*` 到 backend，修改 `.env` 后重新 `deploy` 或 `docker compose up -d` 即可生效；`EVAL_PASSWORD` 供门禁脚本登录（deploy 读取 `.env`，直接运行 `scripts/eval-gate.*` 时需在进程环境提供）、`EVAL_BASE_URL` 从 shell 环境或 `--eval-base-url`/`-EvalBaseUrl` 读取（不解析 `.env`）；`EVAL_WORKSPACE_ROOT` / `EVAL_SUITE_DIR` / `EVAL_USER_ID` 在 `application.yml` 为注释占位符，需取消注释或 `JAVA_OPTS -D`；其他额外覆盖仍可用 `docker-compose.override.yml`（见 [docs/deployment.md](./docs/deployment.md) 第 4、6.5 节与 `.env.example` 注释）。
 
 ### 本地开发依赖（不用 Docker 时）
 
@@ -273,7 +290,7 @@ mysql -u root -p uct8086_ai < docker/mysql/init/init.sql
 mysql -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harness.2026'; GRANT ALL PRIVILEGES ON uct8086_ai.* TO 'harness'@'%'; FLUSH PRIVILEGES;"
 ```
 
-> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_memory_v2.sql`、`migration_add_skills_v2.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`、`migration_add_eval_v1.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
+> 已有旧库升级：按顺序按需执行 `docker/mysql/init/migration_add_user_id.sql`、`migration_add_internal.sql`、`migration_add_session_state.sql`、`migration_add_memory_v2.sql`、`migration_add_skills_v2.sql`、`migration_add_knowledge_v2.sql`、`migration_add_trace_v1.sql`、`migration_add_eval_v1.sql`、`migration_add_mcp_v1.sql`、`migration_add_eval_v2.sql`、`migration_add_eval_v3.sql`、`migration_add_eval_v4.sql`（详见 [docs/deployment.md](./docs/deployment.md) 第 6 节与 [docs/rag.md](./docs/rag.md) 第 6 节）。
 > PostgreSQL 的 `vector`、`hstore`、`uuid-ossp` 扩展由 `docker/postgres/init/01-extensions.sql` 自动安装；`vector_store`（Memory）与 `knowledge_chunk_vec`（知识库）表由 `PgVectorStore` 启动时自动创建（1024 维）。
 > 旧 `vector_store` 中无 `type=knowledge` 的历史知识向量可调用 `POST /api/knowledge/migrate-legacy` 迁移（支持 `dryRun` 与 `limit` 分批）。
 
@@ -285,6 +302,9 @@ mysql -u root -p -e "CREATE USER IF NOT EXISTS 'harness'@'%' IDENTIFIED BY 'harn
 - `harness_knowledge_document` / `harness_knowledge_chunk` — 知识库文档与分块（RAG 真相源）；`harness_knowledge_wiki` — LLM Wiki 预编译主题页（派生层，含 source_refs_json/version/stale 状态）
 - `harness_trace_event` — 全流程 Trace 事件（append-only，评测/排查）
 - `eval_run` / `eval_trial` — Agent 评测运行清单/聚合指标/门禁/基线 与 trial 不可变证据/评分（V1）
+- `eval_custom_case` — 评测自定义/回灌用例（B1：完整 EvalCase JSON 快照 + 来源 trial/trace/session + 创建者）
+- `eval_canary_event` — 评测定时 Canary 事件与告警记录（B2：run/suite/触发方式/告警原因 JSON/webhook 状态/错误/pass@1/gatePassed/时间）
+- `harness_mcp_server` — MCP 服务器配置（按用户隔离；旧 `.uct8086/mcp-servers/{userId}.json` 启动时自动只读导入）
 - `cost_usage` — 成本使用明细（配额熔断依据）
 - `harness_skill` — 用户自定义技能
 
@@ -512,7 +532,9 @@ description: Git 操作指南和最佳实践
 > **Skills 体系**：渐进加载、触发场景描述、Skill Tree、负样本与召回+重排详见 [docs/skills.md](./docs/skills.md)。
 >
 > **Agent 评测体系**：YAML Suite/Case DSL、Trial Runner、四类证据、Grader、多态 Verdict、pass@1/pass@k/pass^k、
-> Wilson/bootstrap、切片、门禁、基线、离线重评与 REST API 详见 [docs/evaluation.md](./docs/evaluation.md)。
+> Wilson/bootstrap、切片、门禁、基线、离线重评、B1 生产失败脱敏回灌（`EvalRedactor` + 草稿 + 自定义 Case/动态 Suite 合并）、
+> B2 定时/手动 Canary + Webhook 告警 + CI/发布门禁（`scripts/eval-gate.sh|ps1`、GitHub Actions、deploy 可选集成）
+> 与 REST API 详见 [docs/evaluation.md](./docs/evaluation.md)（升级总览与快速开始见 §0，前端工作台见 [docs/web-frontend.md](./docs/web-frontend.md)）。
 
 ## License
 

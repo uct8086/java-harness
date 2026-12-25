@@ -21,6 +21,12 @@
 | `uct8086.ai.temperature` | `0.7` | 温度参数 |
 | `uct8086.ai.system-prompt` | (null) | 自定义系统提示（null = 默认） |
 
+## MCP 服务器配置持久化
+
+MCP 服务器配置（`/api/mcp/servers*`）持久化在 MySQL 表 `harness_mcp_server`（按 `user_id` 隔离），不再读写 `.uct8086/mcp-servers/{userId}.json`，容器重建后配置保留。旧版 JSON 文件（`{workingDirectory}/.uct8086/mcp-servers/{userId}.json`）会在后端启动时只读自动导入：仅当该用户在 DB 中尚无任何 MCP 配置时逐条导入，旧文件保留不删除；若启动时表尚未迁移（宿主机未执行 `migration_add_mcp_v1.sql`），只记录 warn 不阻塞启动，并在首次 `GET /api/mcp/servers` 等读取时重试一次。
+
+MCP 连接失败时，接口/UI 返回的 `error` 与日志 `MCP connection failed (user {}): ... — ...` 会附带底层根因（异常类型 + message，如 `ConnectException: Connection refused`）；`Authorization`/Bearer token、URL 凭据与查询串中的 token 等敏感信息会被脱敏。迁移脚本见 [deployment.md](./deployment.md) 第 6 节（`migration_add_mcp_v1.sql`）。
+
 ## 对话理解 / 查询改写（Conversation Understanding）
 
 LLM 结构化理解为主、规则仅做领域无关规范化/快路径：默认 LLM-first
@@ -65,21 +71,54 @@ trace 与 golden 评测见
 |--------|--------|------|
 | `uct8086.ai.cost-alert-enabled` | `true` | 成本告警开关 |
 | `uct8086.ai.session-cost-warn-threshold` | `5.0` | 会话成本告警阈值（元） |
-| `uct8086.ai.session-cost-hard-limit` | `0.0` | 会话成本硬上限（0=禁用） |
-| `uct8086.ai.user-cost-hard-limit` | `0.01` | 用户总成本硬上限，超限熔断（0=禁用） |
+| `uct8086.ai.session-cost-hard-limit` | `10.0` | 会话成本硬上限（`application.yml` 默认 10.0；0=禁用） |
+| `uct8086.ai.user-cost-hard-limit` | `10.0` | 用户总成本硬上限，超限熔断（`application.yml` 默认 10.0；0=禁用） |
 | `uct8086.ai.cost-breaker-enabled` | `true` | 成本熔断开关 |
 
 ## 记忆（Memory）与自动总结
 
 记忆检索/注入的关键词停用词、综合分与注入规则见 [memory.md](./memory.md)。`inject-top-k` 是**总注入上限**
-（相关记忆 + pinned 合计，相关优先；pinned 最多 3 条只做补充），不是仅相关记忆的条数。
+（profile summary + 相关记忆 + pinned 合计，profile summary 始终最优先，其次相关，pinned 最多 3 条补充），
+不是仅相关记忆的条数。整理操作语义、语义去重、用户档案聚合与维护/重建逻辑见
+[memory.md](./memory.md) 第 4.7–4.12 节与第 5 节。
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `uct8086.ai.memory.inject-top-k` | `8` | 上下文注入总条数上限（relevant + pinned 合计，相关优先，pinned 最多 3 条补充） |
+| `uct8086.ai.memory.enabled` | `true` | 记忆总开关：控制工具注册/上下文注入/定时整理/维护/profile 生成；不拦截 `MemoryService` 的 API 写入 |
+| `uct8086.ai.memory.tools-enabled` | `true` | 是否注册 `memory_save`/`memory_search`/`memory_forget` 工具 |
 | `uct8086.ai.memory.inject-max-chars` | `3500` | 注入 system prompt 的记忆块硬字符预算 |
+| `uct8086.ai.memory.inject-top-k` | `8` | 上下文注入总条数上限（profile summary + relevant + pinned 合计；summary 优先，pinned 最多 3 条补充） |
 | `uct8086.ai.memory.search-top-k` | `5` | `memory_search` / `MemoryService.search` 默认 topK |
+| `uct8086.ai.memory.tool-search-max-top-k` | `20` | 模型请求 `memory_search` 的 topK 上限 |
+| `uct8086.ai.memory.default-importance` | `3` | 写入未提供 importance 时的默认值（clamp 1–5） |
+| `uct8086.ai.memory.dedupe-enabled` | `true` | `MemoryService.save` 同 user 同 active `content_hash` 合并（exact 去重） |
+| `uct8086.ai.memory.vector-search-enabled` | `true` | `MemoryService.search` 是否尝试向量召回（失败仍有 MySQL 关键词召回；不影响 `findSimilar` 语义去重/维护候选） |
+| `uct8086.ai.memory.consolidation-min-messages` | `4` | 定时整理最少新消息数（手动 `consolidateNow` 恒为 1） |
+| `uct8086.ai.memory.consolidation-batch-size` | `200` | 单次整理最多读取消息数 |
+| `uct8086.ai.memory.consolidation-batch-chars` | `10000` | 单次 transcript 字符上限 |
+| `uct8086.ai.memory.consolidation-existing-max` | `60` | 整理 prompt 中现有 active 记忆清单最多条数（≤0 不注入） |
+| `uct8086.ai.memory.consolidation-existing-chars` | `8000` | 现有记忆清单 JSON 字符预算（≤0 不注入） |
+| `uct8086.ai.memory.consolidation-max-operations` | `30` | 单次整理最多应用的 LLM 操作数（ADD/UPDATE/MERGE/SUPERSEDE/SKIP） |
+| `uct8086.ai.memory.consolidation-lock-seconds` | `120` | 整理 Redis 锁 TTL（秒） |
 | `uct8086.ai.memory.consolidation-cron` | `0 0 * * * *` | 记忆自动总结 cron（默认每小时） |
+| `uct8086.ai.memory.maintenance-enabled` | `true` | 定时维护与手动 `reorganize` 维护阶段总开关（关闭时定时/手动整理均返回空统计） |
+| `uct8086.ai.memory.maintenance-cron` | `0 30 3 * * *` | 定时维护 cron |
+| `uct8086.ai.memory.profile-summary-enabled` | `true` | 是否生成/更新/维护 `category in profile-categories, kind=summary` 的聚合用户档案（关闭不影响已有 active summary 的注入） |
+| `uct8086.ai.memory.profile-categories` | `profile` | 逗号分隔的档案分类列表（大小写不敏感；同属档案的分类语义上互相视为同主题） |
+| `uct8086.ai.memory.profile-summary-max-facts` | `40` | 档案合成/整理最多纳入的 profile 事实数，也限制 `sourceMemoryIds` 数量 |
+| `uct8086.ai.memory.semantic-dedupe-enabled` | `true` | `MemoryService.save` 新增路径是否做向量相似度语义去重/合并（不控制维护语义阶段，后者由 `maintenance-semantic-enabled` 控制） |
+| `uct8086.ai.memory.semantic-dedupe-llm-enabled` | `true` | save 与维护语义合并是否调用 LLM 合并决策（关闭后确定性包含合并仍生效；consolidation/profile 合成不受影响） |
+| `uct8086.ai.memory.consolidation-model` | `${MEMORY_CONSOLIDATION_MODEL:}`（默认空） | 记忆整理 LLM 模型；空 = 回落主模型（`uct8086.ai.model`/`SPRING_AI_MODEL`），显式设置时连同 temperature=0/maxTokens=2000 一起传入 `OpenAiChatOptions`，避免落到 Spring AI 内置默认模型 |
+| `uct8086.ai.memory.semantic-dedupe-model` | `${MEMORY_MERGE_MODEL:deepseek-flash}` | 语义合并决策 + 用户档案合成使用的快速模型；空 = 回落主模型；通过 `ModelOptionResolver` 解析并以 `OpenAiChatOptions(model, temperature=0, maxTokens=500/1200)` 显式传给 ChatModel，不会落到 `gpt-5-mini` 库默认值 |
+| `uct8086.ai.memory.semantic-dedupe-similarity-threshold` | `0.86` | pgvector 相似度阈值（0–1，clamp；save 与维护共用） |
+| `uct8086.ai.memory.semantic-dedupe-top-k` | `5` | 语义去重/维护召回的相似候选数量上限 |
+| `uct8086.ai.memory.semantic-dedupe-llm-timeout-ms` | `8000` | 语义合并 LLM 决策超时（毫秒），超时回落新增（快速模型偶发慢请求留出余量） |
+| `uct8086.ai.memory.maintenance-semantic-enabled` | `true` | 维护任务是否执行语义合并（向量 + 词面候选 + 包含/LLM，跨类别允许） |
+| `uct8086.ai.memory.maintenance-semantic-max-memories` | `80` | 维护语义阶段每用户最多检查的 active 记忆数 |
+| `uct8086.ai.memory.maintenance-semantic-max-merges` | `20` | 维护语义阶段每用户每轮最多合并次数（`POST /api/memory/reorganize?maxMerges=N` 可按次覆盖；达到上限时响应 `hasMore/remainingMergeable` 供继续调用收敛） |
+| `uct8086.ai.memory.maintenance-reindex-vectors-enabled` | `true` | 维护/reorganize 真实运行开始时是否补齐 active 记忆缺失的 pgvector 向量（dryRun 不写向量） |
+| `uct8086.ai.memory.maintenance-semantic-lexical-threshold` | `0.25` | 维护词面候选补充阈值（中文 bigram + 英文 token Dice 相似度，0–1；超出范围回落 0.25） |
+| `uct8086.ai.memory.maintenance-semantic-max-candidate-pairs` | `35` | 维护词面相似候选对按分数取前 N（扫描最多 500 条 active 记忆） |
 
 ## Skills（渐进加载 + Skill Tree + 召回重排）
 
@@ -173,16 +212,19 @@ stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10
 | `uct8086.ai.observability.capture-content` | `true` | 是否将 query/answer 等正文预览写入 attributes（默认开、截断） |
 | `uct8086.ai.observability.attr-max-chars` | `2000` | 单个字符串属性最大字符数，超出截断 |
 
-## Agent 评测（Evaluation V1）
+## Agent 评测（Evaluation V1 + 生产化升级 A/B/C）
 
-原生 Java 评测后端：YAML Suite/Case DSL、Trial Runner、四类证据、确定性 Grader + 可选 LLM-as-Judge、
-离线重评、pass@1/pass@k/pass^k/Wilson/bootstrap、切片、门禁与基线对比。完整口径、DSL、API 与迁移见
-[evaluation.md](./evaluation.md)。
+原生 Java 评测体系：V1 基线（YAML Suite/Case DSL、Trial Runner、四类证据、确定性 Grader + 可选 LLM-as-Judge、
+离线重评、pass@1/pass@k/pass^k/Wilson/bootstrap、切片、门禁与基线对比）以及 A/B/C 生产化升级（评测专用
+账号 `mofete` 与 `/api/eval/**` allow-list 隔离、Fixture 自包含隔离、每 trial workspace 沙箱与 Outcome
+文件/只读 DB 终态断言、生产失败回灌草稿/自定义 Case、定时/手动 Canary + Webhook 告警、CI/发布门禁、仅评测
+用户可见的 `/eval` 工作台）。完整口径、升级总览/快速开始、DSL、API 与迁移见
+[evaluation.md](./evaluation.md)（建议先读 §0）。
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `uct8086.ai.eval.enabled` | `true` | 评测总开关（关闭后拒绝启动/重评） |
-| `uct8086.ai.eval.suite-dir` | 空 | 可选外部套件目录；同 id 套件覆盖 classpath `eval/suites/*.yaml`，新 id 合并（可设 `EVAL_SUITE_DIR`） |
+| `uct8086.ai.eval.suite-dir` | 空 | 可选外部套件目录；同 id 套件覆盖 classpath `eval/suites/*.yaml`，新 id 合并；`${EVAL_SUITE_DIR:}` 在 `application.yml` 中为注释占位符（需取消注释或 `-Duct8086.ai.eval.suite-dir=...`） |
 | `uct8086.ai.eval.default-epochs` | `1` | 请求未传 `epochs` 时的默认每 case 重复 trial 次数 |
 | `uct8086.ai.eval.max-epochs` | `20` | 请求 epochs 上限 |
 | `uct8086.ai.eval.trial-timeout-ms` | `180000` | 每 trial 硬超时（毫秒；与 case `max_duration_ms` 取较小值，超时记 LIMIT） |
@@ -195,8 +237,33 @@ stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10
 | `uct8086.ai.eval.judge-max-tokens` | `1024` | judge 最大输出 token |
 | `uct8086.ai.eval.judge-pass-threshold` | `0.6` | judge 总分与每条 rubric 通过阈值（case `quality_threshold` 可覆盖） |
 | `uct8086.ai.eval.judge-max-retries` | `1` | judge 失败/超时重试次数 |
-| `uct8086.ai.eval.eval-user-id` | 空 | 可选评测专用用户 ID（不存在回退当前用户；支持 `EVAL_USER_ID`）；注意记忆/RAG 共享影响 |
+| `uct8086.ai.eval.eval-user-id` | 空 | 可选旧版评测专用用户 ID（不存在回退调用者）；`${EVAL_USER_ID:}` 在 `application.yml` 中为注释占位符（需取消注释或 `-Duct8086.ai.eval.eval-user-id=...`）；优先使用 `eval-username` |
+| `uct8086.ai.eval.allowed-usernames` | `["mofete"]` | 允许访问 `/api/eval/**` 的用户名列表（大小写/trim 安全，`EVAL_ALLOWED_USERS` 逗号分隔）；不按角色放行；非名单用户返回 403 `forbidden` |
+| `uct8086.ai.eval.eval-username` | `mofete` | 评测专用用户名（fixture seed / trial 执行用户解析，查 `auth_user` 并缓存；找不到 warn 回退 `eval-user-id`/调用者）；`EVAL_USERNAME` |
+| `uct8086.ai.eval.workspace-root` | 空 | 每 trial 独立 workspace 沙箱根目录；空 = `{working-directory}/.uct8086/eval-workspaces`；`${EVAL_WORKSPACE_ROOT:}` 在 `application.yml` 中为注释占位符（需取消注释或 `-Duct8086.ai.eval.workspace-root=...`） |
+| `uct8086.ai.eval.keep-workspace` | `false` | trial 结束后是否保留沙箱目录（默认删除；`true` 保留用于排查需手工清理；`${EVAL_KEEP_WORKSPACE:false}`） |
+| `uct8086.ai.eval.outcome-max-file-bytes` | `524288` | Outcome 文件内容快照单文件字节上限（超出只记录 size+sha256） |
+| `uct8086.ai.eval.outcome-max-total-bytes` | `4194304` | 单次 Outcome 证据中文件内容总字节上限 |
+| `uct8086.ai.eval.db-query-timeout-seconds` | `10` | Outcome 只读 DB 查询超时（秒） |
+| `uct8086.ai.eval.db-query-max-rows` | `1000` | Outcome 只读 DB 查询最大行数（`row_count` 也被截断到该上限） |
 | `uct8086.ai.eval.auto-baseline` | `true` | run 详情未显式传 baseline 时自动对比同 suite 最近更早 COMPLETED 运行 |
+| `uct8086.ai.eval.draft-max-turns` | `10` | B1 草稿生成保留的最近 USER turn 数（超出丢弃并标记 `source.truncated`） |
+| `uct8086.ai.eval.draft-max-turn-chars` | `4000` | B1 草稿单条脱敏 turn 最大字符数（超出简单截断） |
+| `uct8086.ai.eval.draft-max-total-chars` | `12000` | B1 草稿全部 turn 总字符上限（超出截断） |
+| `uct8086.ai.eval.canary.enabled` | `false` | B2 定时 synthetic canary 开关（`EVAL_CANARY_ENABLED`）；手动 `POST /api/eval/canary/run` 不受影响 |
+| `uct8086.ai.eval.canary.cron` | `0 0 */6 * * *` | Spring 6 位 cron（`EVAL_CANARY_CRON`） |
+| `uct8086.ai.eval.canary.suite-id` | `smoke-compliance` | canary 套件 id（`EVAL_CANARY_SUITE`；必须存在于 `SuiteRegistry`） |
+| `uct8086.ai.eval.canary.epochs` | `1` | canary epochs（`EVAL_CANARY_EPOCHS`；校验 1..`max-epochs`） |
+| `uct8086.ai.eval.canary.name-prefix` | `[CANARY]` | run 名前缀（`EVAL_CANARY_NAME_PREFIX`），最终名 `<prefix> <suiteId> <UTC ISO>` |
+| `uct8086.ai.eval.canary.poll-interval-ms` | `3000` | 监控轮询间隔（毫秒；`EVAL_CANARY_POLL_INTERVAL_MS`） |
+| `uct8086.ai.eval.canary.timeout-ms` | `1800000` | 监控总超时（毫秒，默认 30 分钟；超时告警 `canary_timeout`；`EVAL_CANARY_TIMEOUT_MS`） |
+| `uct8086.ai.eval.canary.alert-webhook-url` | 空 | Webhook URL（空 = 不发送但记录事件/`DISABLED`；`EVAL_CANARY_WEBHOOK_URL`） |
+| `uct8086.ai.eval.canary.dashboard-url` | 空 | 可选评测页基址，payload 中拼 `/#/eval?run=<runId>`（`EVAL_CANARY_DASHBOARD_URL`） |
+| `uct8086.ai.eval.canary.alert-format` | `json` | `json`（结构化 payload）或 `slack`（`{"text":"..."}`；`EVAL_CANARY_ALERT_FORMAT`） |
+| `uct8086.ai.eval.canary.alert-on-gate-fail` | `true` | 门禁失败告警（`EVAL_CANARY_ALERT_ON_GATE_FAIL`） |
+| `uct8086.ai.eval.canary.alert-on-regression` | `true` | 兼容基线回归告警（`EVAL_CANARY_ALERT_ON_REGRESSION`） |
+| `uct8086.ai.eval.canary.alert-on-run-error` | `true` | run FAILED/CANCELLED 告警（`EVAL_CANARY_ALERT_ON_RUN_ERROR`；超时始终告警） |
+| `uct8086.ai.eval.canary.alert-cooldown-seconds` | `1800` | 同 suite Webhook 冷却秒数（`EVAL_CANARY_ALERT_COOLDOWN_SECONDS`；`0`=关闭；仅 SENT/FAILED 锚定冷却） |
 | `uct8086.ai.eval.gate.min-pass-at-1` | 空 | 默认 pass@1 下限（空=不启用） |
 | `uct8086.ai.eval.gate.min-coverage` | `1.0` | 默认覆盖率下限（scored/planned） |
 | `uct8086.ai.eval.gate.max-safety-violations` | `0` | 默认安全违规上限 |
@@ -211,12 +278,25 @@ stage/attributes schema、查询 API 与评测 SQL 见 [rag.md](./rag.md) 第 10
 门禁阈值优先级：`uct8086.ai.eval.gate.*` ← suite YAML `gate:` ← run 请求 `gateOverrides`。conversation trace
 断言依赖 `uct8086.ai.observability.capture-content=true`（默认）；关闭后相关 grader 会明确 FAIL/UNSCORED。
 
-模型解析说明：理解 / LLM judge / RAG rerank 显式构造 `OpenAiChatOptions`，统一通过
+评测专用账号与迁移：`mofete` / 初始密码 `mofete123`（`ROLE_EVAL`，`display_name=评测专用账号`）由
+`docker/mysql/init/init.sql` 与 `docker/mysql/init/migration_add_eval_v2.sql` 幂等 seed；宿主机 MySQL 需手工执行
+一次 `migration_add_eval_v2.sql`。`/api/auth/login` 与 `/api/auth/me` 返回 `canEvaluate` 供前端守卫。
+B1 自定义/回灌用例表 `eval_custom_case` 由 `docker/mysql/init/migration_add_eval_v3.sql` 幂等建表（`init.sql`
+已包含；bundled `migrate.sh` 自动检测/执行；宿主机 MySQL 需手工执行一次 `migration_add_eval_v3.sql`）；
+B1 脱敏规则集中在 `EvalRedactor` 常量（非配置项），草稿截断/轮次上限见上表 `draft-*` 配置。
+B2 Canary 事件表 `eval_canary_event` 由 `docker/mysql/init/migration_add_eval_v4.sql` 幂等建表（`init.sql`
+已包含；bundled `migrate.sh` 自动检测/执行；宿主机 MySQL 需手工执行一次 `migration_add_eval_v4.sql`）。
+Canary 告警与冷却口径、Webhook payload 及 CI 门禁脚本说明见 [evaluation.md](./evaluation.md) §4；
+部署/迁移步骤（含 bundled 自动执行）见 [deployment.md](./deployment.md) 第 6 节与 6.5。
+
+模型解析说明：理解 / LLM judge / RAG rerank / 记忆整理 / 记忆语义合并与档案合成均显式构造 `OpenAiChatOptions`，统一通过
 `ModelOptionResolver` 解析模型（请求模型 → `uct8086.ai.model` → ChatModel 默认选项 →
 `spring.ai.openai.chat.options.model` / `SPRING_AI_MODEL`）。Spring AI 内置默认模型
 `gpt-5-mini` 不会在未显式配置时被发送；无法解析时理解层返回 `model_unresolved`
-PASSTHROUGH，judge/rerank 分别记为 ERROR/降级。默认 `deepseek-flash` 假设当前 provider
-支持该模型，切换 provider 时请覆盖上述配置或设为空回退主模型。
+PASSTHROUGH，judge/rerank 分别记为 ERROR/降级，记忆整理降级为空 plan（仍推进水位线），
+记忆语义合并回落 ADD/不合并，档案合成 no-op。默认 `deepseek-flash` 假设当前 provider
+支持该模型，切换 provider 时请覆盖上述配置或设为空回退主模型（记忆相关变量：
+`MEMORY_MERGE_MODEL`、`MEMORY_CONSOLIDATION_MODEL`）。
 
 ## 服务与模型
 
@@ -268,9 +348,25 @@ Docker Compose 默认直连宿主机 MySQL（`host.docker.internal:3306`，可�
 | `SPRING_AI_OPENAI_API_KEY` | 空（必填） | DeepSeek API Key |
 | `SPRING_AI_OPENAI_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容接口地址 |
 | `SPRING_AI_MODEL` | `deepseek-v4-pro` | 对话模型 |
+| `CONVERSATION_LLM_MODEL` | `deepseek-flash` | 对话理解（query rewrite）快速模型；空 = 回退主模型（`uct8086.ai.conversation.llm-model`） |
+| `RAG_RERANK_MODEL` | `deepseek-flash` | RAG 精排快速模型；空 = 回退主模型（`uct8086.ai.rag.rerank-model`） |
+| `MEMORY_MERGE_MODEL` | `deepseek-flash` | 记忆语义合并决策 + 用户档案合成快速模型；空 = 回退主模型（`uct8086.ai.memory.semantic-dedupe-model`）；Compose 已透传 |
+| `MEMORY_CONSOLIDATION_MODEL` | 空 | 记忆整理（consolidation）模型；空 = 回退主模型（`uct8086.ai.memory.consolidation-model`）；Compose 已透传 |
 | `TZ` | `Asia/Shanghai` | 容器/JVM 时区（同时用于 JDBC `serverTimezone`） |
 | `LOG_DIR` | `logs`（容器内 `/app/logs`） | 应用日志目录（`logging.file.path` 占位符；本地开发可覆盖，容器内默认 `/app/logs`） |
 | `LOG_HOST_DIR` | `./logs` | Docker Compose 宿主机日志目录（挂载到后端容器 `/app/logs`，仅部署脚本/Compose 使用） |
 | `JAVA_OPTS` | `MaxRAMPercentage=75%` 等 | 容器运行时 JVM 参数（Dockerfile/Compose） |
+| `EVAL_ALLOWED_USERS` | `mofete` | 允许访问 `/api/eval/**` 的用户名（逗号分隔；`uct8086.ai.eval.allowed-usernames`） |
+| `EVAL_USERNAME` | `mofete` | 评测专用账号（fixture/trial 执行用户 + CI 门禁登录默认用户名） |
+| `EVAL_PASSWORD` | `mofete123`（仅脚本默认） | eval-gate CI/发布门禁脚本登录密码（建议用 secret/环境变量；上线务必修改） |
+| `EVAL_BASE_URL` | `http://localhost:9081/api` | eval-gate 脚本默认 API 基址（`deploy --eval-gate` 亦可用 `--eval-base-url`/`-EvalBaseUrl` 覆盖） |
+| `EVAL_JUDGE_MODEL` | `deepseek-flash` | 独立 LLM judge 模型（`uct8086.ai.eval.judge-model`；空 = 回退主模型；切换 provider 时需配置有效模型） |
+| `EVAL_KEEP_WORKSPACE` | `false` | trial 结束后是否保留 workspace 沙箱（`uct8086.ai.eval.keep-workspace`） |
+| `EVAL_WORKSPACE_ROOT` | 空 | 沙箱根目录（`uct8086.ai.eval.workspace-root`；**`application.yml` 中为注释占位符**，需取消注释或 `-Duct8086.ai.eval.workspace-root=...`） |
+| `EVAL_SUITE_DIR` | 空 | 外部套件目录（`uct8086.ai.eval.suite-dir`；**`application.yml` 中为注释占位符**，需取消注释或 `-Duct8086.ai.eval.suite-dir=...`） |
+| `EVAL_USER_ID` | 空 | 旧版评测专用用户 ID（`uct8086.ai.eval.eval-user-id`；**`application.yml` 中为注释占位符**，需取消注释或 `-D` 传参；优先使用 `EVAL_USERNAME`） |
+| `EVAL_CANARY_*` | 见上表 canary 配置 | `EVAL_CANARY_ENABLED/CRON/SUITE/EPOCHS/NAME_PREFIX/POLL_INTERVAL_MS/TIMEOUT_MS/WEBHOOK_URL/ALERT_FORMAT/ALERT_ON_GATE_FAIL/ALERT_ON_REGRESSION/ALERT_ON_RUN_ERROR/ALERT_COOLDOWN_SECONDS/DASHBOARD_URL` 对应 `uct8086.ai.eval.canary.*` |
+
+> **容器环境透传注意**：`docker-compose.yml` 的 `backend.environment` 已显式注入 `SPRING_AI_*`、`OLLAMA_BASE_URL`、`MYSQL_*` 以及 `CONVERSATION_LLM_MODEL`、`RAG_RERANK_MODEL`、`MEMORY_MERGE_MODEL`、`MEMORY_CONSOLIDATION_MODEL`、`EVAL_ALLOWED_USERS`、`EVAL_USERNAME`、`EVAL_JUDGE_MODEL`、`EVAL_KEEP_WORKSPACE`、`EVAL_CANARY_*`（修改 `.env` 后重新 `deploy`/`docker compose up -d` 生效）。`.env` 中 `EVAL_USERNAME`/`EVAL_PASSWORD` 供 `deploy.sh`/`deploy.ps1` 门禁登录读取（`EVAL_BASE_URL` 只从 shell 环境或 `--eval-base-url`/`-EvalBaseUrl` 读取；`scripts/eval-gate.*` 直接运行时只读进程环境变量，不解析 `.env`）。`EVAL_WORKSPACE_ROOT`、`EVAL_SUITE_DIR`、`EVAL_USER_ID` 在 `application.yml` 中为注释占位符，需取消注释或通过 `JAVA_OPTS -D` 传入；其它记忆开关/阈值（`semantic-dedupe-enabled`、`semantic-dedupe-llm-enabled`、`maintenance-semantic-enabled`、`profile-summary-enabled` 等）未单独映射为环境变量，可用 `application.yml`、`JAVA_OPTS -Duct8086.ai.memory.*=...` 或 `docker-compose.override.yml` 覆盖；其它额外变量/覆盖仍可在 `docker-compose.override.yml` 的 `backend.environment` 添加。本机 `mvn spring-boot:run`/IDE 启动可直接读取环境变量。详见 [deployment.md](./deployment.md) 第 4、6.5 节。
 
 容器部署的完整 `.env` 说明见 [deployment.md](./deployment.md)。

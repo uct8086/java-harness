@@ -109,6 +109,31 @@ services:
       SPRING_AI_MODEL: ${SPRING_AI_MODEL:-deepseek-v4-pro}
       # 本地 Ollama Embedding 默认在宿主机 11434（经 host.docker.internal 访问）
       SPRING_AI_OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      # 对话理解 / RAG 精排快速模型（可选；默认 deepseek-flash，空 = 主模型）
+      CONVERSATION_LLM_MODEL: ${CONVERSATION_LLM_MODEL:-deepseek-flash}
+      RAG_RERANK_MODEL: ${RAG_RERANK_MODEL:-deepseek-flash}
+      # 记忆语义合并/用户档案合成快速模型 + 记忆整理模型（可选；空 = 主模型）
+      MEMORY_MERGE_MODEL: ${MEMORY_MERGE_MODEL:-deepseek-flash}
+      MEMORY_CONSOLIDATION_MODEL: ${MEMORY_CONSOLIDATION_MODEL:-}
+      # 评测 / 评测专用账号权限 / 定时 Canary（在 .env 中配置即可注入 backend）
+      EVAL_ALLOWED_USERS: ${EVAL_ALLOWED_USERS:-mofete}
+      EVAL_USERNAME: ${EVAL_USERNAME:-mofete}
+      EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-deepseek-flash}
+      EVAL_KEEP_WORKSPACE: ${EVAL_KEEP_WORKSPACE:-false}
+      EVAL_CANARY_ENABLED: ${EVAL_CANARY_ENABLED:-false}
+      EVAL_CANARY_CRON: "${EVAL_CANARY_CRON:-0 0 */6 * * *}"
+      EVAL_CANARY_SUITE: ${EVAL_CANARY_SUITE:-smoke-compliance}
+      EVAL_CANARY_EPOCHS: ${EVAL_CANARY_EPOCHS:-1}
+      EVAL_CANARY_NAME_PREFIX: "${EVAL_CANARY_NAME_PREFIX:-[CANARY]}"
+      EVAL_CANARY_POLL_INTERVAL_MS: ${EVAL_CANARY_POLL_INTERVAL_MS:-3000}
+      EVAL_CANARY_TIMEOUT_MS: ${EVAL_CANARY_TIMEOUT_MS:-1800000}
+      EVAL_CANARY_WEBHOOK_URL: ${EVAL_CANARY_WEBHOOK_URL:-}
+      EVAL_CANARY_ALERT_FORMAT: ${EVAL_CANARY_ALERT_FORMAT:-json}
+      EVAL_CANARY_ALERT_ON_GATE_FAIL: ${EVAL_CANARY_ALERT_ON_GATE_FAIL:-true}
+      EVAL_CANARY_ALERT_ON_REGRESSION: ${EVAL_CANARY_ALERT_ON_REGRESSION:-true}
+      EVAL_CANARY_ALERT_ON_RUN_ERROR: ${EVAL_CANARY_ALERT_ON_RUN_ERROR:-true}
+      EVAL_CANARY_ALERT_COOLDOWN_SECONDS: ${EVAL_CANARY_ALERT_COOLDOWN_SECONDS:-1800}
+      EVAL_CANARY_DASHBOARD_URL: ${EVAL_CANARY_DASHBOARD_URL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
