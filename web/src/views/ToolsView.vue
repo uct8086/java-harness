@@ -3,13 +3,18 @@ import { computed, onMounted, ref, shallowRef } from 'vue'
 import { listTools } from '@/api/client'
 import { apiErrorMessage } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import AppModal from '@/components/ui/AppModal.vue'
+import CopyPill from '@/components/ui/CopyPill.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import ToolCard from '@/components/tools/ToolCard.vue'
 import { useToast } from '@/composables/useToast'
 
 const toast = useToast()
 const tools = ref([])
 const loading = shallowRef(false)
 const filter = shallowRef('')
+const detailOpen = shallowRef(false)
+const detailTool = shallowRef(null)
 
 // Defensive: the current backend ToolDescriptor has no parameter list, but keep
 // rendering parameter badges if a future descriptor includes one.
@@ -61,6 +66,16 @@ function clearFilter() {
   filter.value = ''
 }
 
+function openDetail(tool) {
+  if (!tool) return
+  detailTool.value = tool
+  detailOpen.value = true
+}
+
+function closeDetail() {
+  detailOpen.value = false
+}
+
 onMounted(load)
 </script>
 
@@ -107,26 +122,48 @@ onMounted(load)
       </template>
     </EmptyState>
     <div v-else class="tool-grid">
-      <article
+      <ToolCard
         v-for="t in toolViews"
         :key="t.key"
-        class="tool-card card stagger-item"
-        :style="{ '--i': t.order }"
-      >
-        <div class="tool-top">
-          <span class="tool-index mono">{{ t.indexLabel }}</span>
-          <div class="tool-badges">
-            <span v-if="t.category" class="badge badge-info">{{ t.category }}</span>
-            <span class="badge" :class="t.isReadOnly ? 'badge-success' : 'badge-warning'">
-              {{ t.isReadOnly ? '只读' : '可写' }}
-            </span>
-            <span v-for="p in t.paramLabels" :key="p" class="meta-tag">param · {{ p }}</span>
-          </div>
-        </div>
-        <h2 class="tool-name mono">{{ t.name }}</h2>
-        <p class="tool-desc">{{ t.description || '（无描述）' }}</p>
-      </article>
+        :tool="t"
+        :index="t.order"
+        @view="openDetail"
+        @show-all="openDetail"
+      />
     </div>
+
+    <AppModal
+      :open="detailOpen"
+      :title="detailTool?.name || '工具详情'"
+      eyebrow="TOOL / CAPABILITY RECORD"
+      size="lg"
+      @close="closeDetail"
+    >
+      <div v-if="detailTool" class="tool-detail">
+        <div class="tool-detail-tags">
+          <span v-if="detailTool.category" class="badge badge-info">{{ detailTool.category }}</span>
+          <span class="badge" :class="detailTool.isReadOnly ? 'badge-success' : 'badge-warning'">
+            {{ detailTool.isReadOnly ? '只读' : '可写' }}
+          </span>
+          <span class="mono tool-detail-index">#{{ detailTool.indexLabel }}</span>
+        </div>
+        <CopyPill
+          :value="detailTool.name"
+          prefix="TOOL"
+          copy-title="复制工具名称"
+          :aria-label="`复制工具名称 ${detailTool.name}`"
+          success-text="已复制工具名称"
+        />
+        <div v-if="detailTool.paramLabels?.length" class="tool-detail-params">
+          <span class="tool-detail-label mono">PARAMS</span>
+          <span v-for="p in detailTool.paramLabels" :key="p" class="meta-tag">param · {{ p }}</span>
+        </div>
+        <div class="tool-detail-desc">{{ detailTool.description || '（无描述）' }}</div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn" @click="closeDetail">关闭</button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -149,57 +186,53 @@ onMounted(load)
 .tool-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 12px;
+  gap: 11px;
 }
 
-.tool-card {
+.tool-detail {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 13px 14px;
-  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+  gap: 11px;
+  min-width: 0;
 }
 
-.tool-card:hover {
-  border-color: var(--accent-line);
-  box-shadow: 0 8px 20px rgba(20, 26, 46, .08);
-  transform: translateY(-1px);
-}
-
-.tool-top {
+.tool-detail-tags {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
-.tool-index {
-  color: var(--accent);
+.tool-detail-index {
   font-size: 10px;
-  padding-top: 2px;
+  color: var(--text-faint);
 }
 
-.tool-badges {
+.tool-detail-params {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 5px;
-  justify-content: flex-end;
 }
 
-.tool-name {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
+.tool-detail-label {
+  font-size: 9px;
+  letter-spacing: .1em;
+  color: var(--text-faint);
+}
+
+.tool-detail-desc {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
   color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.tool-desc {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
+  font-size: 13.5px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 56vh;
+  overflow: auto;
+  user-select: text;
 }
 </style>

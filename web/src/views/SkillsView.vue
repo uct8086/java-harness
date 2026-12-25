@@ -7,7 +7,9 @@ import PageHeader from '@/components/ui/PageHeader.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import AppDrawer from '@/components/ui/AppDrawer.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import CopyPill from '@/components/ui/CopyPill.vue'
 import Markdown from '@/components/Markdown.vue'
+import SkillCard from '@/components/skills/SkillCard.vue'
 import SkillEditDialog from '@/components/skills/SkillEditDialog.vue'
 import { useToast } from '@/composables/useToast'
 
@@ -263,37 +265,18 @@ onMounted(load)
       </template>
     </EmptyState>
     <div v-else class="skill-grid">
-      <article
+      <SkillCard
         v-for="card in skillCards"
         :key="card.skill.name"
-        class="skill-card card stagger-item"
-        :class="{ active: drawerOpen && selected?.name === card.skill.name }"
-        :style="{ '--i': card.index }"
-      >
-        <button type="button" class="skill-card-main" @click="selectSkill(card.skill)">
-          <span class="skill-index mono">{{ card.number }}</span>
-          <span class="skill-body">
-            <span class="skill-name mono">{{ card.skill.name }}</span>
-            <span class="skill-tags">
-              <span
-                v-for="(token, ti) in card.tokens"
-                :key="ti"
-                class="meta-tag"
-                :class="token.muted ? 'meta-tag-muted' : 'meta-tag-accent'"
-              >{{ token.text }}</span>
-            </span>
-            <span class="skill-desc">{{ card.skill.description || '（无描述）' }}</span>
-          </span>
-          <span class="skill-arrow mono" aria-hidden="true">→</span>
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm skill-edit-btn"
-          :aria-label="`编辑技能「${card.skill.name}」的分类与信息`"
-          title="编辑分类/信息"
-          @click.stop="openEdit(card.skill)"
-        >编辑</button>
-      </article>
+        :skill="card.skill"
+        :number="card.number"
+        :tokens="card.tokens"
+        :index="card.index"
+        :active="drawerOpen && selected?.name === card.skill.name"
+        @view="selectSkill"
+        @edit="openEdit"
+        @show-all="selectSkill"
+      />
     </div>
 
     <AppModal
@@ -441,7 +424,15 @@ onMounted(load)
             <dl class="skill-meta-list">
               <div class="skill-meta-row">
                 <dt class="skill-meta-key"><span class="mono">NAME</span> 名称</dt>
-                <dd class="skill-meta-val mono">{{ selected.name }}</dd>
+                <dd class="skill-meta-val skill-meta-name">
+                  <CopyPill
+                    :value="selected.name"
+                    prefix="NAME"
+                    copy-title="复制技能名称"
+                    :aria-label="`复制技能名称 ${selected.name}`"
+                    success-text="已复制技能名称"
+                  />
+                </dd>
               </div>
               <div class="skill-meta-row">
                 <dt class="skill-meta-key"><span class="mono">CATEGORY</span> 分类 / 子类</dt>
@@ -538,86 +529,8 @@ onMounted(load)
 
 .skill-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 12px;
-}
-
-.skill-card {
-  display: flex;
-  align-items: stretch;
-  width: 100%;
-  padding: 0;
-  text-align: left;
-  font: inherit;
-  color: inherit;
-  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
-}
-
-.skill-card:hover {
-  border-color: var(--accent-line);
-  box-shadow: 0 8px 20px rgba(20, 26, 46, .08);
-  transform: translateY(-1px);
-}
-
-.skill-card.active {
-  border-color: var(--primary-line);
-  background: linear-gradient(180deg, var(--panel), var(--primary-soft));
-}
-
-.skill-card-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: flex-start;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 11px;
-  padding: 13px 8px 13px 14px;
-  border: 0;
-  border-radius: var(--radius-lg);
-  background: transparent;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.skill-card-main:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -3px;
-}
-
-.skill-edit-btn {
-  align-self: flex-start;
-  flex-shrink: 0;
-  margin: 9px 10px 0 0;
-  white-space: nowrap;
-}
-
-.skill-index {
-  flex-shrink: 0;
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--accent-line);
-  border-radius: 50%;
-  color: var(--accent);
-  font-size: 10px;
-}
-
-.skill-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 5px;
-}
-
-.skill-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-  overflow-wrap: anywhere;
 }
 
 .skill-tags {
@@ -631,26 +544,6 @@ onMounted(load)
   border-style: dashed;
   background: transparent;
   color: var(--text-faint);
-}
-
-.skill-desc {
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
-}
-
-.skill-arrow {
-  flex-shrink: 0;
-  padding-top: 2px;
-  color: var(--text-faint);
-  font-size: 12px;
-  transition: transform .15s ease, color .15s ease;
-}
-
-.skill-card:hover .skill-arrow {
-  color: var(--accent);
-  transform: translateX(2px);
 }
 
 .skill-textarea {
@@ -720,6 +613,10 @@ onMounted(load)
   line-height: 1.6;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+.skill-meta-name {
+  max-width: 360px;
 }
 
 .skill-meta-empty {
