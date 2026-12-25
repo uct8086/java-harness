@@ -78,7 +78,7 @@ async function doConsolidate() {
   consolidating.value = true
   try {
     const r = await consolidateMemory()
-    toast.ok(`已从最近对话总结出 ${r?.saved ?? 0} 条记忆`)
+    toast.ok(`总结完成：共 ${r?.saved ?? 0} 条记忆变更（新增/更新/合并/归档）`)
     await load()
   } catch (e) {
     toast.err(apiErrorMessage(e, '总结失败'))
