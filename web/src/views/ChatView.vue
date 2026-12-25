@@ -1,10 +1,18 @@
 <script setup>
-import { ref, shallowRef, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
-import { chatWithContext, stopChatStream, listSessions, createSession, getSessionMessages } from '@/api/client'
+import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import {
+  chatWithContext,
+  stopChatStream,
+  resolveToolApproval,
+  listSessions,
+  createSession,
+  getSessionMessages
+} from '@/api/client'
 import { formatNumber, formatCost } from '@/utils/format'
 import { normalizeCitations, apiErrorMessage } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import AppModal from '@/components/ui/AppModal.vue'
 import Markdown from '@/components/Markdown.vue'
 import CitationsPanel from '@/components/CitationsPanel.vue'
 import { useToast } from '@/composables/useToast'
@@ -20,6 +28,18 @@ const stopping = shallowRef(false)
 const messages = ref([]) // AgentMessage[] { role, content, toolCalls, toolCallId }
 const lastResult = ref(null) // last AgentLoopResult (tool calls + token usage)
 const streamEl = ref(null)
+// DEFAULT-mode tool approvals waiting for the user (SSE `approval_required`).
+const approvals = ref([])
+const approvalNow = ref(Date.now())
+const approvalSubmitting = ref(false)
+let approvalTimer = null
+
+const currentApproval = computed(() => approvals.value[0] || null)
+const approvalRemaining = computed(() => {
+  const current = currentApproval.value
+  if (!current) return 0
+  return Math.max(0, Math.ceil((current.deadline - approvalNow.value) / 1000))
+})
 
 // Active SSE AbortController, aborted when the view unmounts.
 let activeController = null
@@ -69,7 +89,11 @@ async function loadMessages() {
   }
 }
 
-watch(sessionId, loadMessages)
+watch(sessionId, (nextId, prevId) => {
+  // Switching to a different existing session must close any stale approval panel.
+  if (prevId && nextId !== prevId) clearApprovals()
+  loadMessages()
+})
 
 async function ensureSession() {
   if (!sessionId.value) await newSession()
@@ -82,6 +106,7 @@ async function send() {
   stopping.value = false
   userStopped = false
   stopNoticeShown = false
+  clearApprovals()
   const seq = ++sendSeq
   lastResult.value = null
   const text = prompt.value
@@ -165,9 +190,101 @@ async function send() {
     loading.value = false
     stopping.value = false
     userStopped = false
+    clearApprovals()
     if (assistantMsg.stopped && !stopNoticeShown) {
       notifyStoppedOnce()
     }
+  }
+}
+
+// ---------- DEFAULT-mode tool approval panel ----------
+
+function startApprovalClock() {
+  if (approvalTimer) return
+  approvalNow.value = Date.now()
+  approvalTimer = setInterval(() => {
+    approvalNow.value = Date.now()
+  }, 250)
+}
+
+function stopApprovalClock() {
+  if (approvalTimer) {
+    clearInterval(approvalTimer)
+    approvalTimer = null
+  }
+}
+
+function clearApprovals() {
+  approvals.value = []
+  approvalSubmitting.value = false
+  stopApprovalClock()
+}
+
+function enqueueApproval(payload) {
+  if (!payload || !payload.approvalId) return
+  if (approvals.value.some((a) => a.approvalId === payload.approvalId)) return
+  const timeoutSeconds = Number(payload.timeoutSeconds) > 0 ? Number(payload.timeoutSeconds) : 60
+  approvals.value.push({
+    approvalId: payload.approvalId,
+    toolName: payload.toolName || 'tool',
+    category: payload.category || 'UNKNOWN',
+    arguments: payload.arguments || {},
+    timeoutSeconds,
+    message: payload.message || '',
+    deadline: Date.now() + timeoutSeconds * 1000
+  })
+  startApprovalClock()
+}
+
+function takeApproval(approvalId) {
+  const index = approvals.value.findIndex((a) => a.approvalId === approvalId)
+  if (index < 0) return null
+  const [removed] = approvals.value.splice(index, 1)
+  if (!approvals.value.length) stopApprovalClock()
+  else approvalNow.value = Date.now()
+  return removed
+}
+
+function notifyApprovalOutcome(item, status) {
+  if (!item) return
+  if (status === 'APPROVED') {
+    toast.ok(`已允许执行 ${item.toolName}`)
+  } else if (status === 'DENIED') {
+    toast.info(`已拒绝执行 ${item.toolName}`)
+  } else if (status === 'TIMEOUT') {
+    toast.warn(`审批超时：${item.toolName} 未执行`)
+  } else if (status === 'CANCELLED') {
+    toast.info(`审批已取消：${item.toolName} 未执行`)
+  }
+}
+
+function formatApprovalArgs(item) {
+  try {
+    const text = JSON.stringify(item?.arguments ?? {}, null, 2) || '{}'
+    return text.length > 4000 ? text.slice(0, 4000) + '\n…' : text
+  } catch (e) {
+    return '{}'
+  }
+}
+
+async function resolveApproval(decision) {
+  const current = currentApproval.value
+  if (!current || approvalSubmitting.value) return
+  approvalSubmitting.value = true
+  try {
+    await resolveToolApproval(current.approvalId, decision)
+    const removed = takeApproval(current.approvalId)
+    if (removed) notifyApprovalOutcome(removed, decision === 'approve' ? 'APPROVED' : 'DENIED')
+  } catch (e) {
+    const status = e?.response?.status
+    if (status === 404 || status === 409) {
+      const removed = takeApproval(current.approvalId)
+      if (removed) toast.warn('该审批已处理、已超时或已失效')
+    } else {
+      toast.err(apiErrorMessage(e, '提交审批失败，请重试'))
+    }
+  } finally {
+    approvalSubmitting.value = false
   }
 }
 
@@ -199,6 +316,7 @@ async function stop() {
   if (!loading.value || stopping.value) return
   stopping.value = true
   userStopped = true
+  clearApprovals()
   const seq = sendSeq
   const sid = sessionId.value
   try {
@@ -311,6 +429,16 @@ async function sendStream(text, assistantMsg, controller) {
             await nextTick()
             scrollBottom()
           }
+        } else if (eventName === 'approval_required') {
+          // Backend paused a side-effecting tool and waits for a user decision.
+          if (typeof payload === 'object' && payload) {
+            enqueueApproval(payload)
+          }
+        } else if (eventName === 'approval_resolved') {
+          if (typeof payload === 'object' && payload && payload.approvalId) {
+            const removed = takeApproval(payload.approvalId)
+            if (removed) notifyApprovalOutcome(removed, payload.status)
+          }
         } else if (eventName === 'done') {
           // payload is { sessionId, inputTokens, outputTokens, totalTokens, cost, citations }
           if (typeof payload === 'object' && payload) {
@@ -408,6 +536,7 @@ function onKey(e) {
 onMounted(loadSessions)
 
 onBeforeUnmount(() => {
+  clearApprovals()
   if (loading.value) {
     // Ask the backend to stop the in-flight run as well, so it does not keep generating.
     // Suppress any error/stop toast since the view is going away.
@@ -560,6 +689,62 @@ onBeforeUnmount(() => {
         rows="3"
       ></textarea>
     </section>
+
+    <AppModal
+      :open="!!currentApproval"
+      persistent
+      size="md"
+      eyebrow="TOOL APPROVAL"
+      :title="currentApproval ? `允许执行工具 ${currentApproval.toolName}？` : '工具执行审批'"
+      :subtitle="currentApproval?.message || '该工具具有外部副作用，需要你的明确批准后才会执行。'"
+    >
+      <div v-if="currentApproval" class="approval-body">
+        <div class="approval-meta">
+          <div class="approval-meta-item">
+            <span class="mono approval-label">TOOL</span>
+            <span class="mono approval-value">{{ currentApproval.toolName }}</span>
+          </div>
+          <div class="approval-meta-item">
+            <span class="mono approval-label">CATEGORY</span>
+            <span class="badge badge-info">{{ currentApproval.category }}</span>
+          </div>
+          <div class="approval-meta-item">
+            <span class="mono approval-label">TIMEOUT</span>
+            <span
+              class="mono approval-value"
+              :class="{ 'approval-expired': approvalRemaining <= 0 }"
+            >
+              {{ approvalRemaining > 0 ? `剩余 ${approvalRemaining} 秒` : '已超时，等待服务端结束…' }}
+            </span>
+          </div>
+        </div>
+        <div>
+          <div class="mono approval-label approval-section-label">参数摘要（已脱敏/截断）</div>
+          <pre class="code-block approval-args">{{ formatApprovalArgs(currentApproval) }}</pre>
+        </div>
+        <p class="muted small approval-hint">
+          批准仅对本次工具调用生效一次；拒绝、超时或取消都不会执行该工具。如需终止整轮对话，请使用「停止生成」。
+        </p>
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="btn btn-danger-solid"
+          :disabled="approvalSubmitting || approvalRemaining <= 0"
+          @click="resolveApproval('deny')"
+        >
+          {{ approvalSubmitting ? '处理中…' : '拒绝' }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          :disabled="approvalSubmitting || approvalRemaining <= 0"
+          @click="resolveApproval('approve')"
+        >
+          {{ approvalSubmitting ? '处理中…' : '允许执行' }}
+        </button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -824,6 +1009,61 @@ onBeforeUnmount(() => {
 
 .stop-btn {
   min-width: 104px;
+}
+
+.approval-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.approval-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.approval-meta-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.approval-label {
+  font-size: 9px;
+  letter-spacing: .12em;
+  color: var(--text-muted);
+}
+
+.approval-value {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.approval-expired {
+  color: var(--danger);
+}
+
+.approval-section-label {
+  margin-bottom: 6px;
+}
+
+.approval-args {
+  max-height: 220px;
+  margin: 0;
+  overflow: auto;
+}
+
+.approval-hint {
+  margin: 0;
+  line-height: 1.55;
 }
 
 @media (max-width: 640px) {

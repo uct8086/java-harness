@@ -837,6 +837,10 @@ export const EVAL_GLOSSARY = {
     title: '自定义用例 / 回灌',
     text: '保存在 eval_custom_case 的数据库自定义用例（多由 Trial/Trace/Session 脱敏回灌生成）；可删除，不影响 YAML 套件用例。'
   },
+  'custom.edit': {
+    title: '编辑自定义用例',
+    text: '打开编辑弹窗修改已有 eval_custom_case（PUT /api/eval/cases/{caseId}，保存会自增用例版本）；保留来源与未展示字段，YAML 用例不可编辑。'
+  },
   'custom.delete': {
     title: '删除自定义用例',
     text: '仅删除 eval_custom_case 中的该行，不删除 YAML 用例，操作不可撤销；删除后套件列表与详情即时刷新。'
@@ -1088,6 +1092,80 @@ export const EVAL_GLOSSARY = {
   'canary.baseline': {
     title: 'Canary 与基线',
     text: 'Canary 运行与普通运行使用同一基线规则：仅选择同套件 COMPLETED 运行（或 run.baselineRunId）；告警口径由 Canary 事件与门禁/阈值决定。'
+  },
+
+  // ---------- P2-B: judge human review & calibration ----------
+  'trialDrawer.review': {
+    title: '人工复核 Judge Review',
+    text: '评测用户对 trial 的人工判定（通过/不通过 + 可选评分/备注）；单 trial 仅保留一条复核，后写覆盖并更新 reviewer 与 judge 快照（不保留历史版本）。'
+  },
+  'trialDrawer.review.humanPass': {
+    title: '人工判定 humanPass',
+    text: '人工对 trial 是否通过的判定（必填）：true=通过 / false=不通过；用于与 judge 判定计算一致率与 Cohen\'s kappa。'
+  },
+  'trialDrawer.review.humanScore': {
+    title: '人工评分 humanScore（可选）',
+    text: '可选的人工质量分，范围 0..1（保留 4 位小数）；留空保存为空，不参与一致率/混淆矩阵计算。'
+  },
+  'trialDrawer.review.note': {
+    title: '复核备注 note（可选）',
+    text: '可选备注（最多 1000 字符）；保存时规范化换行并去除控制字符，留空保存为 null。'
+  },
+  'trialDrawer.review.judgeSnapshot': {
+    title: 'judge 判定快照',
+    text: '保存复核时从 trial scores 提取的 judge 结果快照：优先单个 llm-judge/judge-v1 的 PASS/FAIL；无 judge 或 judge ERROR/SKIP 时回退 trial 的 SCORED_PASS/SCORED_FAIL（judgeSource 标明口径）；多 judge 冲突也回退整体判定。非 PASS/FAIL verdict 不产生可判定 judge 标签。'
+  },
+  'trialDrawer.review.agrees': {
+    title: '与 judge 是否一致',
+    text: '人工判定与 judge 快照的 PASS/FAIL 是否一致；任一方不可判定（如 LIMIT/UNSCORED 或 judge ERROR）时为“不可判定”，不计入一致率分母。'
+  },
+  'trialDrawer.review.reviewer': {
+    title: '复核人 / 时间',
+    text: '最近一次保存复核的评测用户与时间（createdAt 首次复核，updatedAt 最近更新）。'
+  },
+  'trialDrawer.review.delete': {
+    title: '删除人工复核',
+    text: '删除当前 trial 的唯一复核记录（需要二次确认）；不会删除 trial 或 judge 评分，删除后该 trial 回到未复核状态。'
+  },
+  'calibration.panel': {
+    title: 'Judge 校准摘要',
+    text: '基于当前运行（runId）的 trial 与人工复核实时计算：reviewedCount、coverage、混淆矩阵、agreementRate 与 Cohen\'s kappa；只统计 SCORED_PASS/SCORED_FAIL 且人工/judge 双方可判定的样本。'
+  },
+  'calibration.reviewedCount': {
+    title: 'reviewedCount 已复核',
+    text: '该 run 中存在人工复核记录的 trial 数（含非 SCORED_PASS/SCORED_FAIL 的 trial）。'
+  },
+  'calibration.coverage': {
+    title: 'coverage 复核覆盖率',
+    text: 'reviewedScoredCount / totalScoredTrials（仅 SCORED_PASS/SCORED_FAIL 的可校准 trial）；分母为 0 时为 null。'
+  },
+  'calibration.agreementRate': {
+    title: 'agreementRate 一致率',
+    text: '(TP + TN) / decisiveReviewedCount，只统计人工与可判定 judge 标签都存在的样本；分母为 0 时为 null。'
+  },
+  'calibration.cohenKappa': {
+    title: 'Cohen\'s kappa',
+    text: '二分类 PASS/FAIL 的 Cohen kappa（正类=PASS）：(po − pe)/(1 − pe)；样本为 0 或单类别退化（pe=1，分母为 0）时为 null（不可判定，不伪造 0）。小样本/类别不均衡时 kappa 不稳定，需结合混淆矩阵与样本量解读。'
+  },
+  'calibration.confusionMatrix': {
+    title: '混淆矩阵（human vs judge）',
+    text: '正类=PASS，actual=humanPass，predicted=judgePass。TP=humanPass&judgePass；TN=humanFail&judgeFail；FP=humanFail&judgePass（judge 误判通过）；FN=humanPass&judgeFail（judge 误判失败）。'
+  },
+  'calibration.unreviewed': {
+    title: 'unreviewed 未复核',
+    text: '尚未人工复核的 trial 数（unreviewedCount 全部 trial，unreviewedScoredCount 仅可校准 trial）；excludedFromAgreementCount 为已复核但无可判定 judge 标签的样本。'
+  },
+  'calibration.judgeSourceCounts': {
+    title: 'judgeSourceCounts 口径分布',
+    text: '一致率分母中各 judge 标签来源计数：llm-judge 为真实 judge 结果，trial-verdict-fallback / trial-verdict-multi-judge 为回退到整体 SCORED_PASS/FAIL 的样本（用于透明标注口径）。'
+  },
+  'calibration.slices': {
+    title: '按 category / risk 切片',
+    text: '按 trial evidence 中 case 的 category / risk 分组计算相同校准指标；缺失时归入 uncategorized / unspecified。'
+  },
+  'calibration.empty': {
+    title: '暂无校准数据',
+    text: '当前运行没有可校准的 trial 或尚未人工复核；打开 Trial 抽屉完成人工复核后会自动刷新校准摘要。'
   }
 }
 

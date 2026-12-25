@@ -5,7 +5,12 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import AppTooltip from '@/components/ui/AppTooltip.vue'
 import Markdown from '@/components/Markdown.vue'
 import EvalVerdictBadge from './EvalVerdictBadge.vue'
-import { getEvalTrial } from '@/api/client'
+import {
+  deleteEvalJudgeReview,
+  getEvalJudgeReview,
+  getEvalTrial,
+  saveEvalJudgeReview
+} from '@/api/client'
 import { apiErrorMessage, shortId, truncateText } from '@/utils/display'
 import {
   formatCost,
@@ -26,7 +31,7 @@ const props = defineProps({
   trialId: { type: String, default: '' }
 })
 
-const emit = defineEmits(['close', 'draft-case'])
+const emit = defineEmits(['close', 'draft-case', 'review-saved'])
 
 const toast = useToast()
 const loading = shallowRef(false)
@@ -34,6 +39,15 @@ const error = shallowRef('')
 const detail = ref(null)
 const expandedOutputs = reactive(new Set())
 let seq = 0
+
+const review = ref(null)
+const reviewLoading = shallowRef(false)
+const reviewSaving = shallowRef(false)
+const reviewDeleting = shallowRef(false)
+const reviewError = shallowRef('')
+const reviewConfirmDelete = shallowRef(false)
+const reviewForm = reactive({ humanPass: null, humanScore: '', note: '' })
+let reviewSeq = 0
 
 const evidence = computed(() => detail.value?.evidence || null)
 const traceIds = computed(() =>
@@ -218,6 +232,7 @@ async function loadTrial(id) {
   loading.value = true
   error.value = ''
   expandedOutputs.clear()
+  loadReview(id)
   try {
     const result = await getEvalTrial(id)
     if (mySeq !== seq) return
@@ -233,6 +248,120 @@ async function loadTrial(id) {
   }
 }
 
+function resetReviewForm() {
+  reviewForm.humanPass = null
+  reviewForm.humanScore = ''
+  reviewForm.note = ''
+  reviewConfirmDelete.value = false
+}
+
+function hydrateReviewForm(view) {
+  if (!view) {
+    resetReviewForm()
+    return
+  }
+  reviewForm.humanPass = view.humanPass === true ? true : (view.humanPass === false ? false : null)
+  reviewForm.humanScore = view.humanScore != null ? String(view.humanScore) : ''
+  reviewForm.note = view.note ? String(view.note) : ''
+  reviewConfirmDelete.value = false
+}
+
+async function loadReview(id) {
+  if (!id) return
+  const myReviewSeq = ++reviewSeq
+  reviewLoading.value = true
+  reviewError.value = ''
+  review.value = null
+  resetReviewForm()
+  try {
+    const result = await getEvalJudgeReview(id)
+    if (myReviewSeq !== reviewSeq) return
+    review.value = result || null
+    hydrateReviewForm(review.value)
+  } catch (cause) {
+    if (myReviewSeq !== reviewSeq) return
+    const status = cause?.response?.status
+    if (status === 404) {
+      review.value = null
+      resetReviewForm()
+    } else {
+      reviewError.value = apiErrorMessage(cause, '加载人工复核失败')
+    }
+  } finally {
+    if (myReviewSeq === reviewSeq) reviewLoading.value = false
+  }
+}
+
+async function saveReview() {
+  const trialIdValue = detail.value?.id || props.trialId
+  if (!trialIdValue || reviewSaving.value || reviewDeleting.value) return
+  if (typeof reviewForm.humanPass !== 'boolean') {
+    reviewError.value = '请先选择人工判定：通过或不通过。'
+    toast.warn(reviewError.value)
+    return
+  }
+  let humanScore = null
+  const rawScore = String(reviewForm.humanScore ?? '').trim()
+  if (rawScore !== '') {
+    const parsed = Number(rawScore)
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+      reviewError.value = '人工评分 humanScore 必须在 0 到 1 之间。'
+      toast.warn(reviewError.value)
+      return
+    }
+    humanScore = parsed
+  }
+  const note = String(reviewForm.note ?? '').trim()
+  if (note.length > 1000) {
+    reviewError.value = '复核备注最多 1000 字符。'
+    toast.warn(reviewError.value)
+    return
+  }
+  reviewSaving.value = true
+  reviewError.value = ''
+  try {
+    const payload = { humanPass: reviewForm.humanPass }
+    if (humanScore != null) payload.humanScore = humanScore
+    if (note) payload.note = note
+    const saved = await saveEvalJudgeReview(trialIdValue, payload)
+    review.value = saved || null
+    hydrateReviewForm(review.value)
+    toast.ok('已保存人工复核。')
+    emit('review-saved', trialIdValue)
+  } catch (cause) {
+    const message = apiErrorMessage(cause, '保存人工复核失败')
+    reviewError.value = message
+    toast.err(message)
+  } finally {
+    reviewSaving.value = false
+  }
+}
+
+async function deleteReview() {
+  const trialIdValue = detail.value?.id || props.trialId
+  if (!trialIdValue || reviewSaving.value || reviewDeleting.value) return
+  reviewDeleting.value = true
+  reviewError.value = ''
+  try {
+    await deleteEvalJudgeReview(trialIdValue)
+    review.value = null
+    resetReviewForm()
+    toast.ok('已删除人工复核。')
+    emit('review-saved', trialIdValue)
+  } catch (cause) {
+    const status = cause?.response?.status
+    if (status === 404) {
+      review.value = null
+      resetReviewForm()
+    }
+    const message = apiErrorMessage(cause, '删除人工复核失败')
+    reviewError.value = message
+    toast.err(message)
+  } finally {
+    reviewDeleting.value = false
+  }
+}
+
 watch(
   [() => props.open, () => props.trialId],
   ([open, id]) => {
@@ -240,9 +369,14 @@ watch(
       loadTrial(id)
     } else if (!open) {
       seq++
+      reviewSeq++
       loading.value = false
+      reviewLoading.value = false
       error.value = ''
+      reviewError.value = ''
       detail.value = null
+      review.value = null
+      resetReviewForm()
       expandedOutputs.clear()
     }
   },
@@ -251,6 +385,7 @@ watch(
 
 onBeforeUnmount(() => {
   seq++
+  reviewSeq++
 })
 </script>
 
@@ -425,6 +560,175 @@ onBeforeUnmount(() => {
             </details>
           </article>
         </div>
+      </section>
+
+      <section class="detail-section">
+        <h3 class="detail-title">
+          <AppTooltip v-bind="glossaryTip('trialDrawer.review')">人工复核 Judge Review</AppTooltip>
+          <span v-if="review" class="count mono">{{ review.humanPass ? 'PASS' : 'FAIL' }}</span>
+        </h3>
+
+        <p v-if="reviewLoading" class="muted small">正在读取人工复核…</p>
+
+        <template v-else>
+          <div v-if="reviewError" class="turn-error review-error" role="alert">{{ reviewError }}</div>
+
+          <div v-if="review" class="review-summary">
+            <div class="review-summary-row">
+              <span class="badge" :class="review.humanPass ? 'badge-success' : 'badge-danger'">
+                <AppTooltip v-bind="glossaryTip('trialDrawer.review.humanPass')" :underline="false">
+                  人工判定 · {{ review.humanPass ? '通过' : '不通过' }}
+                </AppTooltip>
+              </span>
+              <span
+                v-if="review.judgeVerdict"
+                class="badge"
+                :class="
+                  review.judgePass === true
+                    ? 'badge-success'
+                    : review.judgePass === false
+                      ? 'badge-danger'
+                      : ''
+                "
+              >
+                <AppTooltip v-bind="glossaryTip('trialDrawer.review.judgeSnapshot')" :underline="false">
+                  judge 快照 · {{ review.judgeVerdict }}
+                  {{ review.judgePass === true ? '(PASS)' : review.judgePass === false ? '(FAIL)' : '(不可判定)' }}
+                </AppTooltip>
+              </span>
+              <span class="meta-tag mono">
+                <AppTooltip v-bind="glossaryTip('trialDrawer.review.agrees')">
+                  {{
+                    review.agreesWithJudge === true
+                      ? '与 judge 一致'
+                      : review.agreesWithJudge === false
+                        ? '与 judge 不一致'
+                        : '与 judge 不可判定'
+                  }}
+                </AppTooltip>
+              </span>
+              <span v-if="review.judgeSource" class="meta-tag mono">
+                <AppTooltip v-bind="glossaryTip('trialDrawer.review.judgeSnapshot')">
+                  source · {{ review.judgeSource }}
+                </AppTooltip>
+              </span>
+            </div>
+            <p class="review-meta mono">
+              <AppTooltip v-bind="glossaryTip('trialDrawer.review.reviewer')">
+                reviewer · {{ review.reviewerUsername || '—' }} (id {{ review.reviewerUserId ?? '—' }}) ·
+                updated {{ formatDateTime(review.updatedAt) }}
+              </AppTooltip>
+              <span v-if="review.humanScore != null">· score {{ formatScore(review.humanScore) }}</span>
+            </p>
+            <p v-if="review.note" class="review-note">{{ review.note }}</p>
+          </div>
+          <p v-else class="muted small">
+            尚未人工复核；保存后将作为该 trial 的唯一复核记录（后写覆盖）。
+          </p>
+
+          <div class="review-form">
+            <div class="review-toggle-row">
+              <span class="turn-label mono">
+                <AppTooltip v-bind="glossaryTip('trialDrawer.review.humanPass')">人工判定</AppTooltip>
+              </span>
+              <button
+                type="button"
+                class="btn btn-sm review-toggle"
+                :class="{ 'btn-primary': reviewForm.humanPass === true }"
+                :aria-pressed="reviewForm.humanPass === true"
+                :disabled="reviewSaving || reviewDeleting"
+                @click="reviewForm.humanPass = true"
+              >
+                通过
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm review-toggle"
+                :class="{ 'btn-danger': reviewForm.humanPass === false }"
+                :aria-pressed="reviewForm.humanPass === false"
+                :disabled="reviewSaving || reviewDeleting"
+                @click="reviewForm.humanPass = false"
+              >
+                不通过
+              </button>
+            </div>
+            <div class="review-inputs">
+              <label class="review-field">
+                <span class="turn-label mono">
+                  <AppTooltip v-bind="glossaryTip('trialDrawer.review.humanScore')">
+                    humanScore（可选 0..1）
+                  </AppTooltip>
+                </span>
+                <input
+                  v-model="reviewForm.humanScore"
+                  type="number"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  class="input review-score-input"
+                  placeholder="0..1"
+                  :disabled="reviewSaving || reviewDeleting"
+                />
+              </label>
+              <label class="review-field review-field-note">
+                <span class="turn-label mono">
+                  <AppTooltip v-bind="glossaryTip('trialDrawer.review.note')">
+                    note（可选，最多 1000 字符）
+                  </AppTooltip>
+                </span>
+                <textarea
+                  v-model="reviewForm.note"
+                  class="textarea review-textarea"
+                  rows="2"
+                  maxlength="1000"
+                  placeholder="人工复核备注…"
+                  :disabled="reviewSaving || reviewDeleting"
+                ></textarea>
+              </label>
+            </div>
+            <div class="review-actions">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="reviewSaving || reviewDeleting"
+                @click="saveReview"
+              >
+                {{ reviewSaving ? '保存中…' : '保存人工复核' }}
+              </button>
+              <template v-if="review">
+                <button
+                  v-if="!reviewConfirmDelete"
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  :disabled="reviewSaving || reviewDeleting"
+                  @click="reviewConfirmDelete = true"
+                >
+                  <AppTooltip v-bind="glossaryTip('trialDrawer.review.delete')" :underline="false">
+                    删除复核
+                  </AppTooltip>
+                </button>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    :disabled="reviewDeleting"
+                    @click="deleteReview"
+                  >
+                    {{ reviewDeleting ? '删除中…' : '确认删除' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="reviewDeleting"
+                    @click="reviewConfirmDelete = false"
+                  >
+                    取消
+                  </button>
+                </template>
+              </template>
+            </div>
+          </div>
+        </template>
       </section>
 
       <section class="detail-section">
@@ -1217,8 +1521,106 @@ onBeforeUnmount(() => {
   max-height: 420px;
 }
 
+.review-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: rgba(251, 239, 217, .4);
+}
+
+.review-summary-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.review-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.review-note {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.review-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 9px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: rgba(248, 243, 232, .55);
+}
+
+.review-toggle-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.review-toggle {
+  min-width: 64px;
+}
+
+.review-inputs {
+  display: grid;
+  grid-template-columns: minmax(120px, 160px) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.review-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.review-score-input {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.review-textarea {
+  padding: 6px 8px;
+  font-size: 12px;
+  min-height: 52px;
+}
+
+.review-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.review-error {
+  margin-bottom: 6px;
+}
+
 @media (max-width: 720px) {
   .turn-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .review-inputs {
     grid-template-columns: 1fr;
   }
 }

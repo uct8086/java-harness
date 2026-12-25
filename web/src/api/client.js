@@ -44,6 +44,11 @@ export const chatWithContext = (prompt, sessionId, additionalContext, options = 
 export const stopChatStream = (sessionId) =>
   http.post('/chat/stream/stop', { sessionId }).then(r => r.data)
 
+// Resolve a pending DEFAULT-mode tool approval.
+// decision: 'approve' | 'deny'
+export const resolveToolApproval = (approvalId, decision) =>
+  http.post(`/chat/approvals/${encodeURIComponent(approvalId)}`, { decision }).then(r => r.data)
+
 // ---------- Sessions ----------
 export const listSessions = (offset = 0, limit = 20) =>
   http.get('/sessions', { params: { offset, limit } }).then(r => r.data)
@@ -246,6 +251,32 @@ export const runEvalCanary = () =>
 
 export const listEvalCanaryEvents = (params = {}) =>
   http.get('/eval/canary/events', { params }).then(r => r.data)
+
+// ---------- Evaluation P2-B: LLM judge human review + calibration ----------
+// GET /eval/trials/{trialId}/judge-review -> JudgeReviewView (404 when not reviewed yet)
+export const getEvalJudgeReview = (trialId) =>
+  http.get(`/eval/trials/${encodeURIComponent(trialId)}/judge-review`).then(r => r.data)
+
+// POST /eval/trials/{trialId}/judge-review body { humanPass, humanScore?, note? }
+// Single review per trial: the latest write overwrites reviewer info and judge snapshot.
+export const saveEvalJudgeReview = (trialId, payload = {}) => {
+  const body = { humanPass: payload?.humanPass === true }
+  if (payload?.humanScore !== undefined && payload.humanScore !== null && payload.humanScore !== '') {
+    body.humanScore = Number(payload.humanScore)
+  }
+  if (payload?.note !== undefined && payload.note !== null) {
+    body.note = String(payload.note)
+  }
+  return http.post(`/eval/trials/${encodeURIComponent(trialId)}/judge-review`, body).then(r => r.data)
+}
+
+// DELETE /eval/trials/{trialId}/judge-review -> { deleted: true }
+export const deleteEvalJudgeReview = (trialId) =>
+  http.delete(`/eval/trials/${encodeURIComponent(trialId)}/judge-review`).then(r => r.data)
+
+// GET /eval/calibration?runId= or ?suiteId= -> CalibrationReport (one filter required)
+export const getEvalCalibration = (params = {}) =>
+  http.get('/eval/calibration', { params }).then(r => r.data)
 
 // ---------- MCP (Model Context Protocol) ----------
 export const listMcpServers = () =>

@@ -11,7 +11,7 @@ import EvalRunDetail from '@/components/eval/EvalRunDetail.vue'
 import EvalRunDialog from '@/components/eval/EvalRunDialog.vue'
 import EvalCaseDraftDialog from '@/components/eval/EvalCaseDraftDialog.vue'
 import EvalCanaryDialog from '@/components/eval/EvalCanaryDialog.vue'
-import { deleteEvalCase, getEvalCanaryStatus } from '@/api/client'
+import { deleteEvalCase, getEvalCanaryStatus, listEvalCases } from '@/api/client'
 import { useEvalSuites } from '@/composables/useEvalSuites'
 import { useEvalRuns } from '@/composables/useEvalRuns'
 import { useEvalRunActions } from '@/composables/useEvalRunActions'
@@ -30,6 +30,8 @@ const runDialogOpen = shallowRef(false)
 const runDialogSuiteId = shallowRef('')
 const draftDialogOpen = shallowRef(false)
 const draftInitialSource = shallowRef(null)
+const draftMode = shallowRef('create')
+const draftCustomCase = shallowRef(null)
 const canaryDialogOpen = shallowRef(false)
 const canaryStatus = shallowRef(null)
 const caseDeleteConfirm = reactive({ open: false, suiteId: '', caseId: '', caseName: '', loading: false })
@@ -154,7 +156,38 @@ function openDraftDialog(source = {}) {
   else if (src.traceId) initial.traceId = String(src.traceId)
   else if (src.sessionId) initial.sessionId = String(src.sessionId)
   draftInitialSource.value = Object.keys(initial).length ? initial : null
+  draftMode.value = 'create'
+  draftCustomCase.value = null
   draftDialogOpen.value = true
+}
+
+async function openEditCaseDialog(caseDef) {
+  const suiteId = suiteDetail.value?.id || ''
+  const caseId = caseDef?.id || ''
+  if (!suiteId || !caseId) return
+  let view = null
+  try {
+    const rows = await listEvalCases({ suiteId })
+    if (Array.isArray(rows)) {
+      view = rows.find((row) => String(row?.caseId || row?.case?.id || '') === String(caseId)) || null
+    }
+  } catch (error) {
+    toast.warn(`读取自定义用例详情失败，将按套件快照编辑：${apiErrorMessage(error, '请求失败')}`)
+  }
+  if (!suiteDetail.value || suiteDetail.value.id !== suiteId) return
+  draftInitialSource.value = null
+  draftMode.value = 'edit'
+  draftCustomCase.value = view || {
+    suiteId,
+    caseId,
+    version: caseDef?.version,
+    case: caseDef
+  }
+  draftDialogOpen.value = true
+}
+
+function closeDraftDialog() {
+  draftDialogOpen.value = false
 }
 
 async function onCaseSaved(payload) {
@@ -348,6 +381,7 @@ onMounted(() => {
       @close="closeSuiteDrawer"
       @retry="retrySuiteDetail"
       @run="runFromSuiteDrawer"
+      @edit-case="openEditCaseDialog"
       @delete-case="askDeleteCase"
     />
 
@@ -363,7 +397,9 @@ onMounted(() => {
       :open="draftDialogOpen"
       :initial-source="draftInitialSource"
       :suites="suites"
-      @close="draftDialogOpen = false"
+      :mode="draftMode"
+      :custom-case="draftCustomCase"
+      @close="closeDraftDialog"
       @saved="onCaseSaved"
     />
 

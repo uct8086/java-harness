@@ -18,7 +18,7 @@ const props = defineProps({
   suite: { type: Object, default: null }
 })
 
-const emit = defineEmits(['close', 'retry', 'run', 'delete-case'])
+const emit = defineEmits(['close', 'retry', 'run', 'edit-case', 'delete-case'])
 
 const toast = useToast()
 
@@ -312,16 +312,28 @@ const drawerSubtitle = computed(() => props.suite?.description || '')
                 <span v-if="item.unsupported" class="badge badge-warning">
                   <AppTooltip v-bind="glossaryTip('suite.unsupported')" :underline="false">UNSUPPORTED</AppTooltip>
                 </span>
-                <AppTooltip v-if="item.custom" v-bind="glossaryTip('custom.delete')" :focusable="false">
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-danger case-delete-btn"
-                    :aria-label="`删除自定义用例 ${item.id}`"
-                    @click.stop="emit('delete-case', item.raw)"
-                  >
-                    删除
-                  </button>
-                </AppTooltip>
+                <template v-if="item.custom">
+                  <AppTooltip v-bind="glossaryTip('custom.edit')" :focusable="false">
+                    <button
+                      type="button"
+                      class="btn btn-sm case-edit-btn"
+                      :aria-label="`编辑自定义用例 ${item.id}`"
+                      @click.stop="emit('edit-case', item.raw)"
+                    >
+                      编辑
+                    </button>
+                  </AppTooltip>
+                  <AppTooltip v-bind="glossaryTip('custom.delete')" :focusable="false">
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-danger case-delete-btn"
+                      :aria-label="`删除自定义用例 ${item.id}`"
+                      @click.stop="emit('delete-case', item.raw)"
+                    >
+                      删除
+                    </button>
+                  </AppTooltip>
+                </template>
               </div>
             </header>
 
@@ -537,7 +549,8 @@ const drawerSubtitle = computed(() => props.suite?.description || '')
   align-items: center;
 }
 
-.case-delete-btn {
+.case-delete-btn,
+.case-edit-btn {
   padding: 2px 8px;
   font-size: 11px;
 }

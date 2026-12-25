@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import AppTooltip from '@/components/ui/AppTooltip.vue'
-import { draftEvalCase, saveEvalCase } from '@/api/client'
+import { draftEvalCase, saveEvalCase, updateEvalCase } from '@/api/client'
 import { apiErrorMessage, shortId, truncateText } from '@/utils/display'
 import { EVAL_CASE_ID_RE, EVAL_SUITE_ID_RE } from '@/utils/evalFormat'
 import { glossaryText, glossaryTip } from '@/utils/evalGlossary'
@@ -18,12 +18,27 @@ const SOURCE_TYPES = [
 const props = defineProps({
   open: { type: Boolean, default: false },
   initialSource: { type: Object, default: null },
-  suites: { type: Array, default: () => [] }
+  suites: { type: Array, default: () => [] },
+  mode: { type: String, default: 'create' },
+  customCase: { type: Object, default: null }
 })
 
 const emit = defineEmits(['close', 'saved'])
 
 const toast = useToast()
+const isEdit = computed(() => props.mode === 'edit')
+const originalCaseId = computed(() => {
+  const raw = props.customCase
+  if (!raw || typeof raw !== 'object') return ''
+  return String(raw.caseId || raw.case?.id || raw.id || '').trim()
+})
+const modalTitle = computed(() => (isEdit.value ? '编辑自定义评测用例' : '从生产失败回灌评测用例'))
+const modalEyebrow = computed(() => (isEdit.value ? 'EVAL / EDIT CUSTOM CASE' : 'EVAL / BACKFILL DRAFT'))
+const modalSubtitle = computed(() =>
+  isEdit.value
+    ? '修改并保存已有自定义用例（PUT 更新并自增版本；保留未展示字段、来源信息与套件归属）'
+    : '从 Trial / Trace / Session 生成脱敏 Eval Case 草稿，人工复核后保存到评测套件'
+)
 
 // Source stage state
 const sourceType = shallowRef('trial')
@@ -244,6 +259,9 @@ const effectiveCaseIdError = computed(() => {
   if (!draft.value) return ''
   if (advancedDirty.value && advancedParse.value.error) return advancedParse.value.error
   const id = String(effectiveCase.value?.id ?? '').trim()
+  if (isEdit.value && originalCaseId.value && id !== originalCaseId.value) {
+    return '编辑模式下 case.id 不可修改（PUT 路径 caseId 必须与已有用例一致）'
+  }
   if (!id) return 'case.id 必填'
   if (!EVAL_CASE_ID_RE.test(id)) {
     return 'case.id 需为 1–128 位小写字母/数字/-/_，且以字母或数字开头'
@@ -296,9 +314,19 @@ const sourceInfo = computed(() => {
   const tools = Array.isArray(src.observedTools)
     ? src.observedTools.filter((item) => item != null && String(item).trim() !== '').map(String)
     : []
+  const typeLabel =
+    type === 'trial'
+      ? 'Trial'
+      : type === 'trace'
+        ? 'Trace'
+        : type === 'session'
+          ? 'Session'
+          : type === 'custom'
+            ? '自定义'
+            : '来源'
   return {
     type,
-    typeLabel: type === 'trial' ? 'Trial' : type === 'trace' ? 'Trace' : type === 'session' ? 'Session' : '来源',
+    typeLabel,
     trialId: src.trialId ? String(src.trialId) : '',
     traceId: src.traceId ? String(src.traceId) : '',
     sessionId: src.sessionId ? String(src.sessionId) : '',
@@ -408,6 +436,42 @@ function hydrateDraft(result) {
   if (!suiteOptions.value.some((option) => option.id === suiteChoice.value)) {
     suiteChoice.value = 'custom-cases'
   }
+  overwrite.value = false
+  saveError.value = ''
+  conflictHint.value = false
+  advancedDirty.value = false
+  advancedError.value = ''
+  advancedJson.value = formatJson(buildCase())
+}
+
+function hydrateEdit(customCase) {
+  const view = customCase && typeof customCase === 'object' ? customCase : {}
+  const caseDef = cloneCase(view.case && typeof view.case === 'object' ? view.case : view)
+  if (!caseDef.id && view.caseId) caseDef.id = String(view.caseId)
+  const suiteId = String(view.suiteId || props.suites?.[0]?.id || 'custom-cases').trim().toLowerCase()
+  const source = {}
+  if (view.sourceTrialId) source.trialId = String(view.sourceTrialId)
+  if (view.sourceTraceId) source.traceId = String(view.sourceTraceId)
+  if (view.sourceSessionId) source.sessionId = String(view.sourceSessionId)
+  const sourceTypeValue = source.trialId
+    ? 'trial'
+    : source.traceId
+      ? 'trace'
+      : source.sessionId
+        ? 'session'
+        : 'custom'
+  draft.value = {
+    suggestedSuiteId: suiteId,
+    case: caseDef,
+    source: { type: sourceTypeValue, ...source },
+    redaction: null,
+    mode: 'edit',
+    existingVersion: view.version != null ? view.version : caseDef.version
+  }
+  baseCase.value = cloneCase(caseDef)
+  hydrateForm(caseDef)
+  suiteChoice.value = suiteId
+  newSuiteId.value = ''
   overwrite.value = false
   saveError.value = ''
   conflictHint.value = false
@@ -529,18 +593,34 @@ async function submit() {
   }
   const suiteId = effectiveSuiteId.value
   const caseObj = prepareCase(effectiveCase.value)
+  const editing = isEdit.value
+  if (editing) {
+    const targetId = originalCaseId.value || caseId.value.trim()
+    if (!targetId) {
+      saveError.value = '缺少待编辑的 case.id'
+      return
+    }
+    caseObj.id = targetId
+  }
   const source = draft.value?.source && typeof draft.value.source === 'object' ? draft.value.source : {}
-  const payload = { suiteId, case: caseObj, overwrite: overwrite.value === true }
+  const payload = { suiteId, case: caseObj, overwrite: !editing && overwrite.value === true }
   if (source.traceId) payload.sourceTraceId = String(source.traceId)
   if (source.sessionId) payload.sourceSessionId = String(source.sessionId)
   if (source.trialId) payload.sourceTrialId = String(source.trialId)
 
   saving.value = true
   try {
-    const saved = await saveEvalCase(payload)
+    const saved = editing
+      ? await updateEvalCase(caseObj.id, payload, suiteId)
+      : await saveEvalCase(payload)
     const savedSuiteId = saved?.suiteId || suiteId
     const savedCaseId = saved?.caseId || caseObj.id
-    toast.ok(`已保存自定义用例 ${savedCaseId}（${savedSuiteId}）`)
+    const savedVersion = saved?.version != null ? ` · v${saved.version}` : ''
+    toast.ok(
+      editing
+        ? `已更新自定义用例 ${savedCaseId}（${savedSuiteId}${savedVersion}）`
+        : `已保存自定义用例 ${savedCaseId}（${savedSuiteId}）`
+    )
     emit('saved', {
       suiteId: savedSuiteId,
       caseId: savedCaseId,
@@ -551,10 +631,10 @@ async function submit() {
     })
     emit('close')
   } catch (error) {
-    const message = apiErrorMessage(error, '保存自定义用例失败')
+    const message = apiErrorMessage(error, editing ? '更新自定义用例失败' : '保存自定义用例失败')
     saveError.value = message
     if (error?.response?.status === 409) conflictHint.value = true
-    toast.err(`保存失败：${message}`)
+    toast.err(`${editing ? '更新' : '保存'}失败：${message}`)
   } finally {
     saving.value = false
   }
@@ -570,6 +650,10 @@ watch(
       return
     }
     resetAll()
+    if (isEdit.value) {
+      hydrateEdit(props.customCase)
+      return
+    }
     const initial = normalizeInitialSource(props.initialSource)
     if (initial) {
       sourceType.value = initial.type
@@ -587,9 +671,9 @@ onBeforeUnmount(() => {
 <template>
   <AppModal
     :open="open"
-    title="从生产失败回灌评测用例"
-    eyebrow="EVAL / BACKFILL DRAFT"
-    subtitle="从 Trial / Trace / Session 生成脱敏 Eval Case 草稿，人工复核后保存到评测套件"
+    :title="modalTitle"
+    :eyebrow="modalEyebrow"
+    :subtitle="modalSubtitle"
     size="xl"
     :persistent="saving"
     @close="onClose"
@@ -700,7 +784,7 @@ onBeforeUnmount(() => {
 
     <!-- Stage 2: review metadata + edit draft + save -->
     <template v-else>
-      <section class="eval-draft-meta" aria-label="草稿来源与脱敏摘要">
+      <section class="eval-draft-meta" :aria-label="isEdit ? '已有自定义用例来源与版本' : '草稿来源与脱敏摘要'">
         <div class="draft-meta-head">
           <span class="badge badge-accent">
             <AppTooltip v-bind="glossaryTip('draft.sourceType')" :underline="false">
@@ -727,7 +811,7 @@ onBeforeUnmount(() => {
               verdict · {{ sourceInfo.observedVerdict }}
             </AppTooltip>
           </span>
-          <span class="meta-tag">
+          <span v-if="!isEdit || sourceInfo.observedVerdict || sourceInfo.observedClarification" class="meta-tag">
             <AppTooltip v-bind="glossaryTip('draft.source.observedClarification')">
               澄清 · {{ sourceInfo.observedClarification ? '观测到反问' : '未观测到反问' }}
             </AppTooltip>
@@ -756,7 +840,20 @@ onBeforeUnmount(() => {
           </AppTooltip>
         </p>
 
-        <div class="draft-redaction">
+        <div v-if="isEdit" class="draft-redaction">
+          <div class="draft-redaction-head">
+            <strong class="draft-redaction-title">
+              编辑已有自定义用例{{ draft.existingVersion != null ? `（当前 v${draft.existingVersion}）` : '' }}
+            </strong>
+            <span class="draft-redaction-note">
+              保存将通过 PUT 更新并自增版本；编辑模式不会重新脱敏，请人工复核敏感信息。
+            </span>
+          </div>
+          <p class="field-hint">
+            来源信息与未展示字段（fixture / expected_trace / safety / assertions.outcome / 预算等）按原值保留，可在高级 JSON 中查看。
+          </p>
+        </div>
+        <div v-else class="draft-redaction">
           <div class="draft-redaction-head">
             <strong class="draft-redaction-title">
               <AppTooltip v-bind="glossaryTip('draft.redaction.total')">
@@ -799,14 +896,14 @@ onBeforeUnmount(() => {
               id="eval-draft-suite"
               v-model="suiteChoice"
               class="select mono"
-              :disabled="saving"
+              :disabled="saving || isEdit"
             >
               <option v-for="option in suiteOptions" :key="option.id" :value="option.id">
                 {{ option.label }}
               </option>
-              <option :value="NEW_SUITE">＋ 新建自定义套件…</option>
+              <option v-if="!isEdit" :value="NEW_SUITE">＋ 新建自定义套件…</option>
             </select>
-            <template v-if="suiteChoice === NEW_SUITE">
+            <template v-if="!isEdit && suiteChoice === NEW_SUITE">
               <input
                 v-model="newSuiteId"
                 class="input mono"
@@ -821,6 +918,7 @@ onBeforeUnmount(() => {
               <p class="field-hint">2–64 位小写字母/数字/-/_，以字母或数字开头。</p>
             </template>
             <p v-if="suiteError" class="field-error">{{ suiteError }}</p>
+            <p v-else-if="isEdit" class="field-hint">编辑模式下套件归属不可修改（PUT 按当前 suiteId 定位已有自定义用例）。</p>
           </div>
 
           <div class="field">
@@ -837,9 +935,11 @@ onBeforeUnmount(() => {
               autocomplete="off"
               spellcheck="false"
               :disabled="saving"
+              :readonly="isEdit"
               :class="{ 'is-invalid': !advancedDirty && !!formCaseIdError }"
             />
             <p v-if="!advancedDirty && formCaseIdError" class="field-error">{{ formCaseIdError }}</p>
+            <p v-else-if="isEdit" class="field-hint">编辑模式下 case.id 不可修改（PUT 路径 caseId 需与已有用例一致）。</p>
             <p v-else class="field-hint">1–128 位小写字母/数字/-/_，以字母或数字开头；与 YAML case 冲突会被拒绝。</p>
           </div>
 
@@ -1110,7 +1210,7 @@ onBeforeUnmount(() => {
           </div>
         </details>
 
-        <label class="draft-check">
+        <label v-if="!isEdit" class="draft-check">
           <input v-model="overwrite" type="checkbox" :disabled="saving" />
           <AppTooltip v-bind="glossaryTip('draft.overwrite')">
             覆盖同名自定义用例（overwrite=true；YAML 同名冲突始终拒绝）
@@ -1118,10 +1218,14 @@ onBeforeUnmount(() => {
         </label>
 
         <div v-if="conflictHint" class="draft-conflict" role="alert">
-          同名自定义用例已存在（409）：可勾选「覆盖同名自定义用例」后重试，或修改 case.id / 目标套件。
+          {{
+            isEdit
+              ? '更新冲突（409）：用例可能已被修改，或与 YAML 用例同名冲突；请刷新套件后重试。'
+              : '同名自定义用例已存在（409）：可勾选「覆盖同名自定义用例」后重试，或修改 case.id / 目标套件。'
+          }}
         </div>
         <div v-if="saveError" class="draft-alert" role="alert">
-          <strong>保存失败：</strong>{{ saveError }}
+          <strong>{{ isEdit ? '更新失败：' : '保存失败：' }}</strong>{{ saveError }}
         </div>
       </form>
     </template>
@@ -1142,7 +1246,7 @@ onBeforeUnmount(() => {
         </AppTooltip>
       </template>
       <template v-else>
-        <button type="button" class="btn btn-ghost" :disabled="saving" @click="backToSource">
+        <button v-if="!isEdit" type="button" class="btn btn-ghost" :disabled="saving" @click="backToSource">
           重新选择来源
         </button>
         <AppTooltip v-bind="glossaryTip('draft.save')" :focusable="false">
@@ -1153,7 +1257,7 @@ onBeforeUnmount(() => {
             :disabled="!canSave"
             @click="submit"
           >
-            {{ saving ? '正在保存…' : '保存为评测用例' }}
+            {{ isEdit ? (saving ? '正在更新…' : '保存修改') : (saving ? '正在保存…' : '保存为评测用例') }}
           </button>
         </AppTooltip>
       </template>

@@ -7,6 +7,7 @@ import EvalMetricsGrid from './EvalMetricsGrid.vue'
 import EvalGatePanel from './EvalGatePanel.vue'
 import EvalSlicesTable from './EvalSlicesTable.vue'
 import EvalBaselinePanel from './EvalBaselinePanel.vue'
+import EvalCalibrationPanel from './EvalCalibrationPanel.vue'
 import EvalTrialsTable from './EvalTrialsTable.vue'
 import EvalTrialDrawer from './EvalTrialDrawer.vue'
 import { listEvalTrials } from '@/api/client'
@@ -44,6 +45,7 @@ const verdictFilter = shallowRef('')
 const caseIdFilter = shallowRef('')
 const trialDrawerOpen = shallowRef(false)
 const selectedTrialId = shallowRef('')
+const calibrationRefresh = ref(0)
 let trialsSeq = 0
 
 const run = computed(() => props.detail?.run || null)
@@ -62,6 +64,7 @@ const isActive = computed(() => isActiveRunStatus(runStatus.value))
 const canCancel = computed(() => isActiveRunStatus(runStatus.value))
 const canRescore = computed(() => runStatus.value === 'COMPLETED' || runStatus.value === 'FAILED')
 const canResume = computed(() => runStatus.value === 'FAILED' || runStatus.value === 'CANCELLED')
+const calibrationToken = computed(() => Number(props.liveToken || 0) + calibrationRefresh.value)
 
 const requestedBaselineTip = computed(() => {
   const id = run.value?.baselineRunId || ''
@@ -178,6 +181,10 @@ function onTrialDraftCase(trialOrId) {
   const id = typeof trialOrId === 'string' ? trialOrId : trialOrId?.id
   if (!id) return
   emit('draft-case', { trialId: id })
+}
+
+function onReviewSaved() {
+  calibrationRefresh.value++
 }
 
 watch(
@@ -357,6 +364,8 @@ onBeforeUnmount(() => {
           <EvalGatePanel :gate="gate" />
         </section>
 
+        <EvalCalibrationPanel :run-id="run.id" :refresh-token="calibrationToken" />
+
         <section class="detail-block" aria-labelledby="eval-run-trials">
           <header class="block-head">
             <div class="block-heading">
@@ -430,6 +439,7 @@ onBeforeUnmount(() => {
           :trial-id="selectedTrialId"
           @close="closeTrial"
           @draft-case="onTrialDraftCase"
+          @review-saved="onReviewSaved"
         />
       </template>
 
