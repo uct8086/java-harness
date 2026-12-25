@@ -41,6 +41,11 @@ logs/*
 .env.*
 !.env.example
 
+# Local dev scratch / session files (never commit)
+cookies.txt
+GenHash*
+Verify.*
+
 # Evaluation gate reports (CI artifacts, local runs)
 eval-reports/
 
