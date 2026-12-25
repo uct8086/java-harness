@@ -29,6 +29,35 @@ export function truncateText(text, max = 420) {
   return `${value.slice(0, max).trimEnd()}…`
 }
 
+// Copy text to clipboard with a legacy fallback for non-secure contexts.
+export async function copyToClipboard(text) {
+  const value = text == null ? '' : String(text)
+  if (!value) return false
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      return true
+    }
+  } catch (e) {
+    // fall through to legacy fallback
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = value
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-1000px'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch (e) {
+    return false
+  }
+}
+
 // Parse comma / Chinese comma / whitespace separated ids into a unique list.
 export function parseIdList(raw) {
   if (typeof raw !== 'string') return []

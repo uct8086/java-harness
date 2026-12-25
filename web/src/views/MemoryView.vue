@@ -9,11 +9,12 @@ import {
   searchMemory
 } from '@/api/client'
 import { formatTime } from '@/utils/format'
-import { apiErrorMessage, truncateText } from '@/utils/display'
+import { apiErrorMessage, copyToClipboard, truncateText } from '@/utils/display'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import MemoryCard from '@/components/memory/MemoryCard.vue'
 import { useToast } from '@/composables/useToast'
 
 const toast = useToast()
@@ -30,6 +31,9 @@ const saving = shallowRef(false)
 const deleteOpen = shallowRef(false)
 const deleteTarget = shallowRef(null)
 const deleting = shallowRef(false)
+
+const detailOpen = shallowRef(false)
+const detailEntry = shallowRef(null)
 
 const formTitle = computed(() => (editingId.value ? '编辑记忆' : '新增记忆'))
 const formEyebrow = computed(() => (editingId.value ? 'MEMORY / EDIT' : 'MEMORY / NEW'))
@@ -139,6 +143,28 @@ function askDelete(entry) {
   deleteOpen.value = true
 }
 
+function openDetail(entry) {
+  detailEntry.value = entry
+  detailOpen.value = true
+}
+
+function closeDetail() {
+  detailOpen.value = false
+}
+
+function editFromDetail() {
+  const entry = detailEntry.value
+  if (!entry) return
+  detailOpen.value = false
+  openEdit(entry)
+}
+
+async function copyDetailId() {
+  const ok = await copyToClipboard(detailEntry.value?.id)
+  if (ok) toast.ok('已复制记忆 ID')
+  else toast.err('复制失败，请手动选择 ID')
+}
+
 function cancelDelete() {
   if (deleting.value) return
   deleteOpen.value = false
@@ -199,25 +225,15 @@ onMounted(load)
       description="系统会在你对话后自动总结你的偏好与事实；也可以点击「立即总结」，或手动新增一条。"
     />
     <div v-else class="memory-grid">
-      <article
+      <MemoryCard
         v-for="(e, i) in entries"
         :key="e.id"
-        class="memory-card card stagger-item"
-        :style="{ '--i': i }"
-      >
-        <header class="memory-top">
-          <span class="badge badge-info">{{ e.category || 'general' }}</span>
-          <span class="memory-time mono">{{ formatTime(e.createdAt) }}</span>
-        </header>
-        <p class="memory-content">{{ e.content }}</p>
-        <footer class="memory-actions">
-          <span class="memory-id mono" :title="e.id">id · {{ e.id }}</span>
-          <div class="toolbar-group">
-            <button type="button" class="btn btn-sm" @click="openEdit(e)">编辑</button>
-            <button type="button" class="btn btn-sm btn-danger" @click="askDelete(e)">删除</button>
-          </div>
-        </footer>
-      </article>
+        :entry="e"
+        :index="i"
+        @edit="openEdit"
+        @delete="askDelete"
+        @show-all="openDetail"
+      />
     </div>
 
     <AppModal
@@ -269,6 +285,44 @@ onMounted(load)
       @confirm="confirmDelete"
       @cancel="cancelDelete"
     />
+
+    <AppModal
+      :open="detailOpen"
+      title="记忆详情"
+      eyebrow="MEMORY / INSPECT"
+      size="lg"
+      @close="closeDetail"
+    >
+      <div v-if="detailEntry" class="memory-detail">
+        <div class="memory-detail-tags">
+          <span class="badge badge-info">{{ detailEntry.category || 'general' }}</span>
+          <span v-if="detailEntry.kind" class="meta-tag mono">{{ detailEntry.kind }}</span>
+          <span v-if="detailEntry.verified" class="badge badge-success">已验证</span>
+          <span class="meta-tag mono">status · {{ detailEntry.status || 'active' }}</span>
+          <span class="meta-tag mono">P{{ detailEntry.importance ?? '-' }}</span>
+        </div>
+        <div class="memory-detail-id">
+          <span class="memory-detail-id-label mono">ID</span>
+          <span class="memory-detail-id-value mono">{{ detailEntry.id }}</span>
+          <button type="button" class="btn btn-sm memory-detail-copy" @click="copyDetailId">
+            复制 ID
+          </button>
+        </div>
+        <div class="memory-detail-meta mono">
+          <span>created · {{ formatTime(detailEntry.createdAt) }}</span>
+          <span v-if="detailEntry.updatedAt">updated · {{ formatTime(detailEntry.updatedAt) }}</span>
+          <span v-if="detailEntry.sourceType">source · {{ detailEntry.sourceType }}</span>
+          <span v-if="detailEntry.sourceRef">ref · {{ detailEntry.sourceRef }}</span>
+        </div>
+        <div class="memory-detail-content">{{ detailEntry.content || '（空）' }}</div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn" @click="closeDetail">关闭</button>
+        <button v-if="detailEntry" type="button" class="btn btn-primary" @click="editFromDetail">
+          编辑
+        </button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -287,65 +341,81 @@ onMounted(load)
 
 .memory-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 11px;
-}
-
-.memory-card {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 13px 14px;
-  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
-}
-
-.memory-card:hover {
-  border-color: var(--primary-line);
-  box-shadow: var(--shadow);
-  transform: translateY(-1px);
-}
-
-.memory-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.memory-time {
-  font-size: 10px;
-  color: var(--text-muted);
-}
-
-.memory-content {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.65;
-  color: var(--text);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.memory-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 9px;
-  border-top: 1px dashed var(--border);
-}
-
-.memory-id {
-  min-width: 0;
-  font-size: 10px;
-  color: var(--text-faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .memory-textarea {
   min-height: 110px;
+}
+
+.memory-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.memory-detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.memory-detail-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 8px 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.memory-detail-id-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: .1em;
+  color: var(--text-faint);
+}
+
+.memory-detail-id-value {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  word-break: break-all;
+  user-select: all;
+}
+
+.memory-detail-copy {
+  flex-shrink: 0;
+}
+
+.memory-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 14px;
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.memory-detail-content {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 56vh;
+  overflow: auto;
+  user-select: text;
 }
 
 @media (max-width: 560px) {
