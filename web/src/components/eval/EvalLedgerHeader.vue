@@ -9,13 +9,23 @@ const props = defineProps({
   runs: { type: Array, default: () => [] },
   hasMore: { type: Boolean, default: false },
   anyActive: { type: Boolean, default: false },
-  refreshing: { type: Boolean, default: false }
+  refreshing: { type: Boolean, default: false },
+  canary: { type: Object, default: null }
 })
 
-const emit = defineEmits(['refresh', 'create'])
+const emit = defineEmits(['refresh', 'create', 'draft', 'canary'])
 
 const helpTip = glossaryTip('overview.help')
 const pollTip = glossaryTip('overview.autoPoll')
+const canaryTip = glossaryTip('canary.button')
+const draftTip = glossaryTip('custom.backfill')
+
+const canaryEnabled = computed(() => props.canary?.enabled === true)
+const canaryRunning = computed(() => props.canary?.running === true)
+const canaryLabel = computed(() => {
+  if (!props.canary) return 'CANARY · —'
+  return `CANARY · ${canaryEnabled.value ? 'ON' : 'OFF'}`
+})
 
 const latestCompleted = computed(
   () =>
@@ -95,6 +105,21 @@ const stats = computed(() => {
     </div>
 
     <div class="eval-cmd-side">
+      <AppTooltip v-bind="canaryTip" :focusable="false">
+        <button
+          type="button"
+          class="stamp-chip canary-btn mono"
+          aria-label="打开 Canary 巡检面板"
+          @click="emit('canary')"
+        >
+          <span
+            class="stamp-dot"
+            :class="{ 'is-off': !canaryEnabled, 'is-pulse': canaryRunning }"
+            aria-hidden="true"
+          ></span>
+          {{ canaryLabel }}
+        </button>
+      </AppTooltip>
       <AppTooltip v-bind="pollTip" :underline="false">
         <span
           class="stamp-chip eval-stamp mono"
@@ -108,6 +133,9 @@ const stats = computed(() => {
         <button type="button" class="btn btn-sm" :disabled="refreshing" @click="emit('refresh')">
           {{ refreshing ? '刷新中…' : '↻ 刷新' }}
         </button>
+        <AppTooltip v-bind="draftTip" :focusable="false">
+          <button type="button" class="btn btn-sm" @click="emit('draft')">＋ 回灌用例</button>
+        </AppTooltip>
         <button type="button" class="btn btn-sm btn-primary" @click="emit('create')">＋ 发起评测</button>
       </div>
     </div>
@@ -222,6 +250,30 @@ const stats = computed(() => {
   letter-spacing: .08em;
 }
 
+.canary-btn {
+  padding: 4px 9px;
+  font-size: 8.5px;
+  letter-spacing: .08em;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.canary-btn:hover {
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.stamp-dot.is-off {
+  background: var(--text-faint);
+  box-shadow: 0 0 0 3px rgba(133, 140, 158, .16);
+}
+
+.stamp-dot.is-pulse {
+  animation: pulse-soft 1.4s ease-in-out infinite;
+}
+
 .stamp-dot.is-idle {
   background: var(--text-faint);
   box-shadow: 0 0 0 3px rgba(133, 140, 158, .16);
@@ -241,6 +293,7 @@ const stats = computed(() => {
 
   .eval-cmd-side {
     margin-left: 0;
+    width: 100%;
   }
 
   .eval-overview {

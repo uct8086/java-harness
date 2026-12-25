@@ -58,6 +58,7 @@ const rows = computed(() => {
       sequence: String(index + 1).padStart(2, '0'),
       id: run?.id || '',
       name: run?.name || '未命名运行',
+      isCanary: /canary/i.test(String(run?.name || '')),
       note: run?.note || '',
       suiteId: run?.suiteId || '—',
       suiteVersion: run?.suiteVersion ?? '—',
@@ -158,7 +159,12 @@ const rows = computed(() => {
                 <EvalVerdictBadge kind="status" :value="row.status" />
               </td>
               <td class="run-main-cell">
-                <div class="run-name">{{ row.name }}</div>
+                <div class="run-name-row">
+                  <div class="run-name">{{ row.name }}</div>
+                  <span v-if="row.isCanary" class="badge badge-accent run-canary-badge">
+                    <AppTooltip v-bind="glossaryTip('run.canary')" :underline="false">CANARY</AppTooltip>
+                  </span>
+                </div>
                 <div v-if="row.note" class="run-note" :title="row.note">{{ row.note }}</div>
                 <div class="run-id mono" :title="row.id">id · {{ shortId(row.id, 8) }}</div>
               </td>
@@ -368,6 +374,20 @@ const rows = computed(() => {
   font-weight: 600;
   line-height: 1.35;
   overflow-wrap: anywhere;
+}
+
+.run-name-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.run-canary-badge {
+  flex-shrink: 0;
+  margin-top: 1px;
+  font-size: 8.5px;
+  padding: 1px 6px;
 }
 
 .run-note {

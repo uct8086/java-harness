@@ -204,6 +204,49 @@ export const rescoreEvalRun = (id) =>
 export const resumeEvalRun = (id) =>
   http.post(`/eval/runs/${encodeURIComponent(id)}/resume`).then(r => r.data)
 
+// ---------- Evaluation B1: draft backfill + custom cases ----------
+// POST /eval/cases/draft body { trialId?, traceId?, sessionId? } (priority trial > trace > session)
+export const draftEvalCase = (payload = {}) => {
+  const body = {}
+  for (const key of ['trialId', 'traceId', 'sessionId']) {
+    const value = payload?.[key]
+    if (value != null && String(value).trim() !== '') body[key] = String(value).trim()
+  }
+  return http.post('/eval/cases/draft', body).then(r => r.data)
+}
+
+// GET /eval/cases?suiteId= -> CustomCaseView[] (suiteId omitted = all custom cases)
+export const listEvalCases = (params = {}) =>
+  http.get('/eval/cases', { params }).then(r => r.data)
+
+// POST /eval/cases body { suiteId?, case, sourceTraceId?, sourceSessionId?, sourceTrialId?, overwrite? }
+export const saveEvalCase = (payload = {}) =>
+  http.post('/eval/cases', payload).then(r => r.data)
+
+// PUT /eval/cases/{caseId}?suiteId= body same as saveEvalCase (case.id must match path caseId)
+export const updateEvalCase = (caseId, payload = {}, suiteId) => {
+  const effectiveSuiteId = suiteId || payload?.suiteId
+  const params = effectiveSuiteId ? { suiteId: effectiveSuiteId } : {}
+  return http.put(`/eval/cases/${encodeURIComponent(caseId)}`, payload, { params }).then(r => r.data)
+}
+
+// DELETE /eval/cases/{caseId}?suiteId= -> { deleted: true } (never deletes YAML cases)
+export const deleteEvalCase = (caseId, suiteId = 'custom-cases') =>
+  http
+    .delete(`/eval/cases/${encodeURIComponent(caseId)}`, { params: { suiteId: suiteId || 'custom-cases' } })
+    .then(r => r.data)
+
+// ---------- Evaluation B2: synthetic canary ----------
+export const getEvalCanaryStatus = () =>
+  http.get('/eval/canary/status').then(r => r.data)
+
+// POST /eval/canary/run -> { accepted: true, run: RunSummary }; concurrent run returns 409
+export const runEvalCanary = () =>
+  http.post('/eval/canary/run').then(r => r.data)
+
+export const listEvalCanaryEvents = (params = {}) =>
+  http.get('/eval/canary/events', { params }).then(r => r.data)
+
 // ---------- MCP (Model Context Protocol) ----------
 export const listMcpServers = () =>
   http.get('/mcp/servers').then(r => r.data)

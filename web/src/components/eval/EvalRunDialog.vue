@@ -70,11 +70,15 @@ let pendingCaseIds = []
 const suiteOptions = computed(() =>
   (Array.isArray(props.suites) ? props.suites : [])
     .filter((suite) => suite && suite.id)
-    .map((suite) => ({
-      id: suite.id,
-      valid: suite.valid === true,
-      label: `${suite.name || suite.id} · ${suite.id}@v${suite.version ?? '—'}${suite.valid === true ? '' : '（无效）'}`
-    }))
+    .map((suite) => {
+      const customCount = Number(suite.customCaseCount)
+      const customPart = Number.isFinite(customCount) && customCount > 0 ? ` · 自定义 +${customCount}` : ''
+      return {
+        id: suite.id,
+        valid: suite.valid === true,
+        label: `${suite.name || suite.id} · ${suite.id}@v${suite.version ?? '—'}${customPart}${suite.valid === true ? '' : '（无效）'}`
+      }
+    })
 )
 
 const hasValidSuite = computed(() => suiteOptions.value.some((option) => option.valid))
@@ -87,11 +91,17 @@ const selectedSummary = computed(() => {
 
 const caseViews = computed(() => {
   const cases = Array.isArray(suiteDetail.value?.cases) ? suiteDetail.value.cases : []
+  const customIds = new Set(
+    (Array.isArray(suiteDetail.value?.customCaseIds) ? suiteDetail.value.customCaseIds : [])
+      .filter((item) => item != null && String(item).trim() !== '')
+      .map(String)
+  )
   return cases
     .filter((item) => item && item.id)
     .map((item, index) => ({
       key: `${item.id}-${index}`,
       id: item.id,
+      custom: customIds.has(String(item.id)),
       name: item.name || item.id,
       version: item.version ?? '—',
       category: item.category || 'uncategorized',
@@ -388,6 +398,12 @@ watch(
             <span>cases · {{ suiteCaseCount }}</span>
           </AppTooltip>
           <AppTooltip
+            v-if="Number(selectedSummary.customCaseCount) > 0"
+            v-bind="glossaryTip('suite.customCaseCount')"
+          >
+            <span>自定义 +{{ Number(selectedSummary.customCaseCount) }}</span>
+          </AppTooltip>
+          <AppTooltip
             v-if="selectedSummary.hash"
             :title="glossaryTip('suite.hash').title"
             :text="`${glossaryText('suite.hash')}\n${selectedSummary.hash}`"
@@ -533,6 +549,9 @@ watch(
               <span class="case-option-id mono">{{ item.id }} @ v{{ item.version }}</span>
             </span>
             <span class="case-option-badges">
+              <span v-if="item.custom" class="badge badge-accent">
+                <AppTooltip v-bind="glossaryTip('custom.badge')" :underline="false">自定义</AppTooltip>
+              </span>
               <span class="meta-tag meta-tag-accent">
                 <AppTooltip v-bind="glossaryTip('suite.category')">{{ item.category }}</AppTooltip>
               </span>

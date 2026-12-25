@@ -26,7 +26,7 @@ const props = defineProps({
   trialId: { type: String, default: '' }
 })
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'draft-case'])
 
 const toast = useToast()
 const loading = shallowRef(false)
@@ -725,6 +725,17 @@ onBeforeUnmount(() => {
     <EmptyState v-else icon="∅" title="未找到 trial 详情。" />
 
     <template #footer>
+      <AppTooltip v-bind="glossaryTip('trial.actionDraft')" :focusable="false">
+        <button
+          type="button"
+          class="btn"
+          aria-label="生成评测用例草稿"
+          :disabled="!detail"
+          @click="emit('draft-case', detail?.id || trialId)"
+        >
+          生成评测用例草稿
+        </button>
+      </AppTooltip>
       <button type="button" class="btn" @click="emit('close')">关闭</button>
     </template>
   </AppDrawer>

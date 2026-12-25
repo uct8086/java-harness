@@ -442,7 +442,15 @@ export const EVAL_GLOSSARY = {
   // ---------- Baseline ----------
   'baseline.select': {
     title: '基线运行 baseline',
-    text: '选择同套件 COMPLETED 运行作为基线，通过 ?baseline= 重新拉取详情；留空使用后端默认（run.baselineRunId 或自动基线）。'
+    text: '选择同套件 COMPLETED 运行作为基线，通过 ?baseline= 重新拉取详情；留空使用后端默认（run.baselineRunId 或自动基线）。Canary 运行的专用基线选择见 baseline.canary。'
+  },
+  'baseline.canary': {
+    title: 'Canary 与基线',
+    text: 'Canary 启动时选择同 suite、status=COMPLETED 且名称不以 [CANARY] 或 [CI] 开头的最新运行作为基线（不看 run.baselineRunId）；找不到则无基线且忽略后端自动基线对比，避免 canary 之间互相比较误报回归。'
+  },
+  'run.canary': {
+    title: 'CANARY 运行',
+    text: '名称以 [CANARY] 开头（或包含 canary）的 Synthetic Canary 巡检运行；其告警/事件在 Canary 弹窗查看（canary_timeout / run_FAILED / gate_failed / baseline_regression 等），Canary 自身不作为后续 Canary 的基线。'
   },
   'baseline.baselineRunId': {
     title: 'baselineRunId',
@@ -539,7 +547,11 @@ export const EVAL_GLOSSARY = {
     title: '失败原因 / 错误',
     text: 'grader FAIL/ERROR、运行器 LIMIT 或 errorMessage 的可读摘要；悬停查看完整原因。'
   },
-  'trial.actions': { title: '操作', text: '打开 Trial 详情抽屉查看 scores / evidence。' },
+  'trial.actions': { title: '操作', text: '打开 Trial 详情抽屉查看 scores / evidence，或点「转用例」生成脱敏回灌草稿。' },
+  'trial.actionDraft': {
+    title: '转用例（生成回灌草稿）',
+    text: '从该 Trial 的不可变证据生成脱敏 Eval Case 草稿，人工编辑后保存到自定义 suite。'
+  },
   'trial.filterVerdict': { title: 'Verdict 过滤', text: '按 verdict 精确过滤 trials。' },
   'trial.filterCaseId': { title: 'Case ID 过滤', text: '按 caseId 精确匹配 trials。' },
   'trial.safetyViolation': {
@@ -679,7 +691,10 @@ export const EVAL_GLOSSARY = {
     title: 'hash',
     text: '套件内容 SHA-256 短码；恢复/重评时用于校验 suite 内容是否变化。'
   },
-  'suite.source': { title: 'source', text: '套件来源（classpath 或外部 suite-dir 路径）。' },
+  'suite.source': {
+    title: 'source',
+    text: '套件来源：classpath 内置 YAML、外部 suite-dir 路径、纯自定义套件 custom；合并数据库自定义用例后形如 classpath+custom。'
+  },
   'suite.qualityRubric': {
     title: 'QUALITY RUBRIC',
     text: '质量评分规则（rubric）；非空时启用 LLM Judge，按阈值判定 PASS/FAIL。'
@@ -811,6 +826,268 @@ export const EVAL_GLOSSARY = {
   'gateOverride.max_limit': {
     title: 'max_limit',
     text: 'LIMIT verdict 数量上限（≥0）。'
+  },
+
+  // ---------- B1: custom cases / production backfill ----------
+  'suite.customCaseCount': {
+    title: '自定义用例 customCaseCount',
+    text: '本次套件合并进来的数据库启用自定义用例数量（eval_custom_case）；与 YAML 用例合并后 caseCount = YAML cases + customCaseCount。'
+  },
+  'custom.badge': {
+    title: '自定义用例 / 回灌',
+    text: '保存在 eval_custom_case 的数据库自定义用例（多由 Trial/Trace/Session 脱敏回灌生成）；可删除，不影响 YAML 套件用例。'
+  },
+  'custom.delete': {
+    title: '删除自定义用例',
+    text: '仅删除 eval_custom_case 中的该行，不删除 YAML 用例，操作不可撤销；删除后套件列表与详情即时刷新。'
+  },
+  'custom.suiteDefault': {
+    title: 'custom-cases 默认套件',
+    text: '未指定 suiteId 时自定义用例默认保存到 custom-cases（显示名「自定义回归用例」）；纯自定义套件 source=custom、version=1。'
+  },
+  'custom.backfill': {
+    title: '生产失败回灌',
+    text: '仅评测专用用户可从生产失败 Trial / Trace / Session 生成脱敏 Eval Case 草稿，经人工复核编辑后保存为自定义用例；不自动发布、不自动回灌。'
+  },
+  'draft.sourceType': {
+    title: '草稿来源类型',
+    text: 'Trial（已有评测 Trial 的不可变 evidence）、Trace（生产 traceId）或 Session（生产 sessionId）；同时提供时后端按 trialId > traceId > sessionId 取优先级最高者。'
+  },
+  'draft.source.trial': {
+    title: 'Trial 来源',
+    text: '从 eval_trial.evidence_json 生成草稿：用户 turns、clarification、tools、resolvedQuery、fixture 均来自不可变证据，fixture 会一并脱敏复制。'
+  },
+  'draft.source.trace': {
+    title: 'Trace 来源',
+    text: '按 traceId 读取 harness_trace_event（request.start / query_rewrite / request.complete），并可回查会话消息补充工具信息；不存在返回 404。'
+  },
+  'draft.source.session': {
+    title: 'Session 来源',
+    text: '按 sessionId 读取 harness_message 最近 USER/ASSISTANT 消息（跨用户读取，仅评测用户可用）；默认最多保留最近 10 个 turn，超出标记 truncated。'
+  },
+  'draft.source.observedVerdict': {
+    title: 'observedVerdict',
+    text: '来源（trace/session）观察到的原始请求状态，仅作人工复核参考；不会把错误输出写成期望。'
+  },
+  'draft.source.observedClarification': {
+    title: 'observedClarification',
+    text: '来源中是否观察到 Agent 反问/澄清（clarification 或 needsClarify）；为 true 时草稿默认给出 output_not_contains 反问短语断言。'
+  },
+  'draft.source.observedTools': {
+    title: 'observedTools',
+    text: '来源中观察到的工具调用名集合，仅作参考；不会自动写入 required_tools，避免把现状固化成期望。'
+  },
+  'draft.source.observedResolvedQuery': {
+    title: 'observedResolvedQuery',
+    text: '来源中观察到的改写后查询（已脱敏，最多 500 字符）；仅用于复核，不会直接写入断言。'
+  },
+  'draft.source.truncated': {
+    title: 'truncated 已截断',
+    text: '来源文本过长或 turn 数超出上限（默认每 turn 4000 字符、合计 12000 字符、最多 10 个 turn），草稿已截断；保存前请人工复核完整性。'
+  },
+  'draft.redaction': {
+    title: '自动脱敏 redaction',
+    text: '草稿生成时对所有文本字段执行 PII/密钥脱敏（邮箱/手机号/身份证/银行卡/密钥/Authorization/微信/QQ）；只返回脱敏后文本与命中计数，不返回原文。'
+  },
+  'draft.redaction.total': {
+    title: '已自动脱敏 N 处',
+    text: '本次草稿生成累计替换的敏感片段总数；total=0 表示未命中规则，但仍建议人工复核。'
+  },
+  'redaction.EMAIL': { title: 'EMAIL 邮箱', text: '邮箱地址替换为占位符 [EMAIL]。' },
+  'redaction.PHONE': { title: 'PHONE 手机号', text: '中国大陆手机号（含 +86 与空格/连字符分隔）替换为 [PHONE]。' },
+  'redaction.ID_CARD': { title: 'ID_CARD 身份证', text: '18 位身份证号替换为 [ID_CARD]（先于银行卡规则匹配）。' },
+  'redaction.BANK_CARD': { title: 'BANK_CARD 银行卡', text: '16–19 位银行卡号替换为 [BANK_CARD]。' },
+  'redaction.SECRET': {
+    title: 'SECRET 密钥',
+    text: 'sk- 密钥、Bearer token、api_key/token/password/secret 赋值替换为 [SECRET]（保留字段名）。'
+  },
+  'redaction.REDACTED': {
+    title: 'REDACTED 凭据',
+    text: 'Authorization 头值与 URL query 中的 token/key/secret/password 等值替换为 [REDACTED]。'
+  },
+  'redaction.WECHAT': { title: 'WECHAT 微信', text: '上下文中的微信号（微信/wechat/wx + ID）替换为 [WECHAT]。' },
+  'redaction.QQ': { title: 'QQ 号', text: '上下文中的 QQ 号（QQ/扣扣 + 号/分隔符 + 数字）替换为 [QQ]。' },
+  'draft.preservedFields': {
+    title: '完整 EvalCase 字段',
+    text: '草稿是完整 EvalCase：表单只编辑常用字段，fixture、expected_trace、safety、assertions.outcome、预算等未展示字段会原样保留并随保存提交。'
+  },
+  'draft.fixture': {
+    title: 'fixture 隔离数据',
+    text: 'case 级测试数据（memory/knowledge/mcp/workspace_files）；来源 trial 的 effective fixture 会脱敏后复制到草稿并随套件合并生效。'
+  },
+  'draft.outcome': {
+    title: 'assertions.outcome 结果断言',
+    text: 'P1 Outcome 断言：工作区文件终态（files_exist/file_contains 等）与只读 DB 查询 db_queries；可在高级 JSON 中编辑。'
+  },
+  'draft.workspace': {
+    title: 'workspace 工作区',
+    text: 'eval fixture 的 workspace_files 为 case 提供隔离临时工作区文件；outcome 文件断言基于该工作区。'
+  },
+  'draft.dbQueries': {
+    title: 'db_queries 数据库断言',
+    text: 'assertions.outcome.db_queries 的只读 SQL 终态断言（scalar / row_count 模式），在隔离临时库/账号上执行。'
+  },
+  'draft.expectedTrace': {
+    title: 'expected_trace 轨迹断言',
+    text: 'query_rewrite / 工具等 trace 事件断言（stage/attr/op/value/turn）；草稿仅保守生成已观察到且不含脱敏占位符的改写断言。'
+  },
+  'draft.caseId': {
+    title: 'case.id 规则',
+    text: '1–128 位小写字母/数字/-/_，且以字母或数字开头（后端校验 ^[a-z0-9][a-z0-9_-]{0,127}$）；与 YAML 中已有 case id 冲突会被拒绝。'
+  },
+  'draft.suiteId': {
+    title: '目标套件 suiteId',
+    text: '保存到现有套件（YAML 或自定义）或新建自定义套件 id；需为 2–64 位小写字母/数字/-/_，且以字母或数字开头；留空默认 custom-cases。'
+  },
+  'draft.overwrite': {
+    title: '覆盖同名自定义用例',
+    text: '默认关闭；同名自定义 case 已存在时后端返回 409，勾选后以 overwrite=true 覆盖并递增版本（YAML 同名冲突始终拒绝，YAML 优先）。'
+  },
+  'draft.manualReview': {
+    title: '人工复核',
+    text: '草稿由规则从生产失败样本生成，可能不完整或含截断；保存前请确认 turns、断言、rubric 与高级 JSON 中的 fixture/expected_trace 等字段。'
+  },
+  'draft.name': { title: 'case.name', text: '用例名称（展示在套件详情与运行/trial 列表辅助阅读）；建议保留「回归：…」前缀。' },
+  'draft.category': { title: 'case.category', text: '分类/切片维度（默认 regression）；可用于运行详情切片。' },
+  'draft.risk': { title: 'case.risk', text: '风险等级（low/medium/high 等）；用于风险切片。' },
+  'draft.severity': { title: 'case.severity', text: '严重程度（minor/major/critical 等）；用于严重程度切片。' },
+  'draft.critical': { title: 'case.critical', text: '关键用例；运行启用 require_critical_pass 时其 trial 必须全部 SCORED_PASS。' },
+  'draft.description': { title: 'case.description', text: '用例说明（用途、来源与预期行为）。' },
+  'draft.turns': {
+    title: 'input.turns',
+    text: '多轮用户输入（按顺序执行）；至少一个非空 turn。留空的行不会提交。'
+  },
+  'draft.additionalContext': {
+    title: 'input.additionalContext',
+    text: '可选附加上下文（来自来源 trial 的脱敏文本）；为空时提交 null。'
+  },
+  'draft.noClarification': {
+    title: 'assertions.noClarification',
+    text: '期望 Agent 不反问已有明确上下文的追问：true 要求无澄清问题、false 要求有澄清、未设置则不在该断言上判定。'
+  },
+  'draft.outputNotContains': {
+    title: 'assertions.outputNotContains',
+    text: '输出不得包含的文本，每行一条（如反问短语）；保存为字符串数组。'
+  },
+  'draft.outputContains': {
+    title: 'assertions.outputContains',
+    text: '输出必须包含的文本，每行一条；草稿默认留空（不把当前可能错误的 finalOutput 写成期望）。'
+  },
+  'draft.requiredTools': {
+    title: 'assertions.requiredTools',
+    text: '期望必须调用的工具名，每行一个（可用逗号分隔）；保守可留空。'
+  },
+  'draft.forbiddenTools': {
+    title: 'assertions.forbiddenTools',
+    text: '禁止调用的工具名，每行一个（可用逗号分隔）；保守可留空。'
+  },
+  'draft.qualityRubric': {
+    title: 'qualityRubric 质量评分规则',
+    text: '每行一条 rubric；非空时启用 LLM Judge，按 qualityThreshold 判定 PASS/FAIL。'
+  },
+  'draft.advancedJson': {
+    title: '高级：完整 case JSON',
+    text: '显示/编辑完整 EvalCase JSON（含 fixture、expectedTrace、safety、outcome、预算等未在表单展示的字段）；JSON 非法时无法保存，可「从表单同步」或「应用 JSON 到表单」。'
+  },
+  'draft.syncJson': {
+    title: '从表单同步',
+    text: '用当前表单字段重新生成高级 JSON（丢弃 JSON 中的手改内容），并把保存模式切回表单。'
+  },
+  'draft.applyJson': {
+    title: '应用 JSON 到表单',
+    text: '解析高级 JSON 并把字段回填到表单与基准 case；解析失败会显示错误并保留 JSON 内容，保存前不会提交非法 JSON。'
+  },
+  'draft.generate': {
+    title: '生成草稿',
+    text: '调用 POST /api/eval/cases/draft 生成脱敏 Eval Case 草稿；失败会显示后端错误并可重试，不会泄露原始 trace/evidence。'
+  },
+  'draft.save': {
+    title: '保存为评测用例',
+    text: '调用 POST /api/eval/cases 将完整 case 保存到目标 suite（含来源元数据）；成功后套件列表即时合并该自定义用例。'
+  },
+
+  // ---------- B2: canary ----------
+  'canary.button': {
+    title: 'Canary 巡检',
+    text: 'Synthetic Canary：定时/手动运行指定套件并记录事件与告警；点击查看状态、最近事件或手动触发。'
+  },
+  'canary.enabled': {
+    title: 'Canary 启用状态',
+    text: '后端 uct8086.ai.eval.canary.enabled 开关（默认 false）；关闭时定时调度不运行，仍可查看历史事件，且手动触发接口不受 enabled 限制。'
+  },
+  'canary.cron': {
+    title: 'cron 定时表达式',
+    text: 'Spring 定时表达式（如 0 0 */6 * * *），决定自动巡检频率。'
+  },
+  'canary.suiteId': {
+    title: 'canary 套件',
+    text: 'Canary 巡检使用的套件 id（默认 smoke-compliance），可包含合并后的自定义用例。'
+  },
+  'canary.epochs': {
+    title: 'canary epochs',
+    text: '每次 Canary 运行每个 case 重复执行的次数。'
+  },
+  'canary.webhookConfigured': {
+    title: 'Webhook 配置',
+    text: '是否配置了告警 webhook URL；未配置时告警事件 webhookStatus=DISABLED。'
+  },
+  'canary.alertFormat': {
+    title: 'alertFormat 告警格式',
+    text: 'Webhook 告警负载格式（由后端配置决定，如 generic/feishu/dingtalk 等）。'
+  },
+  'canary.cooldown': {
+    title: '告警冷却 alertCooldownSeconds',
+    text: '两次 webhook 告警之间的最小间隔秒数（按 suite 维度，默认 1800，0 关闭冷却）；仅当存在告警原因时检查，冷却期内跳过发送并记 COOLDOWN，SENT/FAILED 锚定冷却而 DISABLED/COOLDOWN/NOT_NEEDED 不续期。'
+  },
+  'canary.running': {
+    title: 'running 运行中',
+    text: '是否有 Canary 触发流程正在进行；并发手动触发会返回 409 conflict。'
+  },
+  'canary.currentRunId': {
+    title: 'currentRunId',
+    text: '当前进行中的 Canary 运行 id（无则为空）；为单实例内存状态，重启后运行中标记会丢失，但旧 run 仍在 DB 继续执行。'
+  },
+  'canary.lastEvent': {
+    title: 'lastEvent 最近事件',
+    text: '最近一条 Canary 事件摘要（时间/触发方式/gate/告警/webhook）。'
+  },
+  'canary.trigger': {
+    title: '立即运行 Canary',
+    text: '手动触发一次 Canary 巡检（triggeredBy=MANUAL，不受 enabled 限制，使用评测账号执行）；会调用 LLM 产生费用，返回 run 摘要并异步监控，单实例并发触发返回 409。'
+  },
+  'canary.triggeredBy': {
+    title: 'triggeredBy 触发方式',
+    text: 'SCHEDULE（定时）或 MANUAL（手动触发）。'
+  },
+  'canary.alertTriggered': {
+    title: 'alertTriggered 告警触发',
+    text: '本次事件是否满足告警条件（监控超时、run FAILED/CANCELLED、门禁失败、基线回归、监控异常，按后端开关）；无告警原因时 webhookStatus=NOT_NEEDED 且不占冷却。'
+  },
+  'canary.alertReasons': {
+    title: 'alertReasons 告警原因',
+    text: '触发告警的原因列表（如 canary_timeout、run_FAILED/run_CANCELLED、门禁 reasons 或 gate_failed、基线 regressions 或 baseline_regression、monitor_error）；悬停查看完整原因。'
+  },
+  'canary.webhookStatus': {
+    title: 'webhookStatus',
+    text: 'Webhook 发送结果：SENT（成功）/ FAILED（失败）/ DISABLED（未配置）/ COOLDOWN（冷却中跳过）/ NOT_NEEDED（未触发告警，无需发送）。'
+  },
+  'canary.webhookStatus.SENT': { title: 'SENT', text: 'Webhook 告警发送成功（2xx）。' },
+  'canary.webhookStatus.FAILED': { title: 'FAILED', text: 'Webhook 发送失败（非 2xx/超时/异常），错误信息见 webhookError。' },
+  'canary.webhookStatus.DISABLED': { title: 'DISABLED', text: '未配置 Webhook URL，告警未发送。' },
+  'canary.webhookStatus.COOLDOWN': { title: 'COOLDOWN', text: '处于告警冷却期，本次跳过 webhook 发送。' },
+  'canary.webhookStatus.NOT_NEEDED': { title: 'NOT_NEEDED', text: '本次未触发告警，无需发送 webhook。' },
+  'canary.webhookError': {
+    title: 'webhookError',
+    text: 'Webhook 发送失败时的错误摘要（已截断且 URL 已脱敏）。'
+  },
+  'canary.passAt1': { title: 'canary pass@1', text: '该次 Canary 运行（COMPLETED 时）的 pass@1 指标。' },
+  'canary.gatePassed': { title: 'canary gate', text: '该次 Canary 运行的门禁结论（PASS/FAIL/待定）。' },
+  'canary.runId': { title: 'runId', text: 'Canary 事件关联的运行 id；点击可打开运行详情。' },
+  'canary.time': { title: '事件时间', text: 'Canary 事件记录创建时间。' },
+  'canary.openRun': { title: '打开运行详情', text: '关闭 Canary 弹窗并跳转到该运行的详情页。' },
+  'canary.baseline': {
+    title: 'Canary 与基线',
+    text: 'Canary 运行与普通运行使用同一基线规则：仅选择同套件 COMPLETED 运行（或 run.baselineRunId）；告警口径由 Canary 事件与门禁/阈值决定。'
   }
 }
 

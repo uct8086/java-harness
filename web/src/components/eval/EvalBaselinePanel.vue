@@ -97,6 +97,10 @@ function onSelect(event) {
         <AppTooltip v-bind="glossaryTip('baseline.select')">
           选择后以 <code>?baseline=</code> 重新拉取详情；后端仅接受同套件且已有 metrics 的基线运行。
         </AppTooltip>
+        <span class="baseline-hint-sep"> · </span>
+        <AppTooltip v-bind="glossaryTip('canary.baseline')">
+          Canary 运行同样只选同套件 COMPLETED 基线。
+        </AppTooltip>
       </p>
     </div>
 
@@ -206,6 +210,10 @@ function onSelect(event) {
 .baseline-hint {
   flex: 1 1 240px;
   padding-bottom: 2px;
+}
+
+.baseline-hint-sep {
+  color: var(--text-faint);
 }
 
 .baseline-warn {

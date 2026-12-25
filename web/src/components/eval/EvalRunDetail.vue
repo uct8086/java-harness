@@ -32,7 +32,7 @@ const props = defineProps({
   actionBusy: { type: String, default: '' }
 })
 
-const emit = defineEmits(['back', 'refresh', 'retry', 'cancel', 'rescore', 'resume', 'baseline-change'])
+const emit = defineEmits(['back', 'refresh', 'retry', 'cancel', 'rescore', 'resume', 'baseline-change', 'draft-case'])
 
 const toast = useToast()
 const trials = ref([])
@@ -57,6 +57,7 @@ const slices = computed(() => {
 const manifestJson = computed(() => (props.detail?.manifest ? prettyJson(props.detail.manifest) : ''))
 const baselineComparison = computed(() => props.detail?.baselineComparison || null)
 const runStatus = computed(() => String(run.value?.status || '').toUpperCase())
+const isCanaryRun = computed(() => /canary/i.test(String(run.value?.name || '')))
 const isActive = computed(() => isActiveRunStatus(runStatus.value))
 const canCancel = computed(() => isActiveRunStatus(runStatus.value))
 const canRescore = computed(() => runStatus.value === 'COMPLETED' || runStatus.value === 'FAILED')
@@ -173,6 +174,12 @@ function closeTrial() {
   trialDrawerOpen.value = false
 }
 
+function onTrialDraftCase(trialOrId) {
+  const id = typeof trialOrId === 'string' ? trialOrId : trialOrId?.id
+  if (!id) return
+  emit('draft-case', { trialId: id })
+}
+
 watch(
   () => run.value?.id,
   (id, previousId) => {
@@ -214,6 +221,9 @@ onBeforeUnmount(() => {
           <h2 class="section-title serif detail-run-name">{{ run?.name || '运行详情' }}</h2>
           <EvalVerdictBadge v-if="run" kind="status" :value="run.status" />
           <EvalVerdictBadge v-if="run" kind="gate" :value="run.gatePassed ?? ''" />
+          <span v-if="run && isCanaryRun" class="badge badge-accent">
+            <AppTooltip v-bind="glossaryTip('run.canary')" :underline="false">CANARY</AppTooltip>
+          </span>
         </div>
         <p v-if="run" class="detail-sub mono">
           <AppTooltip v-bind="glossaryTip('runDetail.runId')">
@@ -369,6 +379,7 @@ onBeforeUnmount(() => {
             @load-more="loadMoreTrials"
             @refresh="refreshTrials"
             @open="openTrial"
+            @draft-case="onTrialDraftCase"
           />
         </section>
 
@@ -414,7 +425,12 @@ onBeforeUnmount(() => {
           </div>
         </details>
 
-        <EvalTrialDrawer :open="trialDrawerOpen" :trial-id="selectedTrialId" @close="closeTrial" />
+        <EvalTrialDrawer
+          :open="trialDrawerOpen"
+          :trial-id="selectedTrialId"
+          @close="closeTrial"
+          @draft-case="onTrialDraftCase"
+        />
       </template>
 
       <EmptyState v-else-if="loading" tone="loading" title="正在加载运行详情…" />

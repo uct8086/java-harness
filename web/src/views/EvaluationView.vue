@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onMounted, shallowRef, watch } from 'vue'
+import { computed, onMounted, reactive, shallowRef, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import AppTabs from '@/components/ui/AppTabs.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EvalLedgerHeader from '@/components/eval/EvalLedgerHeader.vue'
@@ -8,13 +9,17 @@ import EvalSuiteDrawer from '@/components/eval/EvalSuiteDrawer.vue'
 import EvalRunsPanel from '@/components/eval/EvalRunsPanel.vue'
 import EvalRunDetail from '@/components/eval/EvalRunDetail.vue'
 import EvalRunDialog from '@/components/eval/EvalRunDialog.vue'
+import EvalCaseDraftDialog from '@/components/eval/EvalCaseDraftDialog.vue'
+import EvalCanaryDialog from '@/components/eval/EvalCanaryDialog.vue'
+import { deleteEvalCase, getEvalCanaryStatus } from '@/api/client'
 import { useEvalSuites } from '@/composables/useEvalSuites'
 import { useEvalRuns } from '@/composables/useEvalRuns'
 import { useEvalRunActions } from '@/composables/useEvalRunActions'
 import { useToast } from '@/composables/useToast'
-import { shortId } from '@/utils/display'
+import { apiErrorMessage, shortId } from '@/utils/display'
 
 const toast = useToast()
+const router = useRouter()
 const TABS = [
   { id: 'suites', index: '01', label: '评测套件', hint: 'SUITES' },
   { id: 'runs', index: '02', label: '运行记录', hint: 'RUN LEDGER' }
@@ -23,6 +28,11 @@ const TABS = [
 const activeTab = shallowRef('suites')
 const runDialogOpen = shallowRef(false)
 const runDialogSuiteId = shallowRef('')
+const draftDialogOpen = shallowRef(false)
+const draftInitialSource = shallowRef(null)
+const canaryDialogOpen = shallowRef(false)
+const canaryStatus = shallowRef(null)
+const caseDeleteConfirm = reactive({ open: false, suiteId: '', caseId: '', caseName: '', loading: false })
 
 const {
   suites,
@@ -83,6 +93,19 @@ watch(pollError, (message) => {
   toast.warn(message, { action: { label: '重试', onClick: refreshAll } })
 })
 
+function isForbiddenMessage(message) {
+  const text = String(message || '')
+  return text.includes('仅评测专用用户') || text.includes('forbidden')
+}
+
+// If eval permissions are revoked mid-session, API calls return 403; leave /eval instead of showing data.
+watch([suitesError, runsError, detailError], ([suitesMsg, runsMsg, detailMsg]) => {
+  const message = suitesMsg || runsMsg || detailMsg
+  if (!message || !isForbiddenMessage(message)) return
+  toast.err(message)
+  router.replace('/')
+})
+
 const headerRefreshing = computed(
   () => suitesLoading.value || runsLoading.value || detailLoading.value
 )
@@ -124,9 +147,115 @@ function onRunCreated(run) {
   loadRuns({ quiet: true })
 }
 
+function openDraftDialog(source = {}) {
+  const src = source && typeof source === 'object' ? source : {}
+  const initial = {}
+  if (src.trialId) initial.trialId = String(src.trialId)
+  else if (src.traceId) initial.traceId = String(src.traceId)
+  else if (src.sessionId) initial.sessionId = String(src.sessionId)
+  draftInitialSource.value = Object.keys(initial).length ? initial : null
+  draftDialogOpen.value = true
+}
+
+async function onCaseSaved(payload) {
+  const suiteId = payload?.suiteId || ''
+  await loadSuites()
+  if (suiteDrawerOpen.value && suiteId && suiteDetail.value?.id === suiteId) {
+    retrySuiteDetail()
+  }
+}
+
+function askDeleteCase(caseDef) {
+  const suiteId = suiteDetail.value?.id || ''
+  const caseId = caseDef?.id || ''
+  if (!suiteId || !caseId) return
+  caseDeleteConfirm.suiteId = String(suiteId)
+  caseDeleteConfirm.caseId = String(caseId)
+  caseDeleteConfirm.caseName = caseDef?.name || ''
+  caseDeleteConfirm.open = true
+}
+
+function cancelDeleteCase() {
+  if (caseDeleteConfirm.loading) return
+  caseDeleteConfirm.open = false
+}
+
+const deleteCaseConfig = computed(() => {
+  const suiteId = caseDeleteConfirm.suiteId || '—'
+  const caseId = caseDeleteConfirm.caseId || '—'
+  const name = caseDeleteConfirm.caseName ? `（${caseDeleteConfirm.caseName}）` : ''
+  return {
+    title: '删除自定义用例',
+    eyebrow: 'EVAL / DELETE CUSTOM CASE',
+    message: `确认删除自定义用例 ${caseId}${name}？\n套件：${suiteId}\n仅删除数据库 eval_custom_case 中的自定义用例，不影响 YAML 套件用例；操作不可撤销。`,
+    confirmText: '删除用例',
+    danger: true
+  }
+})
+
+async function confirmDeleteCase() {
+  if (caseDeleteConfirm.loading) return
+  const { suiteId, caseId } = caseDeleteConfirm
+  if (!suiteId || !caseId) return
+  caseDeleteConfirm.loading = true
+  try {
+    await deleteEvalCase(caseId, suiteId)
+    toast.ok(`已删除自定义用例 ${caseId}（${suiteId}）`)
+    caseDeleteConfirm.open = false
+    await loadSuites()
+    if (suiteDrawerOpen.value && suiteDetail.value?.id === suiteId) {
+      retrySuiteDetail()
+    }
+  } catch (error) {
+    const status = error?.response?.status
+    toast.err(`删除自定义用例失败：${apiErrorMessage(error, '请求失败')}`)
+    caseDeleteConfirm.open = false
+    if (status === 404) {
+      await loadSuites()
+      if (suiteDrawerOpen.value && suiteDetail.value?.id === suiteId) {
+        retrySuiteDetail()
+      }
+    }
+  } finally {
+    caseDeleteConfirm.loading = false
+  }
+}
+
+async function loadCanaryStatus() {
+  try {
+    const result = await getEvalCanaryStatus()
+    canaryStatus.value = result || null
+  } catch (error) {
+    // Non-blocking: header shows "CANARY · —"; the canary dialog owns loading/error/retry.
+  }
+}
+
+function openCanaryDialog() {
+  canaryDialogOpen.value = true
+}
+
+function closeCanaryDialog() {
+  canaryDialogOpen.value = false
+  loadCanaryStatus()
+}
+
+async function onCanaryRan() {
+  await Promise.all([loadCanaryStatus(), loadRuns({ quiet: true })])
+}
+
+function onCanaryOpenRun(runId) {
+  if (!runId) return
+  canaryDialogOpen.value = false
+  activeTab.value = 'runs'
+  openRun(runId)
+  loadRuns({ quiet: true })
+  loadCanaryStatus()
+}
+
 onMounted(() => {
   loadSuites()
   loadRuns()
+  loadCanaryStatus()
 })
 </script>
 
@@ -138,8 +267,11 @@ onMounted(() => {
       :has-more="runsHasMore"
       :any-active="anyActive"
       :refreshing="headerRefreshing"
+      :canary="canaryStatus"
       @refresh="refreshAll"
       @create="openRunDialog('')"
+      @draft="openDraftDialog({})"
+      @canary="openCanaryDialog"
     />
 
     <AppTabs v-model="activeTab" :items="TABS" aria-label="评测工作区" class="eval-tabs" />
@@ -185,6 +317,7 @@ onMounted(() => {
           @rescore="onDetailRescore"
           @resume="onDetailResume"
           @baseline-change="onBaselineChange"
+          @draft-case="openDraftDialog"
         />
 
         <EvalRunsPanel
@@ -215,6 +348,7 @@ onMounted(() => {
       @close="closeSuiteDrawer"
       @retry="retrySuiteDetail"
       @run="runFromSuiteDrawer"
+      @delete-case="askDeleteCase"
     />
 
     <EvalRunDialog
@@ -223,6 +357,21 @@ onMounted(() => {
       :initial-suite-id="runDialogSuiteId"
       @close="runDialogOpen = false"
       @created="onRunCreated"
+    />
+
+    <EvalCaseDraftDialog
+      :open="draftDialogOpen"
+      :initial-source="draftInitialSource"
+      :suites="suites"
+      @close="draftDialogOpen = false"
+      @saved="onCaseSaved"
+    />
+
+    <EvalCanaryDialog
+      :open="canaryDialogOpen"
+      @close="closeCanaryDialog"
+      @open-run="onCanaryOpenRun"
+      @ran="onCanaryRan"
     />
 
     <ConfirmDialog
@@ -235,6 +384,18 @@ onMounted(() => {
       :loading="confirmLoading"
       @confirm="confirmAction"
       @cancel="cancelConfirm"
+    />
+
+    <ConfirmDialog
+      :open="caseDeleteConfirm.open"
+      :title="deleteCaseConfig.title"
+      :eyebrow="deleteCaseConfig.eyebrow"
+      :message="deleteCaseConfig.message"
+      :confirm-text="deleteCaseConfig.confirmText"
+      :danger="deleteCaseConfig.danger"
+      :loading="caseDeleteConfirm.loading"
+      @confirm="confirmDeleteCase"
+      @cancel="cancelDeleteCase"
     />
   </div>
 </template>

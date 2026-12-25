@@ -16,8 +16,11 @@ const isLoginPage = computed(() => route.name === 'login')
 
 // Only show nav entries that are real, navigable pages (have an icon in meta).
 // This excludes the login route and the catch-all 404 redirect route.
+// `evalOnly` routes stay hidden until /api/auth/me reports canEvaluate=true.
 const navRoutes = computed(() =>
-  router.options.routes.filter((r) => r.meta && r.meta.icon)
+  router.options.routes.filter(
+    (r) => r.meta && r.meta.icon && (!r.meta.evalOnly || user.value?.canEvaluate === true)
+  )
 )
 
 const navItems = computed(() =>
@@ -132,7 +135,7 @@ async function onLogout() {
           <span class="user-mark mono" aria-hidden="true">{{ userInitial }}</span>
           <span class="user-meta">
             <span class="user-name">{{ user.displayName || user.username }}</span>
-            <span class="user-role mono">SIGNED IN</span>
+            <span class="user-role mono">{{ user.canEvaluate === true ? 'EVAL USER' : 'SIGNED IN' }}</span>
           </span>
           <button
             type="button"

@@ -24,7 +24,7 @@ const props = defineProps({
   caseIdFilter: { type: String, default: '' }
 })
 
-const emit = defineEmits(['filter', 'load-more', 'refresh', 'open'])
+const emit = defineEmits(['filter', 'load-more', 'refresh', 'open', 'draft-case'])
 
 const toast = useToast()
 const verdictDraft = shallowRef(props.verdictFilter || '')
@@ -253,7 +253,20 @@ function clearFilters() {
                 <span v-else class="muted">—</span>
               </td>
               <td>
-                <button type="button" class="btn btn-sm" @click.stop="emit('open', row.raw)">详情</button>
+                <div class="row-actions">
+                  <button type="button" class="btn btn-sm" @click.stop="emit('open', row.raw)">详情</button>
+                  <AppTooltip v-bind="glossaryTip('trial.actionDraft')" :focusable="false">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :aria-label="`从 Trial ${row.id} 生成回灌草稿`"
+                      :disabled="!row.id"
+                      @click.stop="emit('draft-case', row.raw)"
+                    >
+                      转用例
+                    </button>
+                  </AppTooltip>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -308,7 +321,14 @@ function clearFilters() {
 }
 
 .trials-table {
-  min-width: 1120px;
+  min-width: 1180px;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 104px;
 }
 
 .trial-row {

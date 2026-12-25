@@ -18,7 +18,7 @@ const props = defineProps({
   suite: { type: Object, default: null }
 })
 
-const emit = defineEmits(['close', 'retry', 'run'])
+const emit = defineEmits(['close', 'retry', 'run', 'delete-case'])
 
 const toast = useToast()
 
@@ -49,7 +49,7 @@ function normalizeTraceRules(value) {
     }))
 }
 
-function normalizeCase(c, index) {
+function normalizeCase(c, index, customIds) {
   const id = c?.id || `case-${index}`
   const input = c?.input || {}
   const turns = stringList(input.turns)
@@ -120,6 +120,7 @@ function normalizeCase(c, index) {
     raw: c,
     key: id,
     id,
+    custom: customIds.has(id),
     version: c?.version ?? '—',
     name: c?.name || id,
     category: c?.category || 'uncategorized',
@@ -140,8 +141,20 @@ function normalizeCase(c, index) {
   }
 }
 
+const customCaseIds = computed(() => {
+  const ids = Array.isArray(props.suite?.customCaseIds) ? props.suite.customCaseIds : []
+  return new Set(ids.filter((item) => item != null && String(item).trim() !== '').map(String))
+})
+const customCaseCount = computed(() => {
+  const count = Number(props.suite?.customCaseCount)
+  if (Number.isFinite(count) && count > 0) return count
+  return customCaseIds.value.size
+})
+
 const cases = computed(() =>
-  Array.isArray(props.suite?.cases) ? props.suite.cases.map(normalizeCase) : []
+  Array.isArray(props.suite?.cases)
+    ? props.suite.cases.map((item, index) => normalizeCase(item, index, customCaseIds.value))
+    : []
 )
 
 const errors = computed(() => stringList(props.suite?.errors))
@@ -210,6 +223,12 @@ const drawerSubtitle = computed(() => props.suite?.description || '')
           <dd>
             <strong class="serif case-count">{{ cases.length }}</strong>
             <span class="muted small"> 个 case</span>
+            <span v-if="customCaseCount > 0" class="muted small">
+              ·
+              <AppTooltip v-bind="glossaryTip('suite.customCaseCount')">
+                自定义 {{ customCaseCount }}
+              </AppTooltip>
+            </span>
           </dd>
         </div>
         <div class="meta-cell">
@@ -275,6 +294,9 @@ const drawerSubtitle = computed(() => props.suite?.description || '')
                 <p class="case-id mono">{{ item.id }} @ v{{ item.version }}</p>
               </div>
               <div class="case-badges">
+                <span v-if="item.custom" class="badge badge-accent">
+                  <AppTooltip v-bind="glossaryTip('custom.badge')" :underline="false">自定义</AppTooltip>
+                </span>
                 <span class="badge badge-accent">
                   <AppTooltip v-bind="glossaryTip('suite.category')" :underline="false">{{ item.category }}</AppTooltip>
                 </span>
@@ -290,6 +312,16 @@ const drawerSubtitle = computed(() => props.suite?.description || '')
                 <span v-if="item.unsupported" class="badge badge-warning">
                   <AppTooltip v-bind="glossaryTip('suite.unsupported')" :underline="false">UNSUPPORTED</AppTooltip>
                 </span>
+                <AppTooltip v-if="item.custom" v-bind="glossaryTip('custom.delete')" :focusable="false">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger case-delete-btn"
+                    :aria-label="`删除自定义用例 ${item.id}`"
+                    @click.stop="emit('delete-case', item.raw)"
+                  >
+                    删除
+                  </button>
+                </AppTooltip>
               </div>
             </header>
 
@@ -502,6 +534,12 @@ const drawerSubtitle = computed(() => props.suite?.description || '')
   flex-wrap: wrap;
   gap: 5px;
   justify-content: flex-end;
+  align-items: center;
+}
+
+.case-delete-btn {
+  padding: 2px 8px;
+  font-size: 11px;
 }
 
 .case-desc {

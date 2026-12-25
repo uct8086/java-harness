@@ -257,6 +257,36 @@ export function isActiveRunStatus(status) {
   return key === 'PENDING' || key === 'RUNNING'
 }
 
+// ---------- B1 custom case / suite id rules (mirror EvalCustomCaseService) ----------
+
+/** Suite id: 2..64 chars, lowercase letter/digit start, lowercase letters/digits/-/_. */
+export const EVAL_SUITE_ID_RE = /^[a-z0-9][a-z0-9-_]{1,63}$/
+
+/** Case id: 1..128 chars, lowercase letter/digit start, lowercase letters/digits/-/_. */
+export const EVAL_CASE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/
+
+// ---------- B2 canary webhook status meta ----------
+
+const WEBHOOK_STATUS_META = {
+  SENT: { cls: 'badge-success', tipKey: 'canary.webhookStatus.SENT' },
+  FAILED: { cls: 'badge-danger', tipKey: 'canary.webhookStatus.FAILED' },
+  DISABLED: { cls: '', tipKey: 'canary.webhookStatus.DISABLED' },
+  COOLDOWN: { cls: 'badge-warning', tipKey: 'canary.webhookStatus.COOLDOWN' },
+  NOT_NEEDED: { cls: 'badge-info', tipKey: 'canary.webhookStatus.NOT_NEEDED' }
+}
+
+export function canaryWebhookMeta(status) {
+  const key = String(status || '').trim().toUpperCase()
+  if (WEBHOOK_STATUS_META[key]) {
+    return { label: key, cls: WEBHOOK_STATUS_META[key].cls, tipKey: WEBHOOK_STATUS_META[key].tipKey }
+  }
+  return {
+    label: key || EVAL_PLACEHOLDER,
+    cls: '',
+    tipKey: key ? 'canary.webhookStatus' : ''
+  }
+}
+
 // ---------- Suite case metadata ----------
 
 export function riskBadgeClass(risk) {

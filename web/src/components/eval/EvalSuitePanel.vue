@@ -36,6 +36,7 @@ const cards = computed(() =>
     const risks = stringList(suite?.risks)
     const hash = suite?.hash || ''
     const source = suite?.source || ''
+    const customCount = Number(suite?.customCaseCount)
     return {
       raw: suite,
       key: suite?.id || `suite-${index}`,
@@ -45,6 +46,7 @@ const cards = computed(() =>
       version: suite?.version ?? '—',
       description: suite?.description || '（无描述）',
       caseCount: Number.isFinite(Number(suite?.caseCount)) ? Number(suite.caseCount) : 0,
+      customCaseCount: Number.isFinite(customCount) && customCount > 0 ? customCount : 0,
       categories,
       risks,
       hash,
@@ -123,6 +125,11 @@ const cards = computed(() =>
               <span class="suite-tags">
                 <span class="meta-tag">
                   <AppTooltip v-bind="glossaryTip('suite.caseCount')">cases · {{ card.caseCount }}</AppTooltip>
+                </span>
+                <span v-if="card.customCaseCount > 0" class="meta-tag meta-tag-accent">
+                  <AppTooltip v-bind="glossaryTip('suite.customCaseCount')">
+                    自定义 +{{ card.customCaseCount }}
+                  </AppTooltip>
                 </span>
                 <span v-for="cat in card.categories" :key="`cat-${cat}`" class="meta-tag meta-tag-accent">
                   <AppTooltip v-bind="glossaryTip('suite.category')">category · {{ cat }}</AppTooltip>
