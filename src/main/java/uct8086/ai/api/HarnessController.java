@@ -23,6 +23,7 @@ import uct8086.ai.mcp.McpConnectionManager;
 import uct8086.ai.common.model.McpServerConfig;
 import uct8086.ai.memory.MemoryEntry;
 import uct8086.ai.memory.MemoryHistoryEntry;
+import uct8086.ai.memory.MemoryMaintenanceService;
 import uct8086.ai.memory.MemoryService;
 import uct8086.ai.memory.MemoryStore;
 import uct8086.ai.memory.MemoryConsolidationService;
@@ -80,6 +81,7 @@ public class HarnessController {
     private final MemoryStore memoryStore;
     private final MemoryService memoryService;
     private final MemoryConsolidationService memoryConsolidationService;
+    private final MemoryMaintenanceService memoryMaintenanceService;
     private final TaskManager taskManager;
     private final McpClientService mcpClientService;
     private final McpConfigManager mcpConfigManager;
@@ -116,6 +118,7 @@ public class HarnessController {
                              MemoryStore memoryStore,
                              MemoryService memoryService,
                              MemoryConsolidationService memoryConsolidationService,
+                             MemoryMaintenanceService memoryMaintenanceService,
                              TaskManager taskManager,
                              McpClientService mcpClientService,
                              McpConfigManager mcpConfigManager,
@@ -129,6 +132,7 @@ public class HarnessController {
         this.memoryStore = memoryStore;
         this.memoryService = memoryService;
         this.memoryConsolidationService = memoryConsolidationService;
+        this.memoryMaintenanceService = memoryMaintenanceService;
         this.taskManager = taskManager;
         this.mcpClientService = mcpClientService;
         this.mcpConfigManager = mcpConfigManager;
@@ -393,6 +397,25 @@ public class HarnessController {
     @PostMapping("/memory/consolidate")
     public Map<String, Integer> consolidateMemory() {
         return Map.of("saved", memoryConsolidationService.consolidateNow(CurrentUser.requireId()));
+    }
+
+    /**
+     * Manually reorganize the current user's memories: exact-hash dedupe, semantic merge and
+     * profile summary synthesis/merge. Returns per-phase stats, merge pairs and optional
+     * convergence hints; {@code dryRun=true} reports candidate merges/LLM decisions/profile
+     * preview without writing anything; {@code maxMerges} (or {@code limit}) overrides the
+     * semantic merge limit per call.
+     */
+    @PostMapping("/memory/reorganize")
+    public Map<String, Object> reorganizeMemory(
+            @RequestParam(required = false) Boolean dryRun,
+            @RequestParam(required = false) Integer maxMerges,
+            @RequestParam(required = false) Integer limit) {
+        Integer effectiveMax = maxMerges != null ? maxMerges : limit;
+        MemoryMaintenanceService.MaintenanceStats stats =
+                memoryMaintenanceService.maintainUserDetailed(
+                        CurrentUser.requireId(), Boolean.TRUE.equals(dryRun), effectiveMax);
+        return stats == null ? Map.of() : stats.toMap();
     }
 
     // ========== Tasks ==========

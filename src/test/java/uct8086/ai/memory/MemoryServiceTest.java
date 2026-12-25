@@ -32,6 +32,7 @@ class MemoryServiceTest {
     private MemoryMapper memoryMapper;
     private MemoryHistoryMapper historyMapper;
     private MemoryVectorService vectorService;
+    private MemoryMergeAdvisor mergeAdvisor;
     private MemorySanitizer sanitizer;
     private ObjectMapper objectMapper;
     private HarnessProperties properties;
@@ -42,10 +43,11 @@ class MemoryServiceTest {
         memoryMapper = mock(MemoryMapper.class);
         historyMapper = mock(MemoryHistoryMapper.class);
         vectorService = mock(MemoryVectorService.class);
+        mergeAdvisor = mock(MemoryMergeAdvisor.class);
         sanitizer = new MemorySanitizer();
         objectMapper = JsonMapper.builder().findAndAddModules().build();
         properties = new HarnessProperties();
-        service = new MemoryService(memoryMapper, historyMapper, vectorService,
+        service = new MemoryService(memoryMapper, historyMapper, vectorService, mergeAdvisor,
                 sanitizer, objectMapper, properties);
     }
 

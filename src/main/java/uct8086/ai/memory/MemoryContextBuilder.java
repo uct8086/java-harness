@@ -10,12 +10,16 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Builds the budget-bounded, safety-wrapped memory block injected into the system prompt.
  *
- * <p>Composition (relevance-first):
+ * <p>Composition (profile summary always first, then relevance-first):
  * <ol>
+ *   <li>active profile summaries ({@code category in profile-categories && kind=summary})
+ *       always come first so personal profile facts are injected even for unrelated
+ *       questions;</li>
  *   <li>query-relevant candidates from {@link MemoryService#search} (relevance-first hybrid
  *       vector + keyword ranking) come first so they get the budget;</li>
  *   <li>pinned candidates (verified or high-importance active memories, at most 3) are added
@@ -26,7 +30,8 @@ import java.util.Map;
  *   <li>an optional compact category/kind index when there are more candidates than fit.</li>
  * </ol>
  * Hard budget: output text never exceeds {@code maxChars}. Priority order:
- * relevant &gt; pinned (verified + high importance) &gt; recent. Secrets in legacy rows are skipped.
+ * profile summary &gt; relevant &gt; pinned (verified + high importance) &gt; recent.
+ * Secrets in legacy rows are skipped.
  */
 @Component
 public class MemoryContextBuilder {
@@ -69,13 +74,23 @@ public class MemoryContextBuilder {
             return MemoryContext.empty();
         }
 
+        List<MemoryEntry> active = loadActive(userId);
+        List<MemoryEntry> profileSummaries = loadProfileSummaries(active);
         List<MemoryEntry> relevant = loadRelevant(userId, query);
-        List<MemoryEntry> pinned = loadPinned(userId);
+        List<MemoryEntry> pinned = loadPinned(active);
         int injectTopK = Math.max(1, properties.getMemory().getInjectTopK());
 
-        // Relevant memories first (so pinned entries never consume their budget), then pinned
-        // ones as a supplement; deduplicate by id and cap the total at injectTopK.
+        // Profile summary always first (even when unrelated to the query), then relevant
+        // memories, then pinned ones as a supplement; deduplicate by id and cap at injectTopK.
         Map<String, MemoryEntry> candidates = new LinkedHashMap<>();
+        for (MemoryEntry entry : profileSummaries) {
+            if (candidates.size() >= injectTopK) {
+                break;
+            }
+            if (isUsable(entry) && !candidates.containsKey(entry.id())) {
+                candidates.putIfAbsent(entry.id(), entry);
+            }
+        }
         for (MemoryEntry entry : relevant) {
             if (candidates.size() >= injectTopK) {
                 break;
@@ -149,33 +164,56 @@ public class MemoryContextBuilder {
             text = text.substring(0, budget);
         }
         int estimatedTokens = text.isEmpty() ? 0 : Math.max(1, text.length() / 2);
-        log.info("[MEMORY-INJECT] userId={} 注入 {} 条记忆 / 候选 {} 条 (relevant={}, pinned={}), "
+        log.info("[MEMORY-INJECT] userId={} 注入 {} 条记忆 / 候选 {} 条 (profileSummary={}, relevant={}, pinned={}), "
                         + "ids={}, {} chars, 估算 {} tokens",
-                userId, injectedIds.size(), totalCandidates, relevant.size(), pinned.size(),
+                userId, injectedIds.size(), totalCandidates, profileSummaries.size(),
+                relevant.size(), pinned.size(),
                 injectedIds, text.length(), estimatedTokens);
         return new MemoryContext(text, injectedIds, estimatedTokens, totalCandidates);
     }
 
-    private List<MemoryEntry> loadPinned(Long userId) {
+    private List<MemoryEntry> loadActive(Long userId) {
         try {
             List<MemoryEntry> active = memoryService.listActive(userId);
-            if (active == null || active.isEmpty()) {
-                return List.of();
-            }
-            int limit = Math.max(1, Math.min(MAX_PINNED, properties.getMemory().getInjectTopK()));
-            return active.stream()
-                    .filter(this::isPinned)
-                    .sorted(Comparator
-                            .comparing((MemoryEntry e) -> Boolean.TRUE.equals(e.verified()), Comparator.reverseOrder())
-                            .thenComparing(e -> e.importance() == null ? 0 : e.importance(), Comparator.reverseOrder())
-                            .thenComparing(e -> e.updatedAt() == null ? java.time.Instant.EPOCH : e.updatedAt(),
-                                    Comparator.reverseOrder()))
-                    .limit(limit)
-                    .toList();
+            return active == null ? List.of() : active;
         } catch (Exception e) {
-            log.warn("[MEMORY-INJECT] pinned memory load failed for user {}: {}", userId, e.getMessage());
+            log.warn("[MEMORY-INJECT] active memory load failed for user {}: {}", userId, e.getMessage());
             return List.of();
         }
+    }
+
+    private List<MemoryEntry> loadProfileSummaries(List<MemoryEntry> active) {
+        if (active == null || active.isEmpty()) {
+            return List.of();
+        }
+        Set<String> profileCategories = MemoryProfileRules.profileCategories(properties);
+        return active.stream()
+                .filter(entry -> MemoryProfileRules.isProfileSummary(entry, profileCategories))
+                .filter(this::isUsable)
+                .sorted(Comparator
+                        .comparing((MemoryEntry e) -> Boolean.TRUE.equals(e.verified()), Comparator.reverseOrder())
+                        .thenComparing(e -> e.importance() == null ? 0 : e.importance(), Comparator.reverseOrder())
+                        .thenComparing(e -> e.updatedAt() == null ? java.time.Instant.EPOCH : e.updatedAt(),
+                                Comparator.reverseOrder())
+                        .thenComparing(e -> e.createdAt() == null ? java.time.Instant.EPOCH : e.createdAt(),
+                                Comparator.reverseOrder()))
+                .toList();
+    }
+
+    private List<MemoryEntry> loadPinned(List<MemoryEntry> active) {
+        if (active == null || active.isEmpty()) {
+            return List.of();
+        }
+        int limit = Math.max(1, Math.min(MAX_PINNED, properties.getMemory().getInjectTopK()));
+        return active.stream()
+                .filter(this::isPinned)
+                .sorted(Comparator
+                        .comparing((MemoryEntry e) -> Boolean.TRUE.equals(e.verified()), Comparator.reverseOrder())
+                        .thenComparing(e -> e.importance() == null ? 0 : e.importance(), Comparator.reverseOrder())
+                        .thenComparing(e -> e.updatedAt() == null ? java.time.Instant.EPOCH : e.updatedAt(),
+                                Comparator.reverseOrder()))
+                .limit(limit)
+                .toList();
     }
 
     private List<MemoryEntry> loadRelevant(Long userId, String query) {

@@ -249,4 +249,50 @@ class MemoryContextBuilderTest {
         assertThat(context.injectedIds().size())
                 .isLessThanOrEqualTo(properties.getMemory().getInjectTopK());
     }
+
+    @Test
+    void profileSummaryIsInjectedFirstEvenForUnrelatedQuery() {
+        MemoryEntry summary = entry("sum1", "profile", "summary", 5, false,
+                "用户档案：姓名：张三；生日：农历1992年正月廿一；性别：男");
+        MemoryEntry relevant = entry("rel1", "profile", "fact", 2, false, "星巴克年假是12.5天。");
+        MemoryEntry pinned = entry("pin1", "preference", "rule", 5, true, "Always answer in Chinese.");
+        when(memoryService.listActive(7L)).thenReturn(List.of(relevant, pinned, summary));
+        when(memoryService.search(eq(7L), eq("年假"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(List.of(relevant), "keyword", 1));
+
+        MemoryContext context = builder.build(7L, "年假", 3500);
+
+        assertThat(context.injectedIds()).containsExactly("sum1", "rel1", "pin1");
+        assertThat(context.text().indexOf("用户档案：姓名：张三"))
+                .isLessThan(context.text().indexOf("星巴克年假是12.5天。"));
+        assertThat(context.text().indexOf("星巴克年假是12.5天。"))
+                .isLessThan(context.text().indexOf("Always answer in Chinese."));
+        assertThat(context.text()).contains("用户档案：姓名：张三");
+    }
+
+    @Test
+    void profileSummaryOccupiesTopKAndSkipsSecretSummary() {
+        MemoryEntry summary = entry("sum1", "profile", "summary", 4, false,
+                "用户档案：职业：工程师");
+        MemoryEntry relevant = entry("rel1", "general", "fact", 2, false, "Star fact.");
+        MemoryEntry pinned = entry("pin1", "preference", "rule", 5, true, "Pinned rule.");
+        when(memoryService.listActive(7L)).thenReturn(List.of(pinned, relevant, summary));
+        when(memoryService.search(eq(7L), eq("q"), any(MemorySearchOptions.class)))
+                .thenReturn(new MemorySearchResult(List.of(relevant), "keyword", 1));
+        properties.getMemory().setInjectTopK(2);
+
+        MemoryContext context = builder.build(7L, "q", 3500);
+
+        assertThat(context.injectedIds()).containsExactly("sum1", "rel1");
+        assertThat(context.text()).doesNotContain("Pinned rule.");
+
+        MemoryEntry secretSummary = entry("sum-secret", "profile", "summary", 5, true,
+                "用户档案 password=supersecret");
+        when(memoryService.listActive(7L)).thenReturn(List.of(secretSummary));
+        when(memoryService.search(eq(7L), eq("q"), any(MemorySearchOptions.class)))
+                .thenReturn(MemorySearchResult.empty());
+        MemoryContext secretContext = builder.build(7L, "q", 3500);
+        assertThat(secretContext.isEmpty()).isTrue();
+        assertThat(secretContext.injectedIds()).isEmpty();
+    }
 }

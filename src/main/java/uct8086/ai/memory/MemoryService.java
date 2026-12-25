@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
@@ -50,6 +51,7 @@ public class MemoryService {
     public static final String ACTOR_CONSOLIDATOR = "consolidator";
     public static final String ACTOR_MAINTENANCE = "maintenance";
     public static final String ACTOR_ADMIN = "admin";
+    public static final String ACTOR_EVAL = "eval";
 
     private static final int MAX_SEARCH_TOP_K = 100;
     private static final int MAX_QUERY_TOKENS = 16;
@@ -102,6 +104,7 @@ public class MemoryService {
     private final MemoryMapper memoryMapper;
     private final MemoryHistoryMapper historyMapper;
     private final MemoryVectorService memoryVectorService;
+    private final MemoryMergeAdvisor mergeAdvisor;
     private final MemorySanitizer sanitizer;
     private final ObjectMapper objectMapper;
     private final HarnessProperties properties;
@@ -109,12 +112,14 @@ public class MemoryService {
     public MemoryService(MemoryMapper memoryMapper,
                          MemoryHistoryMapper historyMapper,
                          MemoryVectorService memoryVectorService,
+                         MemoryMergeAdvisor mergeAdvisor,
                          MemorySanitizer sanitizer,
                          ObjectMapper objectMapper,
                          HarnessProperties properties) {
         this.memoryMapper = memoryMapper;
         this.historyMapper = historyMapper;
         this.memoryVectorService = memoryVectorService;
+        this.mergeAdvisor = mergeAdvisor;
         this.sanitizer = sanitizer;
         this.objectMapper = objectMapper;
         this.properties = properties;
@@ -184,6 +189,18 @@ public class MemoryService {
             }
         }
 
+        // Semantic dedupe/merge for ordinary new entries: vector-similar same-topic active
+        // candidates are deterministically containment-merged or reviewed by the LLM advisor
+        // before falling back to inserting a new row. Explicit-id updates, supersede rows,
+        // eval fixtures and summary rows never enter this path.
+        if (isSemanticCandidate(entry, actor)) {
+            MemoryEntry semanticMerged = trySemanticDedupe(
+                    userId, normalized, actor, sessionId, reason, now);
+            if (semanticMerged != null) {
+                return semanticMerged;
+            }
+        }
+
         MemoryEntity entity = MemoryEntity.from(userId, normalized);
         memoryMapper.insert(entity);
         writeHistory(userId, id, MemoryHistoryEntry.ACTION_ADD, null, normalized, actor, sessionId, reason, true);
@@ -240,6 +257,33 @@ public class MemoryService {
 
     public boolean forget(Long userId, String id) {
         return forget(userId, id, ACTOR_USER, "forget");
+    }
+
+    /**
+     * Hard-delete a memory row (used by eval fixture cleanup so repeated epochs/runs do
+     * not accumulate forgotten duplicates and a subsequent identical seed creates a fresh
+     * active row). Ownership is enforced; the vector index entry is removed best-effort
+     * and an append-only history row ({@code action=delete}) is written first.
+     *
+     * @return {@code true} when the row was deleted
+     */
+    @Transactional
+    public boolean deletePermanently(Long userId, String id, String actor, String reason) {
+        if (userId == null || id == null || id.isBlank()) {
+            return false;
+        }
+        MemoryEntity existing = memoryMapper.selectById(id);
+        if (existing == null || !userId.equals(existing.getUserId())) {
+            log.warn("[MEMORY-DELETE] userId={} id={} not found or not owned", userId, id);
+            return false;
+        }
+        MemoryEntry before = existing.toEntry();
+        writeHistory(userId, id, "delete", before, null, actor, null, reason, false);
+        int deleted = memoryMapper.deleteById(id);
+        syncVectorDelete(userId, id);
+        log.info("[MEMORY-DELETE] userId={} id={} deleted={} actor={} reason={}",
+                userId, id, deleted, actor, reason);
+        return deleted > 0;
     }
 
     /**
@@ -527,6 +571,225 @@ public class MemoryService {
     }
 
     // ========== Internal helpers ==========
+
+    private boolean isSemanticCandidate(MemoryEntry originalEntry, String actor) {
+        if (!properties.getMemory().isSemanticDedupeEnabled()) {
+            return false;
+        }
+        if (ACTOR_EVAL.equalsIgnoreCase(actor)) {
+            return false;
+        }
+        if (originalEntry.supersedesId() != null) {
+            return false;
+        }
+        return !MemoryKind.SUMMARY.value().equalsIgnoreCase(
+                MemoryKind.normalize(originalEntry.kind(), MemoryKind.FACT));
+    }
+
+    /**
+     * Look for similar active same-topic memories and merge the incoming entry into one of
+     * them instead of inserting a duplicate row. Returns {@code null} to fall back to insert
+     * (disabled, no candidates, LLM says ADD, timeout/error — never loses new data).
+     */
+    private MemoryEntry trySemanticDedupe(Long userId, MemoryEntry incoming,
+                                          String actor, String sessionId,
+                                          String reason, Instant now) {
+        HarnessProperties.Memory cfg = properties.getMemory();
+        int topK = cfg.getSemanticDedupeTopK() > 0 ? cfg.getSemanticDedupeTopK() : 5;
+        Set<String> profileCategories = MemoryProfileRules.profileCategories(properties);
+        List<MemoryEntry> similar;
+        try {
+            similar = memoryVectorService.findSimilar(userId, incoming.content(), topK,
+                    cfg.getSemanticDedupeSimilarityThreshold());
+        } catch (Exception e) {
+            log.warn("[MEMORY-SAVE] semantic candidate recall failed for user {}: {}", userId, e.getMessage());
+            return null;
+        }
+        if (similar == null || similar.isEmpty()) {
+            return null;
+        }
+        List<MemoryEntry> candidates = new ArrayList<>();
+        for (MemoryEntry candidate : similar) {
+            if (candidate == null || candidate.id() == null || candidate.id().isBlank()
+                    || candidate.id().equals(incoming.id())) {
+                continue;
+            }
+            if (!candidate.isActive()
+                    || candidate.content() == null || candidate.content().isBlank()) {
+                continue;
+            }
+            if (candidate.scopeId() != null && !candidate.scopeId().isBlank()
+                    && !String.valueOf(userId).equals(candidate.scopeId())) {
+                continue;
+            }
+            if (MemoryKind.SUMMARY.value().equalsIgnoreCase(
+                    MemoryKind.normalize(candidate.kind(), MemoryKind.FACT))) {
+                continue;
+            }
+            if (sanitizer.containsSecret(candidate.content())) {
+                continue;
+            }
+            if (!MemoryProfileRules.isSameTopic(candidate, incoming, profileCategories)) {
+                continue;
+            }
+            candidates.add(candidate);
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+
+        // 1) Deterministic containment merge (no LLM call needed).
+        for (MemoryEntry target : candidates) {
+            if (!MemoryTextMatcher.containsEither(target.content(), incoming.content())) {
+                continue;
+            }
+            String mergedContent = MemoryTextMatcher.richerContent(target.content(), incoming.content());
+            String category = mergeCategory(target.category(), incoming.category());
+            String kind = mergeKind(target.kind(), incoming.kind());
+            int importance = Math.max(importanceOf(target), importanceOf(incoming));
+            try {
+                return applySemanticUpdate(userId, target, incoming, mergedContent, category, kind,
+                        importance, actor, sessionId,
+                        "semantic_dedupe_containment" + reasonSuffix(reason), now);
+            } catch (Exception e) {
+                log.warn("[MEMORY-SAVE] semantic containment merge failed for {}: {}",
+                        target.id(), e.getMessage());
+                return null;
+            }
+        }
+
+        // 2) Optional LLM merge decision (bounded timeout, degrades to ADD on any failure).
+        if (!cfg.isSemanticDedupeLlmEnabled() || mergeAdvisor == null) {
+            return null;
+        }
+        Optional<MergeDecision> decisionOpt;
+        try {
+            decisionOpt = mergeAdvisor.decide(candidates, incoming);
+        } catch (Exception e) {
+            log.warn("[MEMORY-SAVE] semantic merge advisor failed: {}", e.getMessage());
+            return null;
+        }
+        if (decisionOpt == null || decisionOpt.isEmpty()) {
+            return null;
+        }
+        MergeDecision decision = decisionOpt.get();
+        if (decision.action() == null
+                || MergeDecision.ACTION_ADD.equalsIgnoreCase(decision.action())) {
+            return null;
+        }
+        MemoryEntry target = null;
+        for (MemoryEntry candidate : candidates) {
+            if (candidate.id().equals(decision.targetId())) {
+                target = candidate;
+                break;
+            }
+        }
+        if (target == null) {
+            log.warn("[MEMORY-SAVE] semantic decision targetId not in candidates, fallback ADD");
+            return null;
+        }
+        try {
+            if (MergeDecision.ACTION_SKIP.equalsIgnoreCase(decision.action())) {
+                int importance = Math.max(importanceOf(target), importanceOf(incoming));
+                return applySemanticUpdate(userId, target, incoming, target.content(),
+                        target.category(), target.kind(), importance, actor, sessionId,
+                        "semantic_dedupe_skip" + reasonSuffix(decision.reason() != null
+                                ? decision.reason() : reason), now);
+            }
+            String mergedContent = decision.mergedContent() != null && !decision.mergedContent().isBlank()
+                    ? decision.mergedContent() : incoming.content();
+            MemorySanitizer.SanitizeResult sanitized = sanitizer.sanitizeOrReject(mergedContent);
+            if (!sanitized.accepted()) {
+                log.warn("[MEMORY-SAVE] semantic merged content rejected ({}), fallback ADD",
+                        sanitized.reason());
+                return null;
+            }
+            String category = decision.category() != null && !decision.category().isBlank()
+                    ? decision.category().trim() : target.category();
+            String kind = decision.kind() != null && !decision.kind().isBlank()
+                    ? MemoryKind.normalize(decision.kind(), MemoryKind.FACT) : target.kind();
+            int importance = decision.importance() != null
+                    ? MemoryEntry.clampImportance(decision.importance())
+                    : Math.max(importanceOf(target), importanceOf(incoming));
+            String mergeReason = decision.reason() != null && !decision.reason().isBlank()
+                    ? decision.reason() : reason;
+            return applySemanticUpdate(userId, target, incoming, sanitized.normalizedContent(),
+                    category, kind, importance, actor, sessionId,
+                    "semantic_merge" + reasonSuffix(mergeReason), now);
+        } catch (Exception e) {
+            log.warn("[MEMORY-SAVE] semantic merge failed for {}: {}", target.id(), e.getMessage());
+            return null;
+        }
+    }
+
+    private MemoryEntry applySemanticUpdate(Long userId, MemoryEntry target, MemoryEntry incoming,
+                                            String content, String category, String kind,
+                                            int importance, String actor, String sessionId,
+                                            String reason, Instant now) {
+        String sourceType = moreTrusted(target.sourceType(), incoming.sourceType());
+        String sourceRef = target.sourceRef() != null && !target.sourceRef().isBlank()
+                ? target.sourceRef() : incoming.sourceRef();
+        MemoryEntry merged = new MemoryEntry(
+                target.id(),
+                category == null || category.isBlank() ? target.category() : category,
+                content,
+                target.createdAt(),
+                now,
+                "user",
+                String.valueOf(userId),
+                MemoryKind.normalize(kind, MemoryKind.FACT),
+                MemoryStatus.ACTIVE.value(),
+                sourceType,
+                sourceRef,
+                MemoryEntry.clampImportance(importance),
+                Boolean.TRUE.equals(target.verified()) || Boolean.TRUE.equals(incoming.verified()),
+                maxConfidence(target.confidence(), incoming.confidence()),
+                target.supersedesId(),
+                sanitizer.hash(content),
+                target.accessCount(),
+                target.lastAccessedAt(),
+                target.validFrom() != null ? target.validFrom() : now,
+                null,
+                null
+        );
+        MemoryEntry before = target;
+        memoryMapper.updateById(MemoryEntity.from(userId, merged));
+        writeHistory(userId, merged.id(), MemoryHistoryEntry.ACTION_UPDATE, before, merged,
+                actor, sessionId, reason, true);
+        syncVector(userId, merged);
+        log.info("[MEMORY-SAVE] userId={} id={} action=semantic-merge category={} kind={} "
+                        + "importance={} actor={} reason={}",
+                userId, merged.id(), merged.category(), merged.kind(), merged.importance(), actor, reason);
+        return merged;
+    }
+
+    private static int importanceOf(MemoryEntry entry) {
+        return entry == null || entry.importance() == null ? 0 : entry.importance();
+    }
+
+    private static String reasonSuffix(String reason) {
+        return reason == null || reason.isBlank() ? "" : ": " + reason;
+    }
+
+    private static String mergeCategory(String base, String incoming) {
+        String category = base;
+        if ((category == null || category.isBlank() || "general".equalsIgnoreCase(category))
+                && incoming != null && !incoming.isBlank() && !"general".equalsIgnoreCase(incoming)) {
+            category = incoming;
+        }
+        return category;
+    }
+
+    private static String mergeKind(String base, String incoming) {
+        String kind = MemoryKind.normalize(base, MemoryKind.FACT);
+        if (MemoryKind.FACT.value().equalsIgnoreCase(kind) && incoming != null && !incoming.isBlank()) {
+            String normalizedIncoming = MemoryKind.normalize(incoming, MemoryKind.FACT);
+            if (!MemoryKind.FACT.value().equalsIgnoreCase(normalizedIncoming)) {
+                kind = normalizedIncoming;
+            }
+        }
+        return kind;
+    }
 
     private MemoryEntry normalizeEntry(Long userId, MemoryEntry entry, String id, String normalizedContent,
                                        String contentHash, Instant now, String supersedesId,

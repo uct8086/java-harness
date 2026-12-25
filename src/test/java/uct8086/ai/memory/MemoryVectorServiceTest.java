@@ -6,6 +6,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Instant;
@@ -17,6 +18,8 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -164,5 +167,121 @@ class MemoryVectorServiceTest {
                 .thenThrow(new RuntimeException("pgvector down"));
 
         assertThat(service.search(7L, "java", 5)).isEmpty();
+    }
+
+    @Test
+    void findSimilarFiltersHydratesActiveRowsAndPassesThreshold() {
+        Document active = memoryDoc("m1", 7L);
+        Document otherUser = memoryDoc("m2", 8L);
+        Document forgotten = docWithMetadata("m3", Map.of(
+                MemoryVectorService.METADATA_TYPE, MemoryVectorService.METADATA_TYPE_MEMORY,
+                MemoryVectorService.METADATA_USER_ID, 7L,
+                MemoryVectorService.METADATA_MEMORY_ID, "m3",
+                MemoryVectorService.METADATA_STATUS, "forgotten"));
+        when(vectorStore.similaritySearch(any(SearchRequest.class)))
+                .thenReturn(List.of(active, otherUser, forgotten));
+        when(memoryMapper.selectById("m1"))
+                .thenReturn(activeEntity("m1", 7L, "用户偏好中文回答"));
+
+        List<MemoryEntry> results = service.findSimilar(7L, "用户偏好中文", 5, 0.86);
+
+        assertThat(results).extracting(MemoryEntry::id).containsExactly("m1");
+        ArgumentCaptor<SearchRequest> captor = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(vectorStore).similaritySearch(captor.capture());
+        assertThat(captor.getValue().getSimilarityThreshold()).isEqualTo(0.86);
+        assertThat(captor.getValue().getTopK()).isGreaterThanOrEqualTo(5);
+    }
+
+    @Test
+    void findSimilarClampsThresholdAndReturnsEmptyWhenUnavailableOrFailing() {
+        when(vectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of());
+
+        service.findSimilar(7L, "q", 5, 5.0);
+        service.findSimilar(7L, "q", 5, -2.0);
+
+        ArgumentCaptor<SearchRequest> captor = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(vectorStore, org.mockito.Mockito.times(2)).similaritySearch(captor.capture());
+        assertThat(captor.getAllValues().get(0).getSimilarityThreshold()).isEqualTo(1.0);
+        assertThat(captor.getAllValues().get(1).getSimilarityThreshold()).isEqualTo(0.0);
+
+        assertThat(service.findSimilar(7L, "  ", 5, 0.86)).isEmpty();
+        assertThat(service.findSimilar(7L, "q", 0, 0.86)).isEmpty();
+
+        when(vectorStore.similaritySearch(any(SearchRequest.class)))
+                .thenThrow(new RuntimeException("embedding failed"));
+        assertThat(service.findSimilar(7L, "q", 5, 0.86)).isEmpty();
+
+        MemoryVectorService noVector = new MemoryVectorService(memoryMapper);
+        assertThat(noVector.findSimilar(7L, "q", 5, 0.86)).isEmpty();
+    }
+
+    @Test
+    void reindexMissingVectorsOnlyIndexesMissingActiveOwnedEntries() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ReflectionTestUtils.setField(service, "pgVectorJdbcTemplate", jdbc);
+        MemoryEntry m1 = activeEntity("m1", 7L, "existing memory").toEntry();
+        MemoryEntry m2 = activeEntity("m2", 7L, "missing memory").toEntry();
+        MemoryEntry otherScope = new MemoryEntry(
+                "m3", "preference", "other scope", LocalDateTime.now().toInstant(java.time.ZoneOffset.UTC),
+                LocalDateTime.now().toInstant(java.time.ZoneOffset.UTC), "user", "8",
+                "preference", "active", "user_stated", null, 3, false, null, null,
+                "hash", 0, null, null, null, null);
+        MemoryEntry forgotten = activeEntity("m4", 7L, "forgotten").toEntry();
+        forgotten = new MemoryEntry(forgotten.id(), forgotten.category(), forgotten.content(),
+                forgotten.createdAt(), forgotten.updatedAt(), "user", "7", forgotten.kind(),
+                "forgotten", forgotten.sourceType(), forgotten.sourceRef(), forgotten.importance(),
+                forgotten.verified(), null, null, "h", 0, null, null, null, null);
+        when(jdbc.queryForList(eq(MemoryVectorService.EXISTING_MEMORY_IDS_SQL),
+                eq(String.class), eq("7"))).thenReturn(List.of("m1"));
+
+        int indexed = service.reindexMissingVectors(7L,
+                List.of(m1, m2, otherScope, forgotten));
+
+        assertThat(indexed).isEqualTo(1);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<Document>> captor = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore, times(1)).add(captor.capture());
+        assertThat(captor.getValue()).extracting(Document::getId).containsExactly("m2");
+        assertThat(captor.getValue().get(0).getMetadata())
+                .containsEntry(MemoryVectorService.METADATA_MEMORY_ID, "m2")
+                .containsEntry(MemoryVectorService.METADATA_USER_ID, 7L);
+    }
+
+    @Test
+    void reindexMissingVectorsLoadsActiveRowsAndDegradesOnFailures() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ReflectionTestUtils.setField(service, "pgVectorJdbcTemplate", jdbc);
+        MemoryEntity activeRow = activeEntity("m1", 7L, "missing memory");
+        when(memoryMapper.findActiveByUserIdOrderByPriority(7L)).thenReturn(List.of(activeRow));
+        when(jdbc.queryForList(eq(MemoryVectorService.EXISTING_MEMORY_IDS_SQL),
+                eq(String.class), eq("7"))).thenReturn(List.of());
+
+        assertThat(service.reindexMissingVectors(7L)).isEqualTo(1);
+        verify(vectorStore).add(anyList());
+
+        // JDBC query failure -> skip without indexing.
+        MemoryVectorService failingJdbc = new MemoryVectorService(memoryMapper);
+        ReflectionTestUtils.setField(failingJdbc, "vectorStore", vectorStore);
+        ReflectionTestUtils.setField(failingJdbc, "pgVectorJdbcTemplate", jdbc);
+        when(jdbc.queryForList(eq(MemoryVectorService.EXISTING_MEMORY_IDS_SQL),
+                eq(String.class), eq("7"))).thenThrow(new RuntimeException("pg down"));
+        assertThat(failingJdbc.reindexMissingVectors(7L,
+                List.of(activeRow.toEntry()))).isZero();
+
+        // Missing pgVectorJdbcTemplate / vectorStore -> skip.
+        MemoryVectorService noJdbc = new MemoryVectorService(memoryMapper);
+        ReflectionTestUtils.setField(noJdbc, "vectorStore", vectorStore);
+        assertThat(noJdbc.reindexMissingVectors(7L, List.of(activeRow.toEntry()))).isZero();
+        assertThat(noJdbc.reindexMissingVectors(7L)).isZero();
+
+        // Per-entry vector index failure is isolated and returns 0 for that failure.
+        MemoryVectorService addFails = new MemoryVectorService(memoryMapper);
+        ReflectionTestUtils.setField(addFails, "vectorStore", vectorStore);
+        ReflectionTestUtils.setField(addFails, "pgVectorJdbcTemplate", jdbc);
+        when(jdbc.queryForList(eq(MemoryVectorService.EXISTING_MEMORY_IDS_SQL),
+                eq(String.class), eq("7"))).thenReturn(List.of());
+        when(memoryMapper.findActiveByUserIdOrderByPriority(7L))
+                .thenThrow(new RuntimeException("db down"));
+        assertThat(addFails.reindexMissingVectors(7L)).isZero();
     }
 }

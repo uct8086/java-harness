@@ -7,13 +7,16 @@ import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Bridges MySQL ({@link MemoryEntity}, truth source) and the pgvector {@link VectorStore}
@@ -50,11 +53,22 @@ public class MemoryVectorService {
     /** Upper bound for the number of documents fetched from pgvector per search. */
     static final int MAX_FETCH_TOP_K = 100;
 
+    /** Existing memory vector ids for one user (metadata filter, user-scoped). */
+    public static final String EXISTING_MEMORY_IDS_SQL =
+            "SELECT DISTINCT metadata->>'memoryId' AS memory_id FROM public.vector_store "
+                    + "WHERE metadata->>'type' = 'memory' "
+                    + "AND metadata->>'userId' = ? "
+                    + "AND metadata->>'memoryId' IS NOT NULL";
+
     private final MemoryMapper memoryMapper;
 
     @Autowired(required = false)
     @Qualifier("pgVectorStore")
     private VectorStore vectorStore;
+
+    @Autowired(required = false)
+    @Qualifier("pgVectorJdbcTemplate")
+    private JdbcTemplate pgVectorJdbcTemplate;
 
     public MemoryVectorService(MemoryMapper memoryMapper) {
         this.memoryMapper = memoryMapper;
@@ -64,12 +78,16 @@ public class MemoryVectorService {
      * Index (upsert by stable document id = memory id) a memory into the vector store.
      */
     public void index(Long userId, MemoryEntry entry) {
+        tryIndex(userId, entry);
+    }
+
+    private boolean tryIndex(Long userId, MemoryEntry entry) {
         if (entry == null || entry.id() == null || entry.content() == null || entry.content().isBlank()) {
-            return;
+            return false;
         }
         if (vectorStore == null) {
             log.warn("Vector store unavailable; memory not indexed: {}", entry.id());
-            return;
+            return false;
         }
         try {
             Map<String, Object> metadata = new HashMap<>();
@@ -85,9 +103,100 @@ public class MemoryVectorService {
             vectorStore.add(List.of(doc));
             log.info("[MEMORY-INDEX] Indexed memory id={} category={} kind={} userId={} into pgvector",
                     entry.id(), entry.category(), entry.kind(), userId);
+            return true;
         } catch (Exception e) {
             log.warn("Failed to index memory {} for user {}", entry.id(), userId, e);
+            return false;
         }
+    }
+
+    /**
+     * Backfill missing pgvector entries for a user's active memories. Reindexes only active
+     * rows (correct owner/scope) that are absent from {@code public.vector_store}; existing
+     * vectors are discovered via {@code pgVectorJdbcTemplate} scoped to the user.
+     *
+     * <p>Degrades gracefully: pgvector/JdbcTemplate unavailable, query failure, or individual
+     * index failure are logged and skipped without throwing (returns the number successfully
+     * indexed).
+     */
+    public int reindexMissingVectors(Long userId) {
+        if (userId == null) {
+            return 0;
+        }
+        List<MemoryEntity> active;
+        try {
+            active = memoryMapper.findActiveByUserIdOrderByPriority(userId);
+        } catch (Exception e) {
+            log.warn("[MEMORY-INDEX] reindex failed to load active memories for userId={}: {}",
+                    userId, e.getMessage());
+            return 0;
+        }
+        if (active == null || active.isEmpty()) {
+            return 0;
+        }
+        List<MemoryEntry> entries = active.stream()
+                .filter(java.util.Objects::nonNull)
+                .map(MemoryEntity::toEntry)
+                .toList();
+        return reindexMissingVectors(userId, entries);
+    }
+
+    /**
+     * Backfill variant accepting the already loaded active entries (used by maintenance).
+     */
+    public int reindexMissingVectors(Long userId, List<MemoryEntry> activeEntries) {
+        if (userId == null || activeEntries == null || activeEntries.isEmpty()) {
+            return 0;
+        }
+        if (vectorStore == null) {
+            log.warn("[MEMORY-INDEX] pgvector unavailable, skip vector backfill (userId={})", userId);
+            return 0;
+        }
+        if (pgVectorJdbcTemplate == null) {
+            log.warn("[MEMORY-INDEX] pgVectorJdbcTemplate unavailable, skip vector backfill (userId={})", userId);
+            return 0;
+        }
+        String userIdStr = String.valueOf(userId);
+        Set<String> existingIds = new HashSet<>();
+        try {
+            List<String> rows = pgVectorJdbcTemplate.queryForList(
+                    EXISTING_MEMORY_IDS_SQL, String.class, userIdStr);
+            if (rows != null) {
+                for (String id : rows) {
+                    if (id != null && !id.isBlank()) {
+                        existingIds.add(id);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[MEMORY-INDEX] failed to query existing vectors for userId={}, skip backfill: {}",
+                    userId, e.getMessage());
+            return 0;
+        }
+        int activeCount = 0;
+        int missing = 0;
+        int indexed = 0;
+        for (MemoryEntry entry : activeEntries) {
+            if (entry == null || entry.id() == null || entry.id().isBlank()
+                    || !entry.isActive() || entry.content() == null || entry.content().isBlank()) {
+                continue;
+            }
+            if (entry.scopeId() != null && !entry.scopeId().isBlank()
+                    && !userIdStr.equals(entry.scopeId())) {
+                continue;
+            }
+            activeCount++;
+            if (existingIds.contains(entry.id())) {
+                continue;
+            }
+            missing++;
+            if (tryIndex(userId, entry)) {
+                indexed++;
+            }
+        }
+        log.info("[MEMORY-INDEX] reindex userId={} active={} existingInVector={} missing={} indexed={}",
+                userId, activeCount, existingIds.size(), missing, indexed);
+        return indexed;
     }
 
     /**
@@ -118,6 +227,31 @@ public class MemoryVectorService {
      * active status and user scope in code, then hydrates from MySQL (truth source).
      */
     public List<MemoryEntry> search(Long userId, String query, int topK) {
+        return searchInternal(userId, query, topK, null);
+    }
+
+    /**
+     * Recall active memories semantically similar to {@code content} for semantic dedupe /
+     * merge. Uses pgvector similarity with {@code similarityThreshold} (clamped to 0..1) and
+     * returns up to {@code topK} hydrated active rows for the user, ordered by similarity.
+     *
+     * <p>Degrades to an empty list when pgvector is unavailable, the embedding call fails, or
+     * the threshold/topK is invalid; never throws.
+     */
+    public List<MemoryEntry> findSimilar(Long userId, String content, int topK, double similarityThreshold) {
+        if (content == null || content.isBlank() || topK <= 0) {
+            return List.of();
+        }
+        double threshold = Double.isNaN(similarityThreshold) ? 0.0
+                : Math.max(0.0, Math.min(1.0, similarityThreshold));
+        if (vectorStore == null) {
+            log.warn("[MEMORY-SIMILAR] pgvector unavailable, skip similarity recall (userId={})", userId);
+            return List.of();
+        }
+        return searchInternal(userId, content, topK, threshold);
+    }
+
+    private List<MemoryEntry> searchInternal(Long userId, String query, int topK, Double similarityThreshold) {
         if (vectorStore == null) {
             log.warn("[MEMORY-SEARCH] pgvector unavailable, skip memory retrieval (userId={})", userId);
             return List.of();
@@ -129,8 +263,14 @@ public class MemoryVectorService {
             // Fetch more than needed, then filter by type + userId + status/scope in code.
             // Bound the pgvector query to avoid oversized fetches for large candidateK values.
             int fetchTopK = Math.min(MAX_FETCH_TOP_K, Math.max(topK * 5, 20));
-            List<Document> docs = vectorStore.similaritySearch(
-                    SearchRequest.builder().query(query).topK(fetchTopK).build());
+            SearchRequest request = similarityThreshold == null
+                    ? SearchRequest.builder().query(query).topK(fetchTopK).build()
+                    : SearchRequest.builder().query(query).topK(fetchTopK)
+                            .similarityThreshold(similarityThreshold).build();
+            List<Document> docs = vectorStore.similaritySearch(request);
+            if (docs == null) {
+                docs = List.of();
+            }
             long total = docs.size();
             String userIdStr = String.valueOf(userId);
 
