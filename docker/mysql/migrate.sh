@@ -19,6 +19,8 @@
 # - Eval P2 A/B experiments: eval_run.experiment_id/experiment_name/variant_name + idx_eval_run_experiment
 #   are added via migration_add_eval_v5.sql when missing (idempotent information_schema checks).
 # - Eval P2 Judge review: eval_judge_review is created via migration_add_eval_v6.sql when missing.
+# - Context compression summary: harness_session_summary is created via
+#   migration_add_context_summary_v1.sql when missing (idempotent CREATE TABLE IF NOT EXISTS).
 # ============================================================
 set -eu
 
@@ -276,4 +278,16 @@ if ! table_exists eval_judge_review; then
     exit 1
 fi
 
-echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables + harness_mcp_server + eval_custom_case + eval_canary_event + harness_tool_invocation + eval_run A/B experiment columns + eval_judge_review + ROLE_EVAL/mofete seed present)."
+# 14) session context compression summary table (migration_add_context_summary_v1.sql, idempotent)
+if ! table_exists harness_session_summary; then
+    apply_migration migration_add_context_summary_v1.sql
+else
+    echo "[migrate] skip migration_add_context_summary_v1.sql (harness_session_summary already exists)"
+fi
+
+if ! table_exists harness_session_summary; then
+    echo "[migrate] ERROR: table 'harness_session_summary' is still missing after migration" >&2
+    exit 1
+fi
+
+echo "[migrate] schema is up to date (harness_session.state_json + knowledge tables + harness_trace_event + eval tables + harness_mcp_server + eval_custom_case + eval_canary_event + harness_tool_invocation + eval_run A/B experiment columns + eval_judge_review + harness_session_summary + ROLE_EVAL/mofete seed present)."

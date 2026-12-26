@@ -535,3 +535,28 @@ CREATE TABLE IF NOT EXISTS `eval_judge_review` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='LLM Judge 人工复核记录表';
 
 -- 已有库升级：执行 migration_add_eval_v6.sql（建 eval_judge_review 表；幂等，Compose 的 mysql-migrate 也会自动执行）
+
+-- ------------------------------------------------------------
+-- 24. 会话上下文压缩摘要表（可重建视图；原始 harness_message 仍是事实源）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `harness_session_summary` (
+    `id`                   BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+    `session_id`           VARCHAR(64)  NOT NULL COMMENT '会话ID',
+    `user_id`              BIGINT       NOT NULL COMMENT '所属用户ID(按用户隔离)',
+    `version`              INT          NOT NULL COMMENT '同会话摘要版本(从1递增; 最新active=最大version)',
+    `up_to_message_id`     BIGINT       NOT NULL DEFAULT 0 COMMENT 'checkpoint: 摘要覆盖到的最后一条原始消息ID',
+    `summary_text`         LONGTEXT     NULL COMMENT '渲染后的摘要文本(注入Prompt用, 含Pinned critical facts)',
+    `summary_json`         LONGTEXT     NULL COMMENT '结构化摘要JSON(goal/confirmedFacts/constraints/permissions/entities/decisions/toolResults/openQuestions/pinnedFacts)',
+    `pinned_facts_json`    LONGTEXT     NULL COMMENT '关键事实数组JSON(pinnedFacts)',
+    `token_count`          INT          NOT NULL DEFAULT 0 COMMENT '摘要文本估算token数',
+    `source_message_count` INT          NOT NULL DEFAULT 0 COMMENT '本摘要累计覆盖的原始消息数',
+    `model`                VARCHAR(128) NULL COMMENT '摘要LLM模型',
+    `prompt_version`       VARCHAR(64)  NULL COMMENT '摘要Prompt版本(便于A/B与回放)',
+    `duration_ms`          BIGINT       NULL COMMENT '压缩耗时(毫秒)',
+    `created_at`           DATETIME(3)  NOT NULL COMMENT '创建时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_session_summary_session_version` (`session_id`, `version`),
+    KEY `idx_session_summary_user_session` (`user_id`, `session_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '会话上下文压缩摘要表';
+
+-- 已有库升级：执行 migration_add_context_summary_v1.sql（建 harness_session_summary 表；幂等，Compose 的 mysql-migrate 也会自动执行）
