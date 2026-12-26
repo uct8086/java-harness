@@ -109,6 +109,7 @@ class HarnessObservabilityMetricsTest {
         nullMetrics.recordSubagentEvent("spawn", "success", "memory");
         nullMetrics.recordCanaryRun("passed");
         nullMetrics.recordStaleCleanup(3, false);
+        nullMetrics.recordContextCompression("compressed", "deepseek-flash", 25, 120);
 
         @SuppressWarnings("unchecked")
         ObjectProvider<io.micrometer.core.instrument.MeterRegistry> provider = mock(ObjectProvider.class);
@@ -354,6 +355,39 @@ class HarnessObservabilityMetricsTest {
         // which observes the final ApprovalResult, including decisions made via this service.
         assertThat(approvalService.maxPending()).isEqualTo(100);
         assertThat(metrics).isNotNull();
+    }
+
+    @Test
+    void contextCompressionRecordsOutcomeModelDurationAndSummaryTokens() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        HarnessObservabilityMetrics metrics = new HarnessObservabilityMetrics(registry);
+
+        metrics.recordContextCompression("compressed", "deepseek-flash", 1234, 345);
+        metrics.recordContextCompression("compressed", "deepseek-flash", 100, 55);
+        metrics.recordContextCompression("skipped", null, 2, 0);
+        metrics.recordContextCompression("validation_failed", "deepseek-flash", 80, 0);
+        metrics.recordContextCompression("unknown-outcome", "model with spaces", 1, 0);
+
+        assertThat(counter(registry, "uct8086.context.compression",
+                "outcome", "compressed", "model", "deepseek-flash")).isEqualTo(2.0);
+        assertThat(counter(registry, "uct8086.context.compression",
+                "outcome", "skipped", "model", "unknown")).isEqualTo(1.0);
+        assertThat(counter(registry, "uct8086.context.compression",
+                "outcome", "validation_failed", "model", "deepseek-flash")).isEqualTo(1.0);
+        // unknown outcome is normalized to a safe low-cardinality fallback
+        assertThat(counter(registry, "uct8086.context.compression",
+                "outcome", "unknown", "model", "model_with_spaces")).isEqualTo(1.0);
+
+        Timer compressedTimer = registry.get("uct8086.context.compression.duration")
+                .tags("outcome", "compressed", "model", "deepseek-flash").timer();
+        assertThat(compressedTimer).isNotNull();
+        assertThat(compressedTimer.count()).isEqualTo(2L);
+        assertThat(compressedTimer.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS))
+                .isEqualTo(1334.0);
+        assertThat(registry.get("uct8086.context.compression.summary_tokens")
+                .tag("outcome", "compressed").counter().count()).isEqualTo(400.0);
+        assertThat(registry.find("uct8086.context.compression.summary_tokens")
+                .tag("outcome", "skipped").counter()).isNull();
     }
 
     private static double counter(SimpleMeterRegistry registry, String name, String... tags) {

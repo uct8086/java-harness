@@ -233,10 +233,48 @@ uct8086:
       cleanup-on-startup: ${TOOL_INVOCATION_CLEANUP_ON_STARTUP:true}
       cleanup-batch-size: ${TOOL_INVOCATION_CLEANUP_BATCH_SIZE:500}
 
-    # Removed because they were declared but never consumed by production code:
+    # Removed because it was declared but never consumed by production code:
     #   parallel-tool-execution  -> tool calls execute sequentially in request order
-    #   context-compression       -> session context compression is not implemented
-    #   compression-threshold     -> see above
+
+    # ========== Session Context Compression (rolling summary, token budget) ==========
+    # Raw harness_message rows remain the source of truth; the summary is a rebuildable
+    # view stored in harness_session_summary (versioned by session, checkpoint =
+    # up_to_message_id). See docs/context-compression.md.
+    # Trigger threshold: floor((context-window-tokens - reserve-output-tokens) * trigger-ratio).
+    # Estimated context = system prompt + summary (if any) + uncompressed raw history + query.
+    context-compression:
+      enabled: ${CONTEXT_COMPRESSION_ENABLED:true}
+      # Fast summary model (explicit via ModelOptionResolver, temperature=0). Blank is
+      # rejected (never falls back to the slow main model or gpt-5-mini).
+      model: ${CONTEXT_COMPRESSION_MODEL:deepseek-flash}
+      context-window-tokens: ${CONTEXT_COMPRESSION_CONTEXT_WINDOW_TOKENS:64000}
+      trigger-ratio: ${CONTEXT_COMPRESSION_TRIGGER_RATIO:0.7}
+      reserve-output-tokens: ${CONTEXT_COMPRESSION_RESERVE_OUTPUT_TOKENS:2048}
+      # Most-recent raw messages never compressed (message count, not turns).
+      keep-recent-messages: ${CONTEXT_COMPRESSION_KEEP_RECENT_MESSAGES:8}
+      # Summary LLM max output tokens and rendered/injected max characters.
+      summary-max-tokens: ${CONTEXT_COMPRESSION_SUMMARY_MAX_TOKENS:1024}
+      summary-max-chars: ${CONTEXT_COMPRESSION_SUMMARY_MAX_CHARS:3000}
+      timeout-ms: ${CONTEXT_COMPRESSION_TIMEOUT_MS:8000}
+      # Archived messages sent to the summary LLM are bounded to this many chars.
+      max-input-chars: ${CONTEXT_COMPRESSION_MAX_INPUT_CHARS:12000}
+      min-archive-messages: ${CONTEXT_COMPRESSION_MIN_ARCHIVE_MESSAGES:2}
+      max-compress-rounds: ${CONTEXT_COMPRESSION_MAX_COMPRESS_ROUNDS:2}
+      redact-enabled: ${CONTEXT_COMPRESSION_REDACT_ENABLED:true}
+      key-fact-validation-enabled: ${CONTEXT_COMPRESSION_KEY_FACT_VALIDATION_ENABLED:true}
+      key-fact-validation-ratio: ${CONTEXT_COMPRESSION_KEY_FACT_VALIDATION_RATIO:1.0}
+      max-key-facts: ${CONTEXT_COMPRESSION_MAX_KEY_FACTS:40}
+      lock-seconds: ${CONTEXT_COMPRESSION_LOCK_SECONDS:30}
+      max-pinned-facts: ${CONTEXT_COMPRESSION_MAX_PINNED_FACTS:20}
+      max-summary-items: ${CONTEXT_COMPRESSION_MAX_SUMMARY_ITEMS:20}
+      max-summary-item-chars: ${CONTEXT_COMPRESSION_MAX_SUMMARY_ITEM_CHARS:400}
+      # Bounded raw history scan per session for trigger estimation/assembly.
+      history-scan-max-messages: ${CONTEXT_COMPRESSION_HISTORY_SCAN_MAX_MESSAGES:500}
+      # Retry the summary LLM on failure/validation failure (0 = direct fallback).
+      llm-max-retries: ${CONTEXT_COMPRESSION_LLM_MAX_RETRIES:0}
+      # CostTracker pseudo session + prompt version recorded for A/B/replay.
+      cost-session: context-compression
+      prompt-version: ${CONTEXT_COMPRESSION_PROMPT_VERSION:v1}
 
     # ========== Conversation Understanding (Query Rewrite v2) ==========
     # LLM structured understanding is primary; rules only normalize and detect

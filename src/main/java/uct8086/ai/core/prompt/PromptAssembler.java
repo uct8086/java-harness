@@ -5,6 +5,8 @@ import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import uct8086.ai.core.context.ContextSummaryRenderer;
+import uct8086.ai.core.context.SessionSummary;
 import uct8086.ai.core.tool.ToolIdempotencyKeyGenerator;
 import uct8086.ai.core.tool.ToolRegistry;
 
@@ -198,5 +200,21 @@ public class PromptAssembler {
             }
         }
         return buildSystemPrompt(context.toString());
+    }
+
+    /**
+     * Build the {@code Conversation Summary} section injected into the system prompt by
+     * {@code AgentEngine} when a session has a persisted summary.
+     *
+     * <p>Renders the structured summary (goal / confirmedFacts / constraints /
+     * permissions / entities / decisions / toolResults / openQuestions + pinned critical
+     * facts), states the checkpoint (covers up to message {@code #upTo}) and instructs
+     * the model that details can be looked up in raw events and must not be invented.
+     * The section is bounded by {@code maxChars}; the base system prompt, permissions,
+     * safety rules, tool/skill descriptions and structured conversation state are never
+     * compressed into or replaced by this block.
+     */
+    public String buildConversationSummarySection(SessionSummary summary, int maxChars) {
+        return ContextSummaryRenderer.buildConversationSummarySection(summary, maxChars);
     }
 }

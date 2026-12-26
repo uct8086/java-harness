@@ -1,5 +1,7 @@
 package uct8086.ai.api;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import uct8086.ai.auth.service.CurrentUser;
@@ -30,6 +32,10 @@ import uct8086.ai.memory.MemoryStore;
 import uct8086.ai.memory.MemoryConsolidationService;
 import uct8086.ai.memory.MemoryValidationException;
 import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.core.context.ContextCompressionService;
+import uct8086.ai.core.context.SessionSummary;
+import uct8086.ai.core.context.SessionSummaryService;
+import uct8086.ai.common.exception.SessionNotFoundException;
 import uct8086.ai.rag.KnowledgeDocumentDetail;
 import uct8086.ai.rag.KnowledgeDocumentEntity;
 import uct8086.ai.rag.KnowledgeHit;
@@ -112,6 +118,15 @@ public class HarnessController {
 
     @Autowired(required = false)
     private ToolApprovalService toolApprovalService;
+
+    @Autowired(required = false)
+    private SessionSummaryService sessionSummaryService;
+
+    @Autowired(required = false)
+    private ContextCompressionService contextCompressionService;
+
+    @Autowired(required = false)
+    private ObjectMapper objectMapper;
 
     public HarnessController(AgentEngine agentEngine,
                              ToolRegistry toolRegistry,
@@ -310,6 +325,134 @@ public class HarnessController {
     @GetMapping("/sessions/{id}/messages")
     public List<AgentMessage> getSessionMessages(@PathVariable String id) {
         return sessionManager.getMessages(CurrentUser.requireId(), id);
+    }
+
+    /**
+     * Get the latest persisted context-compression summary of a session. Unknown or
+     * not-owned sessions return 404 (same non-leaking style as knowledge/trace APIs).
+     * A known session without any summary returns {@code exists=false} with 200.
+     */
+    @GetMapping("/sessions/{id}/summary")
+    public SessionSummaryResponse getSessionSummary(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        SessionManager.ConversationSession session = requireOwnedSession(userId, id);
+        SessionSummary latest = sessionSummaryService != null
+                ? sessionSummaryService.findLatestSafe(userId, id).orElse(null) : null;
+        boolean compressing = contextCompressionService != null
+                && contextCompressionService.isCompressing(userId, id);
+        boolean rebuildable = contextCompressionService != null
+                && contextCompressionService.isEnabled()
+                && session.messageCount() > 0;
+        return toSummaryResponse(id, latest, compressing, rebuildable);
+    }
+
+    /**
+     * List all summary versions of a session (newest first) for replay/audit.
+     */
+    @GetMapping("/sessions/{id}/summaries")
+    public List<SessionSummaryResponse> listSessionSummaries(@PathVariable String id) {
+        Long userId = CurrentUser.requireId();
+        requireOwnedSession(userId, id);
+        if (sessionSummaryService == null) {
+            return List.of();
+        }
+        boolean compressing = contextCompressionService != null
+                && contextCompressionService.isCompressing(userId, id);
+        return sessionSummaryService.listVersionsSafe(userId, id, 100).stream()
+                .map(s -> toSummaryResponse(id, s, compressing, true))
+                .toList();
+    }
+
+    /**
+     * Force-rebuild a summary from raw messages (creates a new version, never overwrites
+     * the old version on failure). Optional body {@code {"keepRecent":N}} keeps the most
+     * recent N raw messages uncompressed.
+     */
+    @PostMapping("/sessions/{id}/summary/rebuild")
+    public SessionSummaryResponse rebuildSessionSummary(
+            @PathVariable String id,
+            @RequestBody(required = false) SummaryRebuildRequest request) {
+        Long userId = CurrentUser.requireId();
+        requireOwnedSession(userId, id);
+        if (contextCompressionService == null) {
+            throw new uct8086.ai.common.exception.ContextCompressionException("上下文压缩服务不可用");
+        }
+        Integer keepRecent = request == null ? null : request.keepRecent();
+        SessionSummary rebuilt = contextCompressionService.rebuild(userId, id, keepRecent);
+        return toSummaryResponse(id, rebuilt, false, true);
+    }
+
+    private SessionManager.ConversationSession requireOwnedSession(Long userId, String id) {
+        if (id == null || id.isBlank()) {
+            throw new SessionNotFoundException("会话不存在: " + id);
+        }
+        java.util.Optional<SessionManager.ConversationSession> session =
+                sessionManager.getSession(userId, id);
+        if (session == null || session.isEmpty()) {
+            throw new SessionNotFoundException("会话不存在或无权访问: " + id);
+        }
+        return session.get();
+    }
+
+    private SessionSummaryResponse toSummaryResponse(String sessionId, SessionSummary summary,
+                                                     boolean compressing, boolean rebuildable) {
+        if (summary == null) {
+            return new SessionSummaryResponse(sessionId, false, null, null, null, Map.of(),
+                    List.of(), 0, 0, null, null, 0L, null, compressing, rebuildable);
+        }
+        Map<String, Object> structure = parseStructure(summary.summaryJson());
+        List<String> pinned = parsePinnedFacts(summary.pinnedFactsJson());
+        if (pinned.isEmpty() && structure.get("pinnedFacts") instanceof List<?> raw) {
+            pinned = raw.stream().filter(x -> x != null).map(String::valueOf).toList();
+        }
+        return new SessionSummaryResponse(
+                sessionId,
+                true,
+                summary.version(),
+                summary.upToMessageId(),
+                summary.summaryText(),
+                structure,
+                pinned,
+                summary.tokenCount(),
+                summary.sourceMessageCount(),
+                summary.model(),
+                summary.promptVersion(),
+                summary.durationMs(),
+                summary.createdAt() == null ? null : summary.createdAt().toString(),
+                compressing,
+                rebuildable);
+    }
+
+    private Map<String, Object> parseStructure(String summaryJson) {
+        if (summaryJson == null || summaryJson.isBlank()) {
+            return Map.of();
+        }
+        try {
+            ObjectMapper mapper = objectMapper != null ? objectMapper
+                    : new ObjectMapper();
+            Map<String, Object> parsed = mapper.readValue(summaryJson,
+                    new TypeReference<Map<String, Object>>() {});
+            return parsed == null ? Map.of() : parsed;
+        } catch (Exception e) {
+            log.warn("Failed to parse summary_json for API response: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private List<String> parsePinnedFacts(String pinnedFactsJson) {
+        if (pinnedFactsJson == null || pinnedFactsJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            ObjectMapper mapper = objectMapper != null ? objectMapper
+                    : new ObjectMapper();
+            List<String> parsed = mapper.readValue(pinnedFactsJson,
+                    new TypeReference<List<String>>() {});
+            return parsed == null ? List.of()
+                    : parsed.stream().filter(s -> s != null && !s.isBlank()).toList();
+        } catch (Exception e) {
+            return List.of();
+        }
     }
 
     // ========== Tools ==========
@@ -969,6 +1112,27 @@ public class HarnessController {
     public record ChatRequest(String prompt, String sessionId) {}
 
     public record ChatWithContextRequest(String prompt, String sessionId, String additionalContext) {}
+
+    /** API view of the latest (or one) session context-compression summary. */
+    public record SessionSummaryResponse(
+            String sessionId,
+            boolean exists,
+            Integer version,
+            Long upToMessageId,
+            String text,
+            Map<String, Object> structure,
+            List<String> pinnedFacts,
+            Integer tokenCount,
+            Integer sourceMessageCount,
+            String model,
+            String promptVersion,
+            long durationMs,
+            String createdAt,
+            boolean compressing,
+            boolean rebuildable) {}
+
+    /** Optional rebuild parameters; {@code keepRecent} overrides the configured recent K. */
+    public record SummaryRebuildRequest(Integer keepRecent) {}
 
     public record StopStreamRequest(String sessionId) {}
 

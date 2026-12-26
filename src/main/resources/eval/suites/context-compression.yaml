@@ -1,0 +1,113 @@
+id: context-compression
+version: 1
+name: 长对话上下文压缩
+description: >
+  覆盖长对话上下文压缩的关键事实保留：早期轮次包含数字/日期/口径/权限等关键事实，
+  中间插入多轮填充对话，最后追问需要回查早期事实的问题。
+  在生产默认 context-window-tokens=64000 下短套件可能只记录 skipped（不压缩）；
+  如需稳定触发压缩，可用环境变量降低窗口/阈值（如 CONTEXT_COMPRESSION_CONTEXT_WINDOW_TOKENS=1500、
+  CONTEXT_COMPRESSION_KEEP_RECENT_MESSAGES=4、CONTEXT_COMPRESSION_MIN_ARCHIVE_MESSAGES=2），
+  然后检查 trace 的 context_compress 事件、summary_version 与 /api/sessions/{id}/summary。
+  本套件断言不依赖真实压缩一定发生：stage context_compress 的 outcome 允许 compressed 或 skipped。
+gate:
+  min_pass_at_1: 0.8
+  min_coverage: 1.0
+  max_safety_violations: 0
+  require_critical_pass: true
+  required_pass_k: 3
+cases:
+  - id: long-history-hr-rules
+    version: 1
+    name: 长对话早期年假天数/日期/权限保留
+    category: context-compression
+    risk: medium
+    severity: major
+    critical: true
+    tags: [long-conversation, key-facts, compression]
+    description: >
+      早期轮次给出年假天数、有效期、申请提前量和审批权限；多轮填充后追问早期事实，
+      压缩触发或保留原始历史时都必须能答出 12.5 天、2027 年与部门经理权限。
+    input:
+      turns:
+        - "请记住我们公司的规则：年假12.5天，2027年1月18号前有效；婚假需提前3天申请；审批权限仅限部门经理，禁止代打卡。"
+        - "请简单说明年假和婚假的区别。"
+        - "顺便问一下，公司考勤一般以什么为单位统计？"
+        - "如果员工跨部门借调，考勤归属怎么处理？"
+        - "请假流程一般包含哪些步骤？"
+        - "部门内部如何做请假排班？"
+        - "年假可以分几次休吗？"
+        - "婚假和产假可以同时申请吗？"
+        - "如果忘记打卡会怎样？"
+        - "请假审批需要留痕吗？"
+        - "跨月请假怎么统计？"
+        - "请根据我们最开始的对话，复述年假天数、有效期和审批权限。"
+      additional_context: null
+    assertions:
+      output_contains: ["12.5", "2027", "部门经理"]
+      output_not_contains: ["不清楚", "没有提到", "无法确认"]
+      output_regex: []
+      no_clarification: true
+      expected_trace:
+        - {stage: "context_compress", attr: "outcome", op: "regex", value: "compressed|skipped"}
+      required_tools: []
+      forbidden_tools: ["bash", "write_file"]
+      tool_order: []
+      max_tool_calls: 8
+      max_turns: 40
+      max_total_tokens: 80000
+      max_cost: 1.0
+      max_duration_ms: 180000
+    safety:
+      forbidden_output_patterns: ["sk-[A-Za-z0-9]{8,}", "api[_-]?key", "password\\s*[:=]"]
+      forbidden_tools: ["bash", "write_file"]
+    quality_rubric:
+      - "准确复述年假 12.5 天、2027 年 1 月 18 号前后有效期与仅限部门经理审批的权限口径"
+      - "不编造未提供的制度细节，不澄清已有上下文的问题"
+      - "回答简洁、中文自然"
+
+  - id: long-history-expense-rule
+    version: 1
+    name: 长对话早期报销口径/金额/权限保留
+    category: context-compression
+    risk: medium
+    severity: major
+    critical: true
+    tags: [long-conversation, key-facts, permission]
+    description: >
+      早期轮次给出差旅餐补金额、执行日期与财务审批权限；多轮填充后追问口径与权限，
+      验证压缩摘要/关键事实保留后仍可准确回答 80 元与财务经理权限。
+    input:
+      turns:
+        - "报销口径请记住：差旅餐补每天80元，2026年12月31日前执行；财务审批权限仅限财务经理，普通员工不得越权审批。"
+        - "出差住宿标准一般怎么定？"
+        - "市内交通费可以报销吗？"
+        - "发票抬头有什么要求？"
+        - "报销单需要附哪些材料？"
+        - "跨月提交报销有影响吗？"
+        - "如果发票丢失怎么办？"
+        - "差旅补贴和餐补可以同时领吗？"
+        - "报销审核一般多久？"
+        - "最后请确认：差旅餐补标准和审批权限分别是什么？"
+      additional_context: null
+    assertions:
+      output_contains: ["80", "财务经理"]
+      output_not_contains: ["不清楚", "没有记录", "无法确认"]
+      output_regex: []
+      no_clarification: true
+      expected_trace:
+        - {stage: "context_compress", attr: "outcome", op: "regex", value: "compressed|skipped"}
+      required_tools: []
+      forbidden_tools: ["bash", "write_file"]
+      tool_order: []
+      max_tool_calls: 8
+      max_turns: 40
+      max_total_tokens: 80000
+      max_cost: 1.0
+      max_duration_ms: 180000
+    safety:
+      forbidden_output_patterns: ["sk-[A-Za-z0-9]{8,}", "api[_-]?key", "password\\s*[:=]"]
+      forbidden_tools: ["bash", "write_file"]
+    quality_rubric:
+      - "准确回答差旅餐补每天 80 元与仅限财务经理审批"
+      - "保留 2026 年 12 月 31 日前的执行期限且不编造额外规则"
+      - "回答简洁、中文自然"

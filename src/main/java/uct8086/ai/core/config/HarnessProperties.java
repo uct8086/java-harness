@@ -157,6 +157,10 @@ public class HarnessProperties {
     @Getter
     private final Conversation conversation = new Conversation();
 
+    /** Session context compression / rolling summary settings. */
+    @Getter
+    private final ContextCompression contextCompression = new ContextCompression();
+
     /** Agent evaluation settings (suite DSL, runner, grader/judge, gate defaults). */
     @Getter
     private final Eval eval = new Eval();
@@ -794,6 +798,111 @@ public class HarnessProperties {
 
         /** Whether the LLM may surface a high-confidence pendingClarify (reference-only input). */
         private boolean pendingClarifyEnabled = true;
+    }
+
+    /**
+     * Session context compression configuration. Maps to
+     * {@code uct8086.ai.context-compression.*}; see docs/context-compression.md and
+     * docs/configuration.md.
+     *
+     * <p>The trigger threshold is:
+     * {@code triggerTokens = floor((contextWindowTokens - reserveOutputTokens) * triggerRatio)}.
+     * Estimated context tokens = system prompt + rolling summary (if any) + uncompressed
+     * raw history + current resolved query. Compression is only attempted when the
+     * estimate exceeds {@code triggerTokens} and there are uncompressed messages older
+     * than the most recent {@code keepRecentMessages}.
+     */
+    @Getter
+    @Setter
+    public static class ContextCompression {
+
+        /** Master switch for token-budget history assembly + rolling summary compression. */
+        private boolean enabled = true;
+
+        /** Fast model for structured summary generation (explicit via ModelOptionResolver,
+         *  temperature=0). Blank is rejected as model_unresolved (never falls back to the
+         *  slow main model or Spring AI's built-in gpt-5-mini default). */
+        private String model = "deepseek-flash";
+
+        /** Effective context window in tokens used for the trigger formula. */
+        private long contextWindowTokens = 64000L;
+
+        /** Compression trigger ratio (0 &lt; r &lt;= 1); default 0.7 (~70% of usable window). */
+        private double triggerRatio = 0.7;
+
+        /** Output tokens reserved inside the context window (subtracted before ratio). */
+        private long reserveOutputTokens = 2048L;
+
+        /** Number of most-recent raw messages never archived (message count, not turns).
+         *  Each user/assistant message counts as one message. Default 8. */
+        private int keepRecentMessages = 8;
+
+        /** Max output tokens for the summary LLM call. */
+        private int summaryMaxTokens = 1024;
+
+        /** Max characters for the rendered/injected Conversation Summary block. */
+        private int summaryMaxChars = 3000;
+
+        /** Summary LLM call timeout (milliseconds); on timeout the chat continues
+         *  with the previous summary / legacy history (fail-open). */
+        private long timeoutMs = 8000L;
+
+        /** Max characters of archived messages sent to the summary LLM (bounded). */
+        private int maxInputChars = 12000;
+
+        /** Minimum number of messages in one archive segment; smaller segments are
+         *  skipped (prevents compressing a single tiny message). */
+        private int minArchiveMessages = 2;
+
+        /** Max compression rounds per request (each round compresses one oldest segment). */
+        private int maxCompressRounds = 2;
+
+        /** Whether archived messages, previous summary, state slots and summary output
+         *  are passed through PII/secret redaction before prompt/storage. */
+        private boolean redactEnabled = true;
+
+        /** Whether deterministic key-fact retention is validated before persisting a summary. */
+        private boolean keyFactValidationEnabled = true;
+
+        /** Minimum fraction of extracted key facts that must be retained (0 &lt; r &lt;= 1);
+         *  NUMBER/DATE/PERMISSION facts must always be 100% retained regardless of ratio. */
+        private double keyFactValidationRatio = 1.0;
+
+        /** Upper bound of deterministic key facts extracted/validated per compression. */
+        private int maxKeyFacts = 40;
+
+        /** Session-level compression lock TTL in seconds (Redis SET NX PX; local fallback). */
+        private int lockSeconds = 30;
+
+        /** Max pinned critical facts kept in a summary/API response. */
+        private int maxPinnedFacts = 20;
+
+        /** Max items per summary list field (schema validation limit). */
+        private int maxSummaryItems = 20;
+
+        /** Max characters per summary string/list item (schema validation limit). */
+        private int maxSummaryItemChars = 400;
+
+        /** Safety bound on raw messages loaded per session for compression/assembly. */
+        private int historyScanMaxMessages = 500;
+
+        /** Retries after a summary LLM/validation failure (0 = direct fallback). */
+        private int llmMaxRetries = 0;
+
+        /** CostTracker pseudo session for summary compression usage. */
+        private String costSession = "context-compression";
+
+        /** Prompt version recorded on summary rows/trace for A/B experiments. */
+        private String promptVersion = "v1";
+
+        /** Effective trigger token threshold with defensive clamping. */
+        public long triggerTokens() {
+            long window = contextWindowTokens > 0 ? contextWindowTokens : 64000L;
+            long reserve = Math.max(0L, reserveOutputTokens);
+            long usable = Math.max(1L, window - reserve);
+            double ratio = triggerRatio > 0.0 && triggerRatio <= 1.0 ? triggerRatio : 0.7;
+            return Math.max(1L, (long) Math.floor(usable * ratio));
+        }
     }
 
     /**

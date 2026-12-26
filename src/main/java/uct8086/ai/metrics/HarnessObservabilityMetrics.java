@@ -59,6 +59,10 @@ public class HarnessObservabilityMetrics {
     static final String AGENT_MODEL_RETRIES = "uct8086.agent.model_retries";
     static final String SUBAGENT_EVENTS = "uct8086.subagent.events";
     static final String EVAL_CANARY_RUNS = "uct8086.eval.canary.runs";
+    static final String CONTEXT_COMPRESSION = "uct8086.context.compression";
+    static final String CONTEXT_COMPRESSION_DURATION = "uct8086.context.compression.duration";
+    static final String CONTEXT_COMPRESSION_SUMMARY_TOKENS =
+            "uct8086.context.compression.summary_tokens";
 
     private static final int MAX_TAG_CHARS = 64;
 
@@ -295,6 +299,46 @@ public class HarnessObservabilityMetrics {
                     .increment(rows);
         } catch (Exception ignored) {
             // no-op
+        }
+    }
+
+    /**
+     * Record one context-compression evaluation/attempt outcome.
+     *
+     * @param outcome       compressed|skipped|failed|validation_failed|lock_contended
+     * @param model         resolved summary model (sanitized low-cardinality tag) or unknown
+     * @param durationMs    wall time in milliseconds
+     * @param summaryTokens estimated summary token count (0 for non-compressed outcomes)
+     */
+    public void recordContextCompression(String outcome, String model,
+                                         long durationMs, long summaryTokens) {
+        try {
+            if (registry == null) {
+                return;
+            }
+            String safeOutcome = oneOf(outcome, "unknown",
+                    "compressed", "skipped", "failed", "validation_failed", "lock_contended");
+            String safeModel = tag(model, "unknown");
+            long safeDuration = Math.max(0L, durationMs);
+            Counter.builder(CONTEXT_COMPRESSION)
+                    .description("Session context compression outcomes (token-budget trigger)")
+                    .tags("outcome", safeOutcome, "model", safeModel)
+                    .register(registry)
+                    .increment();
+            Timer.builder(CONTEXT_COMPRESSION_DURATION)
+                    .description("Session context compression wall time")
+                    .tags("outcome", safeOutcome, "model", safeModel)
+                    .register(registry)
+                    .record(safeDuration, TimeUnit.MILLISECONDS);
+            if (summaryTokens > 0) {
+                Counter.builder(CONTEXT_COMPRESSION_SUMMARY_TOKENS)
+                        .description("Estimated summary tokens produced by context compression")
+                        .tags("outcome", safeOutcome)
+                        .register(registry)
+                        .increment(summaryTokens);
+            }
+        } catch (Exception ignored) {
+            // metrics must never break chat/compression
         }
     }
 

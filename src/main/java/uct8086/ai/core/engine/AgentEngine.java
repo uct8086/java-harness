@@ -57,6 +57,9 @@ import uct8086.ai.coordinator.AgentScope;
 import uct8086.ai.coordinator.OrchestrationMode;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.config.ModelOptionResolver;
+import uct8086.ai.core.context.ContextCompressionService;
+import uct8086.ai.core.context.ContextSummaryRenderer;
+import uct8086.ai.core.context.SessionSummary;
 import uct8086.ai.core.conversation.QueryRewriteResult;
 import uct8086.ai.core.conversation.QueryRewriteService;
 import uct8086.ai.core.cost.CostTracker;
@@ -138,6 +141,10 @@ public class AgentEngine {
     /** Production observability metrics (agent limits, model retries, ...). */
     @Autowired(required = false)
     private HarnessObservabilityMetrics observabilityMetrics;
+
+    /** Session context compression / rolling summary service (optional for lightweight tests). */
+    @Autowired(required = false)
+    private ContextCompressionService contextCompressionService;
 
     public AgentEngine(@Qualifier("openAiChatModel") ChatModel chatModel,
                        ToolRegistry toolRegistry,
@@ -429,6 +436,108 @@ public class AgentEngine {
         log.info("[HISTORY-INJECT] userId={} session={} 历史消息共 {} 条, 截取最近 {} 条, 实际注入 {} 条",
                 userId, sessionId, history.size(), recent.size(), result.size());
         return result;
+    }
+
+    /**
+     * Prepare history for one turn. When context compression is enabled and a summary
+     * is available (created earlier or produced by this turn's compression), returns
+     * summary + raw messages after the checkpoint (never archiving the most recent K);
+     * otherwise returns the legacy recent {@code max-history-messages} window.
+     */
+    private PreparedHistory prepareHistory(Long userId, String sessionId, String resolvedQuery,
+                                           String baseSystemPrompt) {
+        if (contextCompressionService == null
+                || properties.getContextCompression() == null
+                || !properties.getContextCompression().isEnabled()) {
+            return new PreparedHistory(buildHistoryMessages(userId, sessionId), null, false,
+                    "disabled");
+        }
+        try {
+            ContextCompressionService.PreparedContext prepared = contextCompressionService
+                    .prepareContext(userId, sessionId, resolvedQuery, baseSystemPrompt);
+            if (prepared != null && prepared.summary() != null && prepared.history() != null) {
+                List<Message> converted = prepared.history().stream()
+                        .filter(m -> m != null && m.content() != null && !m.content().isBlank())
+                        .map(this::toSpringMessage)
+                        .toList();
+                log.info("[CONTEXT-COMPRESS] history assembled userId={} session={} "
+                                + "usedSummary=true summaryVersion={} upToMessageId={} rawInjected={}",
+                        userId, sessionId, prepared.summary().version(),
+                        prepared.summary().upToMessageId(), converted.size());
+                return new PreparedHistory(converted, prepared.summary(), true,
+                        prepared.outcome());
+            }
+            String outcome = prepared != null ? prepared.outcome() : "failed";
+            return new PreparedHistory(buildHistoryMessages(userId, sessionId), null, false,
+                    outcome);
+        } catch (Exception e) {
+            log.warn("[CONTEXT-COMPRESS] prepare failed userId={} session={}: {}; "
+                    + "fallback legacy history", userId, sessionId, e.getMessage());
+            return new PreparedHistory(buildHistoryMessages(userId, sessionId), null, false,
+                    "failed");
+        }
+    }
+
+    /** Append the Conversation Summary block to the system prompt (never compresses the base prompt). */
+    private String injectConversationSummary(String baseSystemPrompt, SessionSummary summary) {
+        if (summary == null) {
+            return baseSystemPrompt;
+        }
+        int maxChars = properties.getContextCompression() != null
+                ? properties.getContextCompression().getSummaryMaxChars() : 0;
+        try {
+            String section = promptAssembler != null
+                    ? promptAssembler.buildConversationSummarySection(summary, maxChars)
+                    : null;
+            if (section == null || section.isBlank()) {
+                section = ContextSummaryRenderer.buildConversationSummarySection(summary, maxChars);
+            }
+            if (section == null || section.isBlank()) {
+                return baseSystemPrompt;
+            }
+            return baseSystemPrompt + "\n\n" + section;
+        } catch (Exception e) {
+            log.warn("[CONTEXT-COMPRESS] failed to inject summary section version={}: {}",
+                    summary.version(), e.getMessage());
+            return baseSystemPrompt;
+        }
+    }
+
+    private static Map<String, Object> withContextExtra(Map<String, Object> base,
+                                                        Long summaryVersion,
+                                                        boolean usedSummary,
+                                                        String outcome) {
+        Map<String, Object> out = base == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(base);
+        if (summaryVersion != null) {
+            out.put("summaryVersion", summaryVersion);
+        }
+        out.put("usedSummary", usedSummary);
+        if (outcome != null) {
+            out.put("contextCompressionOutcome", outcome);
+        }
+        return out;
+    }
+
+    private Map<String, Object> contextTraceExtra(ActiveRun run) {
+        if (run == null) {
+            return new LinkedHashMap<>();
+        }
+        return withContextExtra(null, run.summaryVersion, run.usedSummary,
+                run.compressionOutcome);
+    }
+
+    private Map<String, Object> contextTraceExtra(PreparedHistory prepared) {
+        if (prepared == null) {
+            return new LinkedHashMap<>();
+        }
+        return withContextExtra(null,
+                prepared.summary() == null ? null : (long) prepared.summary().version(),
+                prepared.fromSummary(), prepared.outcome());
+    }
+
+    private record PreparedHistory(List<Message> messages, SessionSummary summary,
+                                   boolean fromSummary, String outcome) {
     }
 
     private Message toSpringMessage(AgentMessage m) {
@@ -1133,6 +1242,9 @@ public class AgentEngine {
         volatile boolean userMessageSaved;
         volatile Thread workerThread;
         volatile long startTime;
+        volatile Long summaryVersion;
+        volatile boolean usedSummary;
+        volatile String compressionOutcome;
 
         ActiveRun(Long userId, String userPrompt, String sessionId, SseEmitter emitter,
                   boolean sync, AgentScope scope, long requestStart, TraceContext traceContext,
@@ -1394,6 +1506,7 @@ public class AgentEngine {
                     extra.put("cancelled", true);
                     recordLlmCall(traceContext, "stream",
                             hadLlm ? usage : new TokenUsage(), elapsed, "error", "cancelled", extra);
+                    extra.putAll(contextTraceExtra(this));
                     recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery,
                             AgentScope.MAIN, sid, turns, toolCalls,
                             hadLlm ? usage.inputTokens() : 0L,
@@ -1421,6 +1534,7 @@ public class AgentEngine {
                 if (traceCompleted.compareAndSet(false, true)) {
                     Map<String, Object> extra = new LinkedHashMap<>();
                     extra.put("cancelled", true);
+                    extra.putAll(contextTraceExtra(this));
                     recordLlmCall(traceContext, "sync", new TokenUsage(), elapsed, "error", "cancelled", extra);
                     recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery,
                             scope, sid, stats.turns(), stats.toolCalls(), 0, 0, 0.0,
@@ -1516,6 +1630,7 @@ public class AgentEngine {
         boolean completeRecorded = false;
         AgentLoopStats stats = new AgentLoopStats();
         ActiveRun run = null;
+        PreparedHistory preparedHistory = null;
         try {
         // Enforce per-user cost quota BEFORE processing (circuit breaker).
         recordRequestStart(userPrompt, sessionId, scope);
@@ -1586,18 +1701,11 @@ public class AgentEngine {
         }
         final String resolvedQuery = rewriteResult.resolvedQuery();
         final String retrievalQuery = effectiveRetrievalQuery(rewriteResult, resolvedQuery);
-        // Load prior conversation history BEFORE persisting the current turn, so the
-        // history injected into the prompt excludes the current user message (which is
-        // appended separately via .user(...)).
+        // Build the base system prompt first so token-budget compression can include its
+        // estimated token size; the current turn is still NOT persisted yet when history
+        // is loaded, so the injected history excludes the current user message.
         // The original (raw) user message is preserved in MySQL history for auditing;
         // downstream model/RAG use the resolved query instead.
-        List<Message> historyMessages = buildHistoryMessages(userId, session.id());
-        sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
-        run.userMessageSaved = true;
-        if (run.isCancelled()) {
-            completeRecorded = true;
-            return cancelledSyncResult(run);
-        }
         String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, retrievalQuery,
                 additionalContext, excludedTools);
         if (effectiveOptions.systemPromptSuffix() != null) {
@@ -1608,7 +1716,21 @@ public class AgentEngine {
             completeRecorded = true;
             return cancelledSyncResult(run);
         }
-        RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, retrievalQuery);
+        preparedHistory = prepareHistory(userId, session.id(), resolvedQuery, baseSystemPrompt);
+        run.summaryVersion = preparedHistory.summary() == null
+                ? null : (long) preparedHistory.summary().version();
+        run.usedSummary = preparedHistory.fromSummary();
+        run.compressionOutcome = preparedHistory.outcome();
+        List<Message> historyMessages = preparedHistory.messages();
+        sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
+        run.userMessageSaved = true;
+        if (run.isCancelled()) {
+            completeRecorded = true;
+            return cancelledSyncResult(run);
+        }
+        final String promptWithSummary = injectConversationSummary(baseSystemPrompt,
+                preparedHistory.summary());
+        RagEnrichment ragEnrichment = enrichWithRag(userId, promptWithSummary, retrievalQuery);
         if (run.isCancelled()) {
             completeRecorded = true;
             return cancelledSyncResult(run);
@@ -1720,7 +1842,8 @@ public class AgentEngine {
                 recordLlmCall(traceContext, "sync", usage, elapsed, "ok", null);
                 recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery, scope,
                         traceSessionId, turns, toolCallCount, usage.inputTokens(),
-                        usage.outputTokens(), usage.cost(), response, "ok", null, requestStart, null);
+                        usage.outputTokens(), usage.cost(), response, "ok", null, requestStart,
+                        contextTraceExtra(preparedHistory));
             }
             completeRecorded = true;
             return AgentLoopResult.success(response, turns, toolCallRecords, usage, citations);
@@ -1744,7 +1867,7 @@ public class AgentEngine {
                 recordLlmCall(traceContext, "sync", new TokenUsage(), elapsed, "error", e.getMessage());
                 recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
                         traceSessionId, failedTurns, failedToolCalls, 0, 0, 0.0, "", "error",
-                        e.getMessage(), requestStart, null);
+                        e.getMessage(), requestStart, contextTraceExtra(preparedHistory));
             }
             completeRecorded = true;
             return AgentLoopResult.failure(e.getMessage(), failedTurns, List.of(), new TokenUsage(), citations);
@@ -1754,7 +1877,7 @@ public class AgentEngine {
                 String effectiveSession = traceSession != null ? traceSession.id() : sessionId;
                 recordRequestComplete(traceContext, userId, userPrompt, traceResolvedQuery, scope,
                         effectiveSession, stats.turns(), stats.toolCalls(), 0, 0, 0.0, "", "error", e.getMessage(),
-                        requestStart, null);
+                        requestStart, contextTraceExtra(preparedHistory));
             }
             throw e;
         } finally {
@@ -1814,6 +1937,7 @@ public class AgentEngine {
         }
         chatMetrics.recordFailure(elapsed);
         Map<String, Object> extra = limitExtra(guard);
+        extra.putAll(contextTraceExtra(run));
         if (run.traceCompleted.compareAndSet(false, true)) {
             recordLlmCall(traceContext, "sync", usage, elapsed, "error", error, extra);
             recordRequestComplete(traceContext, userId, userPrompt, resolvedQuery, scope, sid,
@@ -1930,16 +2054,26 @@ public class AgentEngine {
             }
 
             // Load prior history BEFORE persisting the current turn (history excludes it).
-            List<Message> historyMessages = buildHistoryMessages(userId, session.id());
-            sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
-            run.userMessageSaved = true;
-
             String baseSystemPrompt = buildSystemPrompt(userId, resolvedQuery, retrievalQuery,
                     null, orchestrationExcludedTools(AgentScope.MAIN, 0));
             if (run.isCancelled()) {
                 return;
             }
-            RagEnrichment ragEnrichment = enrichWithRag(userId, baseSystemPrompt, retrievalQuery);
+            PreparedHistory preparedHistory = prepareHistory(userId, session.id(), resolvedQuery,
+                    baseSystemPrompt);
+            run.summaryVersion = preparedHistory.summary() == null
+                    ? null : (long) preparedHistory.summary().version();
+            run.usedSummary = preparedHistory.fromSummary();
+            run.compressionOutcome = preparedHistory.outcome();
+            List<Message> historyMessages = preparedHistory.messages();
+            sessionManager.addMessage(userId, session.id(), AgentMessage.user(userPrompt));
+            run.userMessageSaved = true;
+            if (run.isCancelled()) {
+                return;
+            }
+            final String promptWithSummary = injectConversationSummary(baseSystemPrompt,
+                    preparedHistory.summary());
+            RagEnrichment ragEnrichment = enrichWithRag(userId, promptWithSummary, retrievalQuery);
             if (run.isCancelled()) {
                 return;
             }
@@ -2122,7 +2256,8 @@ public class AgentEngine {
                 recordLlmCall(run.traceContext, "stream", usage, streamElapsed, "ok", null);
                 recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
                         AgentScope.MAIN, sid, turns, toolCallCount,
-                        in, out, usage.cost(), response, "ok", null, run.requestStart, null);
+                        in, out, usage.cost(), response, "ok", null, run.requestStart,
+                        contextTraceExtra(run));
             }
             Map<String, Object> donePayload = new LinkedHashMap<>();
             donePayload.put("sessionId", sid);
@@ -2145,7 +2280,8 @@ public class AgentEngine {
                 recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
                         AgentScope.MAIN, run.session != null ? run.session.id() : run.sessionId,
                         run.stats.turns() > 0 ? run.stats.turns() : 1, run.stats.toolCalls(),
-                        0, 0, 0.0, "", "error", e.getMessage(), run.requestStart, null);
+                        0, 0, 0.0, "", "error", e.getMessage(), run.requestStart,
+                        contextTraceExtra(run));
             }
             run.completeWithErrorQuietly(e);
         } finally {
@@ -2191,6 +2327,7 @@ public class AgentEngine {
         }
         chatMetrics.recordFailure(elapsed);
         Map<String, Object> extra = limitExtra(guard);
+        extra.putAll(contextTraceExtra(run));
         if (run.traceCompleted.compareAndSet(false, true)) {
             recordLlmCall(run.traceContext, "stream", usage, elapsed, "error", error, extra);
             recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
@@ -2245,7 +2382,8 @@ public class AgentEngine {
                         run.elapsed(), "error", e.getMessage());
                 recordRequestComplete(run.traceContext, run.userId, run.userPrompt, run.resolvedQuery,
                         AgentScope.MAIN, sid, run.stats.turns(), run.stats.toolCalls(),
-                        0, 0, 0.0, "", "error", e.getMessage(), run.requestStart, null);
+                        0, 0, 0.0, "", "error", e.getMessage(), run.requestStart,
+                        contextTraceExtra(run));
             }
             if (run.emitter != null) {
                 try {

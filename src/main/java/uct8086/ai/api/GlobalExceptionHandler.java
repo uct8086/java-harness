@@ -7,6 +7,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import uct8086.ai.common.exception.CostLimitExceededException;
+import uct8086.ai.common.exception.ContextCompressionException;
+import uct8086.ai.common.exception.SessionNotFoundException;
 import uct8086.ai.common.exception.Uct8086Exception;
 import uct8086.ai.eval.model.EvalError;
 import uct8086.ai.memory.MemoryValidationException;
@@ -91,6 +93,28 @@ public class GlobalExceptionHandler {
                 .body(Map.of(
                         "error", "not_found",
                         "message", e.getMessage() != null ? e.getMessage() : "技能不存在"
+                ));
+    }
+
+    /** Missing/inaccessible session (unknown or other user) → 404 (non-leaking). */
+    @ExceptionHandler(SessionNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleSessionNotFound(SessionNotFoundException e) {
+        log.warn("Session not found: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of(
+                        "error", "not_found",
+                        "message", e.getMessage() != null ? e.getMessage() : "会话不存在"
+                ));
+    }
+
+    /** Manual summary rebuild failure (LLM/validation/lock/storage) → 400; old summary kept. */
+    @ExceptionHandler(ContextCompressionException.class)
+    public ResponseEntity<Map<String, Object>> handleContextCompression(ContextCompressionException e) {
+        log.warn("Context compression request failed: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error", "context_compression_failed",
+                        "message", e.getMessage() != null ? e.getMessage() : "上下文摘要重建失败"
                 ));
     }
 
