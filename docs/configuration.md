@@ -60,9 +60,9 @@
   注意：工具级重试使用独立的 `tool-retry-*` 配置，二者不要混用。
 - **并行工具执行**：当前版本工具调用按模型返回顺序**串行执行**（保持结果顺序、trace 上下文、取消与错误
   语义确定性）。原 `parallel-tool-execution` 配置从未被生产代码消费，已移除，不再保留“看起来生效”的开关。
-- **上下文压缩**：当前版本不实现会话上下文压缩；原 `context-compression` / `compression-threshold`
-  配置从未被消费，已从 `HarnessProperties`、`application.yml` 与文档移除（历史对话仅按
-  `max-history-messages` 截断注入）。
+- **上下文压缩**：已实现（`uct8086.ai.context-compression.*`，见下文「会话上下文压缩」与
+  [context-compression.md](./context-compression.md)）；`max-history-messages` 保留兼容：
+  压缩关闭/无摘要/失败回退时仍按最近 10 条注入，启用且有摘要时按 token 预算 + 摘要 + 最近 K 条组装。
 
 ### 权限模式（READ_ONLY 服务端闭环）
 
@@ -352,6 +352,58 @@ trace 与 golden 评测见
 `rewrite-confidence-threshold → conversation.confidence-threshold`（新默认 0.5）、
 `rewrite-history-messages → conversation.history-messages`、
 `rewrite-timeout-ms → conversation.timeout-ms`（新默认 6000）。
+
+## 会话上下文压缩（Context Compression / Rolling Summary）
+
+原始 `harness_message` 仍是事实源；摘要存 `harness_session_summary`（旧版本保留可回放/重建）。
+完整设计、schema、校验/降级、API 与评测见 [context-compression.md](./context-compression.md)。
+
+**触发公式（确定性近似 TokenEstimator）**：
+
+```text
+triggerTokens = floor((context-window-tokens - reserve-output-tokens) * trigger-ratio)
+estimatedContextTokens =
+    estimate(systemPrompt) + estimate(current resolved query)
+  + (旧摘要 ? summary.tokenCount : 0)
+  + Σ (4 + estimate(raw message content))   // 所有未归档原始消息（id > checkpoint，受 history-scan 上限约束）
+```
+
+CJK 约 1.5 字符/token，其他字符约 4 字符/token；每条消息 +4 token 角色开销。
+当 `estimatedContextTokens > triggerTokens` 且存在超出最近 `keep-recent-messages` 条的未归档旧消息时，
+获取 session 锁并压缩最老一段（最多 `max-compress-rounds` 轮），每段至少 `min-archive-messages` 条、
+送摘要 LLM 的总字符受 `max-input-chars` 限制；保留最近 K 条原始消息不归档。摘要只覆盖已归档段，
+system prompt/权限/安全规则/工具技能描述与结构化 `ConversationState` 不压缩。
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.context-compression.enabled` | `true` | 总开关；false 完全保持既有 `max-history-messages=10` 行为（`${CONTEXT_COMPRESSION_ENABLED:true}`） |
+| `uct8086.ai.context-compression.model` | `deepseek-flash` | 摘要快速模型（显式 options，temperature=0）；空/解析为 `gpt-5-mini` 或主慢模型时拒绝压缩（`failed/model_unresolved`），不回退（`${CONTEXT_COMPRESSION_MODEL:deepseek-flash}`） |
+| `uct8086.ai.context-compression.context-window-tokens` | `64000` | 触发公式上下文窗口（`${CONTEXT_COMPRESSION_CONTEXT_WINDOW_TOKENS:64000}`） |
+| `uct8086.ai.context-compression.trigger-ratio` | `0.7` | 触发比例（`0 < r <= 1`，非法按 0.7；`${CONTEXT_COMPRESSION_TRIGGER_RATIO:0.7}`） |
+| `uct8086.ai.context-compression.reserve-output-tokens` | `2048` | 预留输出 token，先于比例扣除 |
+| `uct8086.ai.context-compression.keep-recent-messages` | `8` | 最近保留原始消息条数（消息数，非轮数；永不归档） |
+| `uct8086.ai.context-compression.summary-max-tokens` | `1024` | 摘要 LLM 最大输出 token（上限 4096） |
+| `uct8086.ai.context-compression.summary-max-chars` | `3000` | 渲染/注入 `Conversation Summary` 区块最大字符数 |
+| `uct8086.ai.context-compression.timeout-ms` | `8000` | 摘要 LLM 超时（毫秒），超时降级不阻塞聊天 |
+| `uct8086.ai.context-compression.max-input-chars` | `12000` | 归档消息送模型的总字符上限（按消息数均分，≥200 字符/条） |
+| `uct8086.ai.context-compression.min-archive-messages` | `2` | 单次归档段最少消息数，不足跳过 |
+| `uct8086.ai.context-compression.max-compress-rounds` | `2` | 单次请求最多压缩轮次 |
+| `uct8086.ai.context-compression.redact-enabled` | `true` | 归档/旧摘要/state slots/摘要输出过脱敏（保留业务数字）；日志/trace 不打印原文 |
+| `uct8086.ai.context-compression.key-fact-validation-enabled` | `true` | 是否校验确定性抽取的关键事实保留 |
+| `uct8086.ai.context-compression.key-fact-validation-ratio` | `1.0` | 非关键事实最低保留比例；`NUMBER/DATE/PERMISSION` 始终要求 100% |
+| `uct8086.ai.context-compression.max-key-facts` | `40` | 抽取/校验关键事实数量上限 |
+| `uct8086.ai.context-compression.lock-seconds` | `30` | session 摘要锁 TTL（Redis SET NX PX；Redis 不可用降级本地锁） |
+| `uct8086.ai.context-compression.max-pinned-facts` | `20` | 摘要/API `pinnedFacts` 上限（超限 schema 失败） |
+| `uct8086.ai.context-compression.max-summary-items` | `20` | 摘要每个列表字段最大项数 |
+| `uct8086.ai.context-compression.max-summary-item-chars` | `400` | 摘要每个字符串/列表项最大字符数 |
+| `uct8086.ai.context-compression.history-scan-max-messages` | `500` | 每会话读取原始消息安全上限 |
+| `uct8086.ai.context-compression.llm-max-retries` | `0` | 摘要 LLM/校验失败重试次数（0=直接回退） |
+| `uct8086.ai.context-compression.cost-session` | `context-compression` | CostTracker 伪会话名（计入 `cost_usage`，不占主 Agent Loop 单请求预算） |
+| `uct8086.ai.context-compression.prompt-version` | `v1` | Prompt 版本（写入摘要行/trace，便于 A/B 与回放） |
+
+摘要关键事实校验失败/超时/非法 JSON/schema 超限/锁争用/版本冲突/表缺失/DB 异常一律不推进 checkpoint、
+不覆盖旧摘要；聊天回退旧摘要或无摘要时的既有历史窗口。API：`GET /api/sessions/{id}/summary`、
+`GET /api/sessions/{id}/summaries`、`POST /api/sessions/{id}/summary/rebuild`（登录 + 会话归属校验）。
 
 ## 成本配额 / 熔断
 
@@ -708,6 +760,13 @@ Docker Compose 默认直连宿主机 MySQL（`host.docker.internal:3306`，可�
 | `ORCHESTRATION_REGISTRY_MODE` | `auto` | `uct8086.ai.orchestration.registry-mode`（`auto`/`redis`/`memory`） |
 | `ORCHESTRATION_MAX_SUBAGENT_DEPTH` | `2` | `uct8086.ai.orchestration.max-subagent-depth` |
 | `ORCHESTRATION_SUBAGENT_TTL_SECONDS` / `ORCHESTRATION_SUBAGENT_HEARTBEAT_SECONDS` / `ORCHESTRATION_SUBAGENT_TERMINAL_TTL_SECONDS` | `1800` / `30` / `86400` | `uct8086.ai.orchestration.subagent-ttl-seconds` / `subagent-heartbeat-seconds` / `subagent-terminal-ttl-seconds` |
+| `CONTEXT_COMPRESSION_ENABLED` / `CONTEXT_COMPRESSION_MODEL` | `true` / `deepseek-flash` | `uct8086.ai.context-compression.enabled` / `model`（Compose 已透传；模型空/被拒时压缩 `model_unresolved` 降级） |
+| `CONTEXT_COMPRESSION_CONTEXT_WINDOW_TOKENS` / `CONTEXT_COMPRESSION_TRIGGER_RATIO` / `CONTEXT_COMPRESSION_RESERVE_OUTPUT_TOKENS` | `64000` / `0.7` / `2048` | 触发公式三参数（`context-window-tokens` / `trigger-ratio` / `reserve-output-tokens`） |
+| `CONTEXT_COMPRESSION_KEEP_RECENT_MESSAGES` / `CONTEXT_COMPRESSION_SUMMARY_MAX_TOKENS` / `CONTEXT_COMPRESSION_SUMMARY_MAX_CHARS` | `8` / `1024` / `3000` | 最近保留 K 条原始消息 / 摘要输出 token 上限 / 注入区块字符上限 |
+| `CONTEXT_COMPRESSION_TIMEOUT_MS` / `CONTEXT_COMPRESSION_MAX_INPUT_CHARS` / `CONTEXT_COMPRESSION_MIN_ARCHIVE_MESSAGES` / `CONTEXT_COMPRESSION_MAX_COMPRESS_ROUNDS` | `8000` / `12000` / `2` / `2` | 超时/归档输入字符上限/最少归档条数/单请求最大压缩轮次 |
+| `CONTEXT_COMPRESSION_REDACT_ENABLED` / `CONTEXT_COMPRESSION_KEY_FACT_VALIDATION_ENABLED` / `CONTEXT_COMPRESSION_KEY_FACT_VALIDATION_RATIO` / `CONTEXT_COMPRESSION_MAX_KEY_FACTS` | `true` / `true` / `1.0` / `40` | 脱敏 / 关键事实校验 / 保留比例 / 关键事实数量上限 |
+| `CONTEXT_COMPRESSION_LOCK_SECONDS` / `CONTEXT_COMPRESSION_MAX_PINNED_FACTS` / `CONTEXT_COMPRESSION_MAX_SUMMARY_ITEMS` / `CONTEXT_COMPRESSION_MAX_SUMMARY_ITEM_CHARS` | `30` / `20` / `20` / `400` | 锁 TTL / pinned 上限 / 摘要列表项与单项字符上限 |
+| `CONTEXT_COMPRESSION_HISTORY_SCAN_MAX_MESSAGES` / `CONTEXT_COMPRESSION_LLM_MAX_RETRIES` / `CONTEXT_COMPRESSION_PROMPT_VERSION` | `500` / `0` / `v1` | 历史扫描上限 / 失败重试次数 / Prompt 版本（A/B/回放） |
 
 ### 评测 / Canary
 

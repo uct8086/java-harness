@@ -33,6 +33,7 @@
 | 模型 API 重试 | `HarnessToolCallingAdvisor` | 同步/流式模型调用重试链最终结果 `success`/`exhausted`/`not_retryable`（流式仅在尚未输出 chunk 时重试）。 |
 | 多 Agent | `AgentTool` + `InMemorySubagentRegistry`/`RedisSubagentRegistry` | 派发（spawn success/rejected）、终态（completed/failed）、取消（stopped）、等待结果、深度拒绝（depth_rejected），`mode` 标签标识 redis/memory 后端。 |
 | 评测 Canary | `EvalCanaryService` | 锁冲突/运行中（locked）、校验或启动错误（error）、监控结果 passed/failed/error、监控超时 timeout。 |
+| 上下文压缩 | `ContextCompressionService` | 每次评估/压缩尝试记录 `outcome`（compressed/skipped/failed/validation_failed/lock_contended）、耗时与摘要 token；日志 `[CONTEXT-COMPRESS]`、trace `context_compress` 同步记录。 |
 | 工具调用审计/幂等 | `ToolInvocationJournalService`（MySQL `harness_tool_invocation`） | 每次逻辑调用的状态/错误类型/尝试次数/耗时/脱敏参数与结果，供 SQL 报表与排障。 |
 | 全流程 Trace | `TraceRecorder`（MySQL `harness_trace_event` + MDC `[traceId]`） | 请求/模型/工具/审批/检索等阶段事件，`GET /api/traces/{traceId}` 查询。 |
 
@@ -87,6 +88,16 @@
 | `harness.rag.search` / `harness.rag.empty` / `harness.rag.rerank.fallback` / `harness.rag.search.duration` | Counter/Timer | RAG 检索、空结果、精排降级、耗时 |
 | `harness.knowledge.tool` / `harness.wiki.build` | Counter | 知识库/ Wiki 工具调用（`status=ok\|error`） |
 | `harness.tool.invocations` / `harness.tool.duration` / `harness.tool.attempts` | Counter/Timer/Summary | P0 batch 2B 已有工具指标（保留兼容；新看板优先使用 `uct8086.tool.*`） |
+
+### 2.6 上下文压缩（Context Compression）
+
+| Micrometer 名 | Prometheus 名 | 类型 | 标签 | 含义 |
+|---|---|---|---|---|
+| `uct8086.context.compression` | `uct8086_context_compression_total` | Counter | `outcome=compressed\|skipped\|failed\|validation_failed\|lock_contended`（未知归 `unknown`）、`model` | 每次 token 预算评估/压缩尝试结果；`skipped` 含低于阈值/无可归档段/不足最小归档数，`failed` 含 LLM 超时/异常、非法 JSON/schema 超限、模型未解析、存储异常，`validation_failed` 为关键事实校验失败，`lock_contended` 含锁争用与乐观版本冲突（`context_compress` trace 的 `reason` 区分）。 |
+| `uct8086.context.compression.duration` | `uct8086_context_compression_duration_seconds_*` | Timer | `outcome`、`model` | 每次评估/压缩尝试耗时（毫秒记录，Prometheus 秒）。 |
+| `uct8086.context.compression.summary_tokens` | `uct8086_context_compression_summary_tokens_total` | Counter | `outcome` | 成功压缩（`outcome=compressed`）产出的摘要估算 token 数（按 `tokenCount` 累加）；非成功 outcome 不递增。 |
+
+标签只使用受控低基数维度：`outcome` 固定枚举归一化，`model` 为摘要快速模型名（清洗/截断，不含 userId/sessionId/原文/secret）。`model` 未解析时记 `unknown`。
 
 ---
 
@@ -215,6 +226,28 @@ sum(increase(uct8086_eval_canary_runs_total{outcome=~"failed|error|timeout"}[24h
 # Canary 通过率（passed / (passed+failed+error+timeout)）
 sum(rate(uct8086_eval_canary_runs_total{outcome="passed"}[24h]))
   / clamp_min(sum(rate(uct8086_eval_canary_runs_total{outcome=~"passed|failed|error|timeout"}[24h])), 1e-9)
+```
+
+### 4.8 上下文压缩
+
+```promql
+# 最近 1 小时压缩 outcome 分布（按模型）
+sum by (outcome, model) (increase(uct8086_context_compression_total[1h]))
+
+# 压缩失败/校验失败/锁争用速率
+sum(rate(uct8086_context_compression_total{outcome=~"failed|validation_failed|lock_contended"}[15m]))
+
+# 成功压缩占比（compressed / 全部评估；含 below_threshold skipped）
+sum(rate(uct8086_context_compression_total{outcome="compressed"}[1h]))
+  / clamp_min(sum(rate(uct8086_context_compression_total[1h])), 1e-9)
+
+# 压缩平均耗时（Timer 默认 count/sum，毫秒记录→Prometheus 秒 * 1000）
+1000 * sum(rate(uct8086_context_compression_duration_seconds_sum{outcome="compressed"}[15m]))
+  / clamp_min(sum(rate(uct8086_context_compression_duration_seconds_count{outcome="compressed"}[15m])), 1e-9)
+
+# 平均摘要 token（成功压缩）
+sum(rate(uct8086_context_compression_summary_tokens_total[1h]))
+  / clamp_min(sum(rate(uct8086_context_compression_total{outcome="compressed"}[1h])), 1e-9)
 ```
 
 ---
@@ -438,6 +471,56 @@ ORDER BY started_at;
 
 排障顺序建议：`/actuator/health` → Prometheus/`/actuator/metrics` 定位异常类别/工具 → `GET /api/traces/{traceId}` 或 `harness_trace_event` 看阶段与耗时 → `harness_tool_invocation` 看工具错误类型/尝试次数/脱敏结果 → 日志按 `[traceId]` / `[TOOL-CALL]` / `[AGENT-LIMIT]` / `[MODEL-RETRY]` / `[EVAL-CANARY]` 检索。
 
+### 5.5 上下文压缩摘要与 Trace（`harness_session_summary` / `harness_trace_event`）
+
+```sql
+-- 最近 24 小时摘要版本：checkpoint / 估算 token / 来源消息数 / 模型 / prompt 版本 / 耗时
+SELECT session_id, user_id, version, up_to_message_id, token_count,
+       source_message_count, model, prompt_version, duration_ms, created_at
+FROM harness_session_summary
+WHERE created_at >= NOW() - INTERVAL 24 HOUR
+ORDER BY created_at DESC
+LIMIT 100;
+
+-- 按模型 × prompt 版本看摘要规模与耗时（A/B 摘要 prompt 基础）
+SELECT model, prompt_version, COUNT(*) AS versions,
+       ROUND(AVG(duration_ms), 1) AS avg_duration_ms,
+       ROUND(AVG(token_count), 1) AS avg_token_count,
+       ROUND(AVG(source_message_count), 1) AS avg_source_messages
+FROM harness_session_summary
+GROUP BY model, prompt_version
+ORDER BY versions DESC;
+
+-- 某会话版本回放（与 GET /api/sessions/{id}/summaries 对齐）
+SELECT version, up_to_message_id, summary_text, summary_json, pinned_facts_json,
+       token_count, source_message_count, model, prompt_version, created_at
+FROM harness_session_summary
+WHERE user_id = ? AND session_id = ?
+ORDER BY version DESC;
+
+-- context_compress trace outcome / reason 分布（不包含原文/secret）
+SELECT JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.outcome')) AS outcome,
+       JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.reason'))  AS reason,
+       COUNT(*) AS events
+FROM harness_trace_event
+WHERE stage = 'context_compress'
+  AND created_at >= NOW() - INTERVAL 24 HOUR
+GROUP BY outcome, reason
+ORDER BY events DESC;
+
+-- 请求完成事件关联 summary_version / usedSummary
+SELECT trace_id, session_id, status,
+       JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.usedSummary')) AS used_summary,
+       JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.summaryVersion')) AS summary_version,
+       JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.contextCompressionOutcome')) AS compress_outcome,
+       created_at
+FROM harness_trace_event
+WHERE stage = 'request.complete'
+  AND created_at >= NOW() - INTERVAL 24 HOUR
+ORDER BY created_at DESC
+LIMIT 100;
+```
+
 ---
 
 ## 6. 已知边界
@@ -446,4 +529,5 @@ ORDER BY started_at;
 - `harness.tool.*`（P0 旧指标）与 `uct8086.tool.*`（P1 新指标）同时存在，旧指标保留兼容；新看板以 `uct8086.*` 为准。
 - 指标为进程内 Micrometer 聚合（重启清零），长期趋势依赖 Prometheus 持久化；Prometheus 不可用时看 SQL 报表（持久化在 MySQL，但工具/journal 表缺失时记录 best-effort 跳过）。
 - Canary 的 `currentRunId` 与进程内监控仍是单实例视图；`uct8086.eval.canary.runs` 展示的是触发/监控结果计数，跨实例排障以 `eval_canary_event` 为准。
+- 上下文压缩指标/`harness_session_summary` 依赖 `migration_add_context_summary_v1.sql` 已执行；表缺失/DB 异常时聊天与指标（failed）仍工作但无法落摘要；`skipped` 计数包含每次低于阈值的普通聊天评估（用于计算压缩触发率），实际压缩尝试看 `outcome=compressed|failed|validation_failed|lock_contended`。`token_count` 是 `TokenEstimator` 近似值，非 provider 真实 usage。
 - Secret `*_FILE` 只影响配置注入，不改变指标/trace 行为；日志只记录变量名与目标 key，不记录文件内容。

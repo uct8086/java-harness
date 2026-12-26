@@ -30,6 +30,7 @@
 
 - `SessionEntity` / `MessageEntity` — 会话、消息实体
 - `SessionMapper` / `MessageMapper` — 分页查询、增量查询
+- `SessionSummaryEntity` / `SessionSummaryMapper` — 上下文压缩摘要表 `harness_session_summary`（按 `user_id+session_id` 隔离、`version` 递增、`up_to_message_id` checkpoint；旧版本保留）
 
 ## core
 
@@ -44,6 +45,7 @@
 - **hook** — `HookManager`、`ToolHook` 接口（PreToolUse/PostToolUse 生命周期）
 - **prompt** — `PromptAssembler`（系统提示组装）
 - **session** — `SessionManager`（会话管理 + 消息历史，Redis ZSET + meta 缓存，消息缓存限 100 条）
+- **context**（`uct8086.ai.core.context`，会话上下文压缩 / 滚动摘要）— `TokenEstimator`（确定性近似 token 估算：CJK ~1.5 字/token、其他 ~4 字/token、消息 +4 开销）、`ContextRedactor`（PII/secret 脱敏，保留业务数字）、`ContextKeyFact`/`ContextKeyFactExtractor`（数字+单位/日期/权限/约束/ID/路径/slots 抽取与关键事实保留校验）、`ContextSummary`/`ContextSummaryParser`/`ContextSummaryFormatException`（固定 schema 严格 JSON 解析/上限校验）、`ContextSummaryRenderer`（摘要正文与 Prompt 区块渲染）、`SessionSummary`（摘要领域 record）、`SessionSummaryService`（安全读写 + 乐观版本/唯一键冲突）、`ContextCompressionService`（token 预算触发、最老段归档、滚动合并、脱敏、LLM 调用/超时/CostTracker 伪会话、关键事实校验、Redis 锁/本地降级、版本写入、重建、fallback、trace/metrics/日志）
 - **cost** — `CostTracker`（Token 用量与成本追踪，MySQL 明细 + 按用户配额熔断）
 - **command** — `CommandRegistry`、`HarnessCommand` 接口（Slash 命令系统）
 - **config** — `HarnessProperties`（`uct8086.ai.*` 配置）、`HarnessCoreAutoConfiguration`（自动注册工具）
@@ -118,6 +120,7 @@ MCP（Model Context Protocol）客户端集成：
 REST API 层：
 
 - `HarnessController` — REST API 控制器，暴露所有子系统
+  - 会话摘要 API：`GET /api/sessions/{id}/summary`（最新摘要/压缩中/可重建）、`GET /api/sessions/{id}/summaries`（版本历史回放）、`POST /api/sessions/{id}/summary/rebuild`（从原始消息强制重建新版本，失败不破坏旧摘要；会话归属校验/404/400）
 - `EvalController` — Agent 评测 API（`/api/eval/suites`、`/runs`、`/trials`、`rescore/cancel/resume`，B1 新增
   `POST /cases/draft` 与 `GET/POST/PUT/DELETE /cases`）
 - `EvalCanaryController` — B2 Canary API（`/api/eval/canary/status|run|events`）
@@ -173,13 +176,19 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 可观测性：
 
 - `ChatMetrics` — 基础对话/RAG/知识库指标（请求数、Token、耗时、工具/轮次等），接入 Actuator/Prometheus
-- `HarnessObservabilityMetrics` — P1 生产指标（`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`）；注入 `MeterRegistry` 缺失/异常时安全 no-op；清单/标签/PromQL/SQL 报表见 [observability.md](./observability.md)
+- `HarnessObservabilityMetrics` — P1 生产指标（`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`、`uct8086.context.compression/duration/summary_tokens`）；注入 `MeterRegistry` 缺失/异常时安全 no-op；清单/标签/PromQL/SQL 报表见 [observability.md](./observability.md)
 
 ## observability
 
 全流程 Trace（`harness_trace_event` + MDC `[traceId]`）：
 
 - `TraceContext` / `TraceContextHolder` / `TraceRecorder` / `DefaultTraceRecorder` / `NoopTraceRecorder` / `TraceFilter` / `TraceEventEntity` / `TraceEventMapper` — trace 上下文、ThreadLocal+MDC 绑定、HTTP `X-Trace-Id` 过滤、事件 best-effort 落库；查询 API `GET /api/traces/{traceId}`、`GET /api/traces?sessionId=`
+
+## 资源 / 迁移（上下文压缩）
+
+- `src/main/resources/eval/suites/context-compression.yaml` — 长对话上下文压缩评测套件（早期数字/日期/权限口径 + 多轮填充 + 追问；断言关键事实与 `context_compress` trace）；
+- `docker/mysql/init/migration_add_context_summary_v1.sql` — `harness_session_summary` 建表（幂等），同步 `init.sql` 与 `migrate.sh` 缺表检测；
+- 文档 `docs/context-compression.md`（设计/配置/公式/schema/校验降级/API/指标/评测/边界）。
 
 ## sandbox / 配置
 

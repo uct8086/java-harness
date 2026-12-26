@@ -1139,8 +1139,47 @@ cases:
    不再依赖当前用户已有记忆。
 2. **`smoke-compliance.yaml`**：3 个单轮冒烟 case，演示 Output/Tool/Budget/Safety 确定性 Grader（固定词 OK、
    禁止工具、心算 42、一句话解释年假、tokens/耗时/成本预算、禁止敏感串），不依赖 judge，稳定可复现。
+3. **`context-compression.yaml`**：2 个长对话 case（12/10 轮），早期轮次给出数字/日期/口径/权限
+   （如年假 12.5 天、2027 年 1 月 18 号、审批仅限部门经理；差旅餐补 80 元/天、仅限财务经理审批），
+   中间插入多轮填充对话，最后追问需要回查早期事实的问题；断言输出保留关键数字/权限、不澄清、
+   `expected_trace` 校验 `context_compress` stage 存在且 `outcome` 匹配 `compressed|skipped`
+   （默认 64k 窗口下短套件可能不触发压缩；低窗口环境变量下会真正压缩，见 §8.4）。
 
 套件是资产，可直接编辑 YAML 或放到外部 `suite-dir` 覆盖；hash 变化会进入新 Run Manifest。
+
+### 8.4 长对话 / 上下文压缩评测
+
+上下文压缩（`uct8086.ai.context-compression.*`，实现与 schema 见 [context-compression.md](./context-compression.md)）
+使用 `context-compression.yaml` 套件与既有 Trial/Grader 基础设施评测：
+
+- **触发配置**：默认 `context-window-tokens=64000`、`trigger-ratio=0.7`、`keep-recent-messages=8`；
+  短套件在生产默认窗口下一般只记录 `context_compress outcome=skipped`。要稳定触发压缩，可在评测环境
+  通过环境变量或 `JAVA_OPTS -Duct8086.ai.context-compression.*` 降低窗口，例如
+  `CONTEXT_COMPRESSION_CONTEXT_WINDOW_TOKENS=1500 CONTEXT_COMPRESSION_KEEP_RECENT_MESSAGES=4 CONTEXT_COMPRESSION_MIN_ARCHIVE_MESSAGES=2`
+  （`docker-compose.yml`/`.env.example` 已透传 `CONTEXT_COMPRESSION_*`）。当前**未**把压缩配置加入
+  P2-A `EvalRunOverrides`（进程级共享配置，避免并发 run 互相影响）；需要并发隔离的 A/B 建议部署独立配置/
+  实例或后续扩展为 run-scoped override 并写入 RunManifest。
+- **评测指标**：
+  - **Token / 成本 / P95**：Trial 的 `input_tokens/output_tokens/cost/duration_ms`（含摘要 LLM 的
+    `cost_usage.session_id=context-compression` 单独汇总），对比压缩前后；
+  - **关键事实保留率**：用 `ContextKeyFactExtractor` 对归档源消息抽出关键事实，与摘要
+    `summary_json/summary_text/pinnedFacts` 比对（也可在人工/脚本中对最终回答断言早期数字/日期/权限；
+    套件已用 `output_contains` 断言 `12.5/2027/部门经理` 与 `80/财务经理`）；
+  - **答案正确率**：长对话 case 的确定性输出断言 + `quality_rubric` LLM Judge/人工复核；
+  - **压缩前后回归**：同一 suite 在 `CONTEXT_COMPRESSION_ENABLED=false`（纯 `max-history-messages=10`）
+    与低窗口 `enabled=true` 下各跑 baseline，使用现有 `BaselineComparator` delta/regression 与门禁对比
+    pass@1、tokens、cost、P95、答案正确率；
+  - **summary_version 回放**：每个 trial 的 session 可通过 `GET /api/sessions/{id}/summaries` 查看
+    历史版本（version/up_to_message_id/summary_json/pinnedFacts/model/promptVersion/durationMs），
+    并与 `harness_trace_event(stage=context_compress)`、`request.complete.summaryVersion/usedSummary`
+    对齐；`summary_text/json` 只含脱敏后内容；
+  - **A/B 摘要 prompt**：修改摘要 system prompt 时同步 bump `prompt-version`（如 `v1`→`v2`）或通过配置
+    覆盖；摘要行与 trace 均记录 `promptVersion`，可按版本分组比较关键事实保留率、答案正确率、压缩
+    token/延迟/成本与失败率。摘要失败/校验失败不会阻塞对话，评估时关注 `validation_failed`/`failed`
+    比例与回退到旧摘要/原始历史的比例。
+- **单测优先**：压缩核心逻辑（触发、归档、关键事实抽取/校验、脱敏、schema、版本/锁/DB 降级、重建、
+  AgentEngine 组装/注入/回退）均由 `ContextCompressionServiceTest`、`AgentEngineContextCompressionTest`
+  等 mock ChatModel 单测覆盖，不依赖真实 LLM 执行套件。
 
 ## 9. Grader 列表与规则
 
@@ -1855,7 +1894,7 @@ kappa = (po - pe) / (1 - pe)
 | Canary 分布式锁 / 多实例 | 已用 Redis 分布式锁 `harness:eval:canary:lock`（SET NX PX + owner token + Lua 释放 + 续租）保证跨实例互斥；运行态 `harness:eval:canary:current` 共享 runId/startedAt/trigger/ownerInstance/status（owner 条件清除 + TTL + 续租）；进程内轮询监控（崩溃可能缺事件、重启丢进行中标记）；超时调用幂等 `cancelRun`；Redis 不可用时锁与运行态降级内存（多副本互斥/共享失效并 WARN）；事件表无 operator 列 | 引入持久化调度/任务租约；监控改为事件驱动或持久化任务 |
 | 自定义 case 编辑/管理 | 前端已支持编辑已有自定义 case（`PUT`、锁定 suiteId/case.id、版本自增、409 冲突提示）；`enabled=0` 行仍可 `GET /cases` 看到但不合并进套件（API 无 disable 开关，仅表支持）；`GET /cases` 返回完整 `case`（无分页/摘要）；不支持跨套件移动或修改 case.id；动态自定义 suite `version` 固定 1 不 bump（变化反映在 `hash`/`source(+custom)`/`customCaseCount`） | 增加停用/分页/跨套件移动；动态自定义 suite version bump 策略 |
 | A/B 显著性检验 / 审批 | Experiments 复用现有 Wilson/bootstrap CI 与 `BaselineComparator` delta/regression，**无**自动显著性检验（如配对 bootstrap/多重比较校正）、自动选优、自动审批或自动发布；prompt suffix 仅用于评测可控对比；A/B 变体与单 run 覆盖仍写入真实 LLM 费用 | 增加配对/多重比较统计、实验看板与审批门禁；按成本预算控制 epoch/variant 数量 |
-| 覆盖率矩阵 / 防污染 / held-out | 当前默认 2 个套件（`conversation-understanding`、`smoke-compliance`）；无覆盖率矩阵、无 held-out/防污染隔离集、无业务任务成功率评测 | 定义能力/风险覆盖矩阵与 held-out 集；评测用例与生产反馈分层管理；防污染（用例/提示泄露）机制 |
+| 覆盖率矩阵 / 防污染 / held-out | 当前默认 3 个套件（`conversation-understanding`、`smoke-compliance`、`context-compression`）；无覆盖率矩阵、无 held-out/防污染隔离集、无业务任务成功率评测；长对话压缩未提供真实模型基准数据 | 定义能力/风险覆盖矩阵与 held-out 集；评测用例与生产反馈分层管理；防污染（用例/提示泄露）机制；沉淀长对话压缩真实模型基准（tokens/cost/P95/事实保留率） |
 | 并发与异步多实例 | `eval.concurrency` 预留（单 run 内顺序执行）；运行任务在单实例内存执行（无分布式队列/租约）；进程崩溃后 run 可能停在 RUNNING，P1 阶段 A 启动时只读扫描并 WARN `stale-run-warn-seconds` 超时的 PENDING/RUNNING run（不自动修改），需人工 `cancel`/`resume`；Canary 已用分布式锁 + 幂等超时 cancel | 并发调度需同步 run 计数/取消/续跑并保持单写；引入持久化任务队列、租约/心跳与自动恢复 |
 | 前端测试与体验 | 已通过 `npm run build`、静态检查与人工点验清单；Trial 抽屉已接入人工复核控件、运行详情已展示校准摘要卡；**未做**真实浏览器 E2E/视觉回归；Canary 弹窗只拉最近 20 条事件、不自动轮询；校准卡仅当前 run（无 suite 选择器/轮询/导出）；`SuiteDetail`/`RunSummary`/`SliceMetrics` 部分前端期望字段不在 DTO 中（适配说明见 §15.3） | 补 Playwright/Cypress E2E 与视觉回归；按需扩展 DTO 与 suite 级校准视图；明确 Canary 弹窗刷新策略 |
 | CI 平台与容器环境变量 | GitHub Actions workflow 可直接用；未内置 Gitee Go/Jenkins 配置；`docker-compose.yml` 已透传常用 `EVAL_*` 与模型覆盖变量到 backend（`EVAL_WORKSPACE_ROOT`/`EVAL_SUITE_DIR`/`EVAL_USER_ID` 等注释占位符需 `-D`/取消注释）；宿主机 MySQL 迁移需手工执行（bundled 自动） | 提供 Gitee Go/Jenkins 示例；考虑统一迁移工具/版本化迁移 |
@@ -1882,7 +1921,7 @@ kappa = (po - pe) / (1 - pe)
 
 当前基线验证（A/B1/B2/C + P2-A + P2-B 完成后，数量以实际运行为准）：
 
-- 后端 `mvn test` **1116 tests / 1 skipped 全绿**（P2 阶段 B 新增 21 个单测；基线 1095 tests / 1 skipped；含下方列出的评测单测与既有测试）；
+- 后端 `mvn test` **1184 tests / 1 skipped 全绿**（上下文压缩新增 68 个单测；此前基线 1116 tests / 1 skipped；含下方列出的评测单测与既有测试）；
 - 前端 `npm run build` 成功（Vite production build，含 Trial 抽屉人工复核 + 运行详情校准摘要卡）；
 - 门禁脚本通过 `EvalGateScriptsTest` 静态契约校验（`eval-gate.sh`/`.ps1` 参数、workflow、deploy 集成、
   `.gitignore`/`.env.example`）与本地 mock/HTTP 验证（含 `WebhookEvalAlertNotifierTest` 的本地 `HttpServer`）；

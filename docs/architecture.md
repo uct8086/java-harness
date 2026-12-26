@@ -3,7 +3,7 @@
 > 本文是项目的**统一架构入口**：一页看清当前框架体系、请求链路、运行时边界、存储、评测与发布治理，并提供到各专题文档的**知识地图**。
 > 基于当前代码（P0/P1/P2 升级后，Git 提交 `96e4a1d`）整理；如与代码细节不一致，以代码与专题文档为准。
 >
-> **快速导航**：[README 快速开始](../README.md) · [配置手册](./configuration.md) · [部署与回滚](./deployment.md) · [可观测性运维](./observability.md) · [评测体系](./evaluation.md) · [项目结构](./project-structure.md) · [面试/演进总结](./总结.md) · [架构图 HTML](../architecture.html)
+> **快速导航**：[README 快速开始](../README.md) · [配置手册](./configuration.md) · [部署与回滚](./deployment.md) · [可观测性运维](./observability.md) · [评测体系](./evaluation.md) · [上下文压缩](./context-compression.md) · [项目结构](./project-structure.md) · [面试/演进总结](./总结.md) · [架构图 HTML](../architecture.html)
 
 ---
 
@@ -67,7 +67,8 @@ browser ──▶ frontend(nginx:8081) ──▶ backend(9081)
 │ 对话理解与 Prompt 组装层                                              │
 │ ConversationUnderstanding：Normalizer/FastPath/LLM Understand/        │
 │ Validator/StateMerger + ConversationState(state_json)                 │
-│ PromptAssembler：基础 Prompt + Skills + Memory + RAG + 最近10条历史   │
+│ ContextCompression：Token 预算触发 + 滚动摘要 + 关键事实校验/降级      │
+│ PromptAssembler：基础 Prompt + Skills + Memory + RAG + 摘要 + 最近K条  │
 └──────────────────────────────┬────────────────────────────────────────┘
                                │
 ┌──────────────────────────────▼────────────────────────────────────────┐
@@ -123,9 +124,12 @@ POST /api/chat/stream (SSE) 或 /api/chat / /api/chat-with-context
      rawQuery → resolvedQuery / retrievalQuery（查询改写、实体/话题继承）
      - 严格 JSON + 校验 + 6000ms 超时 + fail-open PASSTHROUGH
      - 纯指代且无上下文时可短路 pendingClarify（不调模型/工具）
-  4. PromptAssembler 组装系统 Prompt：
-     基础系统提示 + 工具清单 + Skills 路由 + Memory 注入 + RAG 注入 + 最近10条历史
-     各区块独立预算截断，注入安全声明/引用编号/未验证标记
+  4. 上下文压缩 + PromptAssembler 组装系统 Prompt：
+      估算 system prompt/摘要/未归档历史/当前 query token；超阈值且超出最近 K 条时
+      压缩最老一段并写 harness_session_summary（版本+checkpoint，失败回退旧摘要/无摘要）
+      基础系统提示 + 工具清单 + Skills 路由 + Memory 注入 + RAG 注入 + Conversation Summary
+      有摘要时历史为 id > up_to 的最近原始消息；无摘要/关闭/失败保持最近10条
+      各区块独立预算截断，注入安全声明/引用编号/未验证标记
   5. AgentLoopGuard + AgentEngine 进入工具/模型循环：
      - 模型调用（ModelOptionResolver 显式模型、温度、流式 include_usage）
      - 响应无 tool_call → 完成；有 tool_call → 进入工具执行管线
@@ -146,7 +150,7 @@ POST /api/chat/stream (SSE) 或 /api/chat / /api/chat-with-context
   - `max-turns`（默认 50）：单请求最大模型调用轮次；第 N 轮若仍请求工具，工具不执行并确定性停止；同步返回 `success=false` 且保留 partial 与已累计 token；流式先发 `limit` 事件再发带 `limitReached/limitType/limit/error` 的 `done` 并正常完成；
   - `max-tool-calls`（默认 100）：单请求实际执行工具调用总数硬上限（被拒/未执行的调用不计）；
   - `request-max-tokens`（默认 200000）、`request-max-cost`（默认 5.0 CNY）：按请求累计每轮 usage（流式缺失 usage 用估算兜底），超限走同一 limit 语义；CostTracker 每请求只记账一次；
-  - 未消费的 `parallel-tool-execution`、`context-compression/compression-threshold` 已移除，避免“配置看起来生效”的误导（工具当前串行执行，会话摘要压缩未实现）。
+  - 未消费的 `parallel-tool-execution` 已移除（工具当前串行执行）；会话上下文压缩已实现（`uct8086.ai.context-compression.*`，见 §6 与 [context-compression.md](./context-compression.md)）。
 - **模型重试**：`retry-enabled/max-retries/retry-delay-ms` 对模型 API 的 408/429/5xx/超时/连接错误做指数退避（封顶 60s）；同步按轮重试，流式仅在尚未输出任何 chunk 前重试，取消不重试。
 - **取消/停止**：`/api/chat/stream/stop`（幂等，校验会话归属）与前端 AbortController 触发 `ActiveRun` 取消：dispose 上游 Reactor 订阅、流式保存已生成 partial 一次、记录 cancelled trace 与估算成本；同步路径 best-effort interrupt + 检查点丢弃迟到结果。
 - **模型解析**：`ModelOptionResolver` 统一 `requested → uct8086.ai.model → ChatModel 默认 → spring.ai.openai.chat.options.model/SPRING_AI_MODEL`，显式构造 `OpenAiChatOptions`，避免 Spring AI 库默认 `gpt-5-mini` 导致 provider 400。
@@ -232,7 +236,8 @@ ToolRegistry / 用户 MCP callbacks
 
 | 注入内容 | 预算/策略 |
 |---|---|
-| 会话历史 | 最近 `max-history-messages=10` 条（当前轮之后追加；rawQuery 存库审计，模型用 resolvedQuery/retrievalQuery） |
+| 会话历史 | 无摘要/压缩关闭/失败：最近 `max-history-messages=10` 条；有摘要：`Conversation Summary` 区块 + `id > up_to_message_id` 的原始消息（正常保留最近 `keep-recent-messages=8` 条，预算内可包含更多未归档消息）；当前轮在读取历史后才入库 |
+| 上下文压缩 | 触发阈值 `floor((context-window-tokens - reserve-output-tokens) * trigger-ratio)`（默认 64000/2048/0.7）；摘要区块 ≤ `summary-max-chars=3000`；最多 `max-compress-rounds=2` 轮；快速模型 `deepseek-flash`、temperature=0、超时 8000ms、PII 脱敏、关键事实校验（数字/日期/权限必须 100%）；失败不推进 checkpoint、不覆盖旧摘要 |
 | 技能 | `max-index-chars=4000`、`max-skills-in-prompt=12`、`skill_load` 内容截断 12000 |
 | 记忆 | `inject-top-k=8`、`inject-max-chars=3500`：profile summary 永远最前 → relevant → pinned(≤3)；未验证标注/安全声明 |
 | RAG | `inject-top-k=4`、`inject-max-chars=4000`；Wiki 优先（`wiki-max-pages=1`、`wiki-max-chars=2500`）或经典混合检索 |
@@ -241,7 +246,7 @@ ToolRegistry / 用户 MCP callbacks
 | 记忆 Consolidation | transcript ≤10000 字符；existing context ≤60 条/8000 字符/单条 240 字 |
 | 评测草稿 | 最多 10 turns、单 turn 4000、总 12000 |
 
-- **无会话摘要/上下文压缩**（规划在后续版本；相关旧配置已清理）；当前压缩/结构化手段是：对话状态 JSON、长期记忆/档案、Wiki 预编译、Small-to-Big 父块扩展、预算截断。
+- **会话上下文压缩已实现**：原始 `harness_message` 为事实源，`harness_session_summary` 按 `session_id+version` 保存滚动摘要（`up_to_message_id` checkpoint、`summary_json` 固定 schema、`prompt_version` 可回放/A-B），超 token 阈值压缩最老段并保留最近 K 条原始消息；确定性关键事实抽取/校验、PII 脱敏、Redis 会话锁 + DB 唯一键/乐观版本校验、失败/表缺失/超时/非法 JSON/校验失败安全回退；`Conversation Summary` 区块由 `PromptAssembler` 注入，system prompt/权限/安全规则/工具技能描述与结构化 `ConversationState` 不压缩。边界：token 估算为近似、摘要只覆盖已归档段、未做真实长会话基准指标、无前端管理页；详见 [context-compression.md](./context-compression.md)。
 
 ---
 
@@ -266,7 +271,7 @@ ToolRegistry / 用户 MCP callbacks
 - `MemoryProfileService` 合成分散 profile 事实成档案。
 
 **注入优先级**：`MemoryContextBuilder` 始终把 active profile summary 排最前（即使与 query 无关），再 relevant、pinned，硬预算 3500 字符/8 条；带安全声明与未验证标注。
-**当前范围**：记忆固定 `scope_type=user, scope_id=userId`；project/session scope 只预留字段；没有会话摘要压缩；reorganize/history/restore 目前只有 API 无前端 UI。详见 [memory.md](./memory.md)。
+**当前范围**：记忆固定 `scope_type=user, scope_id=userId`；project/session scope 只预留字段；会话滚动摘要压缩见 [context-compression.md](./context-compression.md)；reorganize/history/restore 目前只有 API 无前端 UI。详见 [memory.md](./memory.md)。
 
 ---
 
@@ -298,7 +303,7 @@ ToolRegistry / 用户 MCP callbacks
 ## 10. 会话、持久化与存储设计
 
 **MySQL（真相源/审计）** 核心表：
-- 会话/消息：`harness_session`、`harness_message`（chat 仅持久化 user/assistant；工具调用在 journal/trace/eval evidence）；
+- 会话/消息：`harness_session`、`harness_message`（chat 仅持久化 user/assistant；工具调用在 journal/trace/eval evidence）、`harness_session_summary`（上下文压缩摘要：会话+版本唯一、checkpoint、结构化 JSON/pinned facts、模型/prompt 版本，旧版本保留可回放/重建）；
 - 记忆：`harness_memory`、`harness_memory_history`；
 - 知识：`harness_knowledge_document`、`harness_knowledge_chunk`、`harness_knowledge_wiki`；
 - 技能/MCP/用户：`harness_skill`、`harness_mcp_server`、用户/角色；
@@ -309,11 +314,11 @@ ToolRegistry / 用户 MCP callbacks
 **Redis（缓存/协调）**：
 - 会话缓存（ZSET/meta/messages/state）、登录 Token（opaque token TTL 24h）、成本熔断 `harness:cost:breaker:{userId}`；
 - 记忆 consolidation 锁/水位线 `harness:memory:*`；
-- SubagentRegistry 键、Canary 分布式锁 `harness:eval:canary:lock` 与当前运行态共享、记忆/评测分布式锁等。
+- SubagentRegistry 键、Canary 分布式锁 `harness:eval:canary:lock` 与当前运行态共享、记忆/评测分布式锁、上下文摘要压缩锁 `harness:session:summary:lock:{userId}:{sessionId}`（`RedisLockService`，Redis 不可用降级本地锁）等。
 
 **PostgreSQL + pgvector**：`vector_store`（记忆）与 `knowledge_chunk_vec`（知识）分开；维度 1024（bge-m3）；PgVectorConfig 手动管理独立数据源与 schema（排除 Spring AI 自动配置）；向量仅作召回索引，权限/状态/active 以 MySQL 为准。
 
-**迁移**：项目当前使用手工 SQL 迁移（`docker/mysql/init/init.sql` + `migration_*.sql`，`migrate.sh` 自动检测缺表/缺列），未引入 Flyway；新库执行 `init.sql`，旧库按 [deployment.md](./deployment.md) §6.1 顺序执行（含 `mcp_v1`、`eval_v2/v3/v4/v5/v6`、`tool_invocation_v1` 等）。原因与未来 Flyway baseline 方案见 deployment.md §6.1。
+**迁移**：项目当前使用手工 SQL 迁移（`docker/mysql/init/init.sql` + `migration_*.sql`，`migrate.sh` 自动检测缺表/缺列），未引入 Flyway；新库执行 `init.sql`，旧库按 [deployment.md](./deployment.md) §6.1 顺序执行（含 `mcp_v1`、`eval_v2/v3/v4/v5/v6`、`tool_invocation_v1`、`context_summary_v1` 等）。原因与未来 Flyway baseline 方案见 deployment.md §6.1。
 
 ---
 
@@ -331,8 +336,8 @@ ToolRegistry / 用户 MCP callbacks
 
 ### 11.2 可观测性与成本
 - **Trace**：`TraceFilter` 生成/透传 `X-Trace-Id`；`TraceContextToolCallback` 保证工具线程继承 trace/user/session；`harness_trace_event` 记录全流程 stage + answerPreview/tokens/cost/turns；查询 API `/api/traces/{traceId}`、`/api/traces?sessionId=`。
-- **Metrics**：`ChatMetrics`（请求/错误/耗时/token/tool_calls/turns、rag 等）+ `HarnessObservabilityMetrics`（P1-B：`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`），低基数标签、安全 no-op；`/actuator/prometheus` 暴露（仍受登录保护，未放开匿名访问）。
-- **成本**：`cost_usage` 明细 + SQL SUM；session/total 告警、user 硬限熔断（进入请求时 `assertQuota` → 429 + Redis breaker）；伪会话 `memory-consolidation/memory-merge/memory-profile/rag-rerank/rag-wiki-build/skill-routing`；流式 `stream_options.include_usage`，缺失时 chars/2 估算兜底；无按模型分价、无请求中途成本熔断（P0-1 请求预算已覆盖主 Agent Loop）。
+- **Metrics**：`ChatMetrics`（请求/错误/耗时/token/tool_calls/turns、rag 等）+ `HarnessObservabilityMetrics`（P1-B：`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`、`uct8086.context.compression/duration/summary_tokens`），低基数标签、安全 no-op；`/actuator/prometheus` 暴露（仍受登录保护，未放开匿名访问）。
+- **成本**：`cost_usage` 明细 + SQL SUM；session/total 告警、user 硬限熔断（进入请求时 `assertQuota` → 429 + Redis breaker）；伪会话 `memory-consolidation/memory-merge/memory-profile/rag-rerank/rag-wiki-build/skill-routing/context-compression`；流式 `stream_options.include_usage`，缺失时 chars/2 估算兜底；无按模型分价、无请求中途成本熔断（P0-1 请求预算已覆盖主 Agent Loop）。
 - 指标清单/PromQL/MySQL SQL 报表见 [observability.md](./observability.md)；无生产历史指标数据（不编造）。
 
 ### 11.3 发布与运维
@@ -351,7 +356,7 @@ ToolRegistry / 用户 MCP callbacks
 | 分布式/HA | Redis 用于 Registry/锁/Canary/运行态，Redis 不可用时降级单实例内存；跨实例 task_stop 为协作式（在途模型/工具调用完成后检查点才终止）；Agent 执行/部分调度仍非全异步 HA；无 K8s/分布式部署锁 |
 | 多租户与记忆 scope | 全链路 userId 隔离 + RAG shared/private + 评测 mofete allowlist；无组织 tenantId/通用 RBAC；记忆固定 user scope（session/project 预留未实现）；`mofete` 作为受信评测用户可跨用户按 session/trace 回灌（有审计日志、不打印原文） |
 | 评测 | 不支持业务写库副作用/完整 DB 重置/容器级隔离/写库断言；遗留 Outcome 字段 unsupported；Judge 人工复核单人覆盖无历史/多评委/仲裁，κ 无置信区间、小样本不稳定；A/B 无额外显著性检验；无前端实验页/独立 suite 校准页；无自动归因“召回正确答错”工具；无真实浏览器 E2E |
-| 记忆/RAG | 无会话摘要/上下文压缩；无跨文档语义冲突仲裁/全局版本冲突表；reorganize/history/restore 无前端 UI；语义合并不确定时保守（可能保留少量相似条目）；profile 默认 `category=profile`，其他类别不自动进档案 |
+| 记忆/RAG/上下文压缩 | 会话压缩已实现滚动摘要/版本 checkpoint/关键事实校验/脱敏/降级（边界：token 估算为近似、摘要只覆盖已归档段、最近 K 条不压缩、未做真实长会话基准指标与前端管理页、摘要 LLM 成本计入用户累计成本）；无跨文档语义冲突仲裁/全局版本冲突表；reorganize/history/restore 无前端 UI；语义合并不确定时保守（可能保留少量相似条目）；profile 默认 `category=profile`，其他类别不自动进档案 |
 | Secret/迁移 | 支持 `*_FILE`，无 Vault/KMS；未引入 Flyway（手工迁移 + 顺序/规范文档，未来需 baseline 演练） |
 | 发布 | 自动回滚仅镜像级，不包含 DB 数据/迁移/数据卷回滚；无蓝绿/K8s/发布审批工作流（仅可选 flag 门禁）；无生产延迟/成本/成功率历史指标报表（已提供指标与 SQL 采集基础） |
 
@@ -361,7 +366,8 @@ ToolRegistry / 用户 MCP callbacks
 
 | 阶段 | 主题 | 关键落地 | 文档 |
 |---|---|---|---|
-| **P0-1** | Agent Loop 可控性 | `max-turns` 硬停、`max-tool-calls=100`、`request-max-tokens=200000` / `request-max-cost=5.0 CNY`、模型 API 重试退避、`READ_ONLY` 服务端闭环、移除未消费 parallel/context-compression 配置 | [configuration.md](./configuration.md) |
+| **P0-1** | Agent Loop 可控性 | `max-turns` 硬停、`max-tool-calls=100`、`request-max-tokens=200000` / `request-max-cost=5.0 CNY`、模型 API 重试退避、`READ_ONLY` 服务端闭环、移除未消费 parallel 配置 | [configuration.md](./configuration.md) |
+| **上下文压缩** | 长对话上下文治理 | `harness_session_summary`（版本/checkpoint/结构化 JSON）、Token 预算触发 + 保留最近 K 条、确定性关键事实抽取/校验、PII 脱敏、快速模型显式调用 + 超时 + CostTracker 伪会话、Redis 锁 + DB 唯一键/乐观版本、失败 fallback、`Conversation Summary` 注入、摘要 API（GET/历史/rebuild）、trace/metrics/日志、长对话评测套件 | [context-compression.md](./context-compression.md) |
 | **P0-2A** | 沙箱 + 审批 | Bash process/docker 可插拔沙箱、WorkspacePathGuard 路径边界、DEFAULT 写操作交互审批（SSE + API + 前端弹窗/超时/取消） | [configuration.md](./configuration.md) · [web-frontend.md](./web-frontend.md) |
 | **P0-2B** | 工具韧性 | `ToolErrorType` + 只读工具安全重试、`harness_tool_invocation` 幂等 journal、FileWrite 原子写、内置工具严格 JSON Schema + 业务校验 | [configuration.md](./configuration.md) · [deployment.md](./deployment.md) |
 | **P1-A** | 分布式状态与恢复 | SubagentRegistry Redis/内存双实现 + 深度限制、Canary 分布式锁 + 超时取消、僵死 RUNNING 清理、死代码清理 | [configuration.md](./configuration.md) · [evaluation.md](./evaluation.md) |
@@ -382,6 +388,7 @@ ToolRegistry / 用户 MCP callbacks
 | 部署拓扑、迁移顺序、Secret、发布审批/自动回滚 | [deployment.md](./deployment.md) |
 | 指标清单、PromQL、MySQL 报表、Trace 排查 | [observability.md](./observability.md) |
 | 对话理解/查询改写/state/fail-open | [conversation.md](./conversation.md) |
+| 上下文压缩/滚动摘要/checkpoint/关键事实校验/摘要 API | [context-compression.md](./context-compression.md) |
 | 长期记忆/consolidation/语义去重/档案/reorganize | [memory.md](./memory.md) |
 | 知识库分块/混合检索/RRF/Rerank/引用/Wiki | [rag.md](./rag.md) |
 | Skills 注册/路由/重排/注入 | [skills.md](./skills.md) |
