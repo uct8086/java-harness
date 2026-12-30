@@ -356,7 +356,9 @@ trace 与 golden 评测见
 ## 会话上下文压缩（Context Compression / Rolling Summary）
 
 原始 `harness_message` 仍是事实源；摘要存 `harness_session_summary`（旧版本保留可回放/重建）。
-完整设计、schema、校验/降级、API 与评测见 [context-compression.md](./context-compression.md)。
+摘要前有确定性的工具结果前置层（`role=TOOL` 较早结果清理/折叠，预留最近 K/当前 query/system/state，
+原始消息不改；低于阈值不改写历史；异常 fail-open）。完整设计（含五层治理对照）、schema、校验/降级、API
+与评测见 [context-compression.md](./context-compression.md)。
 
 **触发公式（确定性近似 TokenEstimator）**：
 
@@ -369,6 +371,9 @@ estimatedContextTokens =
 ```
 
 CJK 约 1.5 字符/token，其他字符约 4 字符/token；每条消息 +4 token 角色开销。
+前置层触发：`preLayerTriggerTokens = floor(triggerTokens * pre-layer-trigger-ratio)`，比较确定性历史 token
+（旧摘要 + 未归档消息，不含当前 query/system/RAG/记忆），超过时批量清理/折叠较早工具结果；随后再按上方公式
+（以前置层后消息重新估算）决定是否触发摘要 LLM。
 当 `estimatedContextTokens > triggerTokens` 且存在超出最近 `keep-recent-messages` 条的未归档旧消息时，
 获取 session 锁并压缩最老一段（最多 `max-compress-rounds` 轮），每段至少 `min-archive-messages` 条、
 送摘要 LLM 的总字符受 `max-input-chars` 限制；保留最近 K 条原始消息不归档。摘要只覆盖已归档段，
@@ -400,6 +405,13 @@ system prompt/权限/安全规则/工具技能描述与结构化 `ConversationSt
 | `uct8086.ai.context-compression.llm-max-retries` | `0` | 摘要 LLM/校验失败重试次数（0=直接回退） |
 | `uct8086.ai.context-compression.cost-session` | `context-compression` | CostTracker 伪会话名（计入 `cost_usage`，不占主 Agent Loop 单请求预算） |
 | `uct8086.ai.context-compression.prompt-version` | `v1` | Prompt 版本（写入摘要行/trace，便于 A/B 与回放） |
+| `uct8086.ai.context-compression.pre-layer-enabled` | `true` | 工具结果前置层开关；false 恢复原摘要/legacy 行为（`${CONTEXT_COMPRESSION_PRE_LAYER_ENABLED:true}`） |
+| `uct8086.ai.context-compression.pre-layer-trigger-ratio` | `0.8` | 前置层触发比例（相对 `triggerTokens()`，`0 < r <= 1`，非法按 0.8；`${CONTEXT_COMPRESSION_PRE_LAYER_TRIGGER_RATIO:0.8}`） |
+| `uct8086.ai.context-compression.pre-layer-min-tool-chars` | `400` | 可处理工具结果最小字符数（过小保持原样） |
+| `uct8086.ai.context-compression.pre-layer-fold-max-chars` | `1200` | 折叠/截断后大工具结果最大字符数（含 head/tail/关键事实/指针） |
+| `uct8086.ai.context-compression.pre-layer-clear-window-messages` | `8` | 可归档区最新 N 条消息内工具结果只折叠；更早工具结果替换为清理占位 |
+| `uct8086.ai.context-compression.pre-layer-max-preserved-facts` | `8` | 占位/折叠中最多嵌入的确定性关键事实数 |
+| `uct8086.ai.context-compression.pre-layer-placeholder-max-chars` | `600` | 清理占位最大字符数（回查指针优先） |
 
 摘要关键事实校验失败/超时/非法 JSON/schema 超限/锁争用/版本冲突/表缺失/DB 异常一律不推进 checkpoint、
 不覆盖旧摘要；聊天回退旧摘要或无摘要时的既有历史窗口。API：`GET /api/sessions/{id}/summary`、
@@ -767,6 +779,9 @@ Docker Compose 默认直连宿主机 MySQL（`host.docker.internal:3306`，可�
 | `CONTEXT_COMPRESSION_REDACT_ENABLED` / `CONTEXT_COMPRESSION_KEY_FACT_VALIDATION_ENABLED` / `CONTEXT_COMPRESSION_KEY_FACT_VALIDATION_RATIO` / `CONTEXT_COMPRESSION_MAX_KEY_FACTS` | `true` / `true` / `1.0` / `40` | 脱敏 / 关键事实校验 / 保留比例 / 关键事实数量上限 |
 | `CONTEXT_COMPRESSION_LOCK_SECONDS` / `CONTEXT_COMPRESSION_MAX_PINNED_FACTS` / `CONTEXT_COMPRESSION_MAX_SUMMARY_ITEMS` / `CONTEXT_COMPRESSION_MAX_SUMMARY_ITEM_CHARS` | `30` / `20` / `20` / `400` | 锁 TTL / pinned 上限 / 摘要列表项与单项字符上限 |
 | `CONTEXT_COMPRESSION_HISTORY_SCAN_MAX_MESSAGES` / `CONTEXT_COMPRESSION_LLM_MAX_RETRIES` / `CONTEXT_COMPRESSION_PROMPT_VERSION` | `500` / `0` / `v1` | 历史扫描上限 / 失败重试次数 / Prompt 版本（A/B/回放） |
+| `CONTEXT_COMPRESSION_PRE_LAYER_ENABLED` / `CONTEXT_COMPRESSION_PRE_LAYER_TRIGGER_RATIO` | `true` / `0.8` | 前置层开关 / 触发比例（**只比较确定性历史 token**） |
+| `CONTEXT_COMPRESSION_PRE_LAYER_MIN_TOOL_CHARS` / `CONTEXT_COMPRESSION_PRE_LAYER_FOLD_MAX_CHARS` / `CONTEXT_COMPRESSION_PRE_LAYER_PLACEHOLDER_MAX_CHARS` | `400` / `1200` / `600` | 前置层最小工具字符数 / 折叠后上限 / 清理占位上限 |
+| `CONTEXT_COMPRESSION_PRE_LAYER_CLEAR_WINDOW_MESSAGES` / `CONTEXT_COMPRESSION_PRE_LAYER_MAX_PRESERVED_FACTS` | `8` / `8` | 近期区消息数 / 占位保留关键事实上限 |
 
 ### 评测 / Canary
 

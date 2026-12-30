@@ -63,6 +63,11 @@ public class HarnessObservabilityMetrics {
     static final String CONTEXT_COMPRESSION_DURATION = "uct8086.context.compression.duration";
     static final String CONTEXT_COMPRESSION_SUMMARY_TOKENS =
             "uct8086.context.compression.summary_tokens";
+    static final String CONTEXT_PREPROCESS = "uct8086.context.preprocess";
+    static final String CONTEXT_PREPROCESS_DURATION = "uct8086.context.preprocess.duration";
+    static final String CONTEXT_PREPROCESS_MESSAGES = "uct8086.context.preprocess.messages";
+    static final String CONTEXT_PREPROCESS_SAVED_TOKENS =
+            "uct8086.context.preprocess.saved_tokens";
 
     private static final int MAX_TAG_CHARS = 64;
 
@@ -339,6 +344,60 @@ public class HarnessObservabilityMetrics {
             }
         } catch (Exception ignored) {
             // metrics must never break chat/compression
+        }
+    }
+
+    /**
+     * Record one tool-result pre-layer evaluation (before summary compression).
+     *
+     * @param outcome       preprocessed|noop|skipped|failed
+     * @param clearedCount  older tool results replaced by short placeholders
+     * @param foldedCount   large tool results folded/truncated
+     * @param savedTokens   estimated tokens saved by the pre-layer
+     * @param durationMs    wall time in milliseconds
+     */
+    public void recordContextPreprocess(String outcome, int clearedCount, int foldedCount,
+                                        long savedTokens, long durationMs) {
+        try {
+            if (registry == null) {
+                return;
+            }
+            String safeOutcome = oneOf(outcome, "unknown",
+                    "preprocessed", "noop", "skipped", "failed");
+            long safeDuration = Math.max(0L, durationMs);
+            Counter.builder(CONTEXT_PREPROCESS)
+                    .description("Tool-result context pre-layer outcomes (before summary)")
+                    .tag("outcome", safeOutcome)
+                    .register(registry)
+                    .increment();
+            Timer.builder(CONTEXT_PREPROCESS_DURATION)
+                    .description("Tool-result context pre-layer wall time")
+                    .tag("outcome", safeOutcome)
+                    .register(registry)
+                    .record(safeDuration, TimeUnit.MILLISECONDS);
+            if (clearedCount > 0) {
+                Counter.builder(CONTEXT_PREPROCESS_MESSAGES)
+                        .description("Tool-result messages transformed by the context pre-layer")
+                        .tag("action", "cleared")
+                        .register(registry)
+                        .increment(clearedCount);
+            }
+            if (foldedCount > 0) {
+                Counter.builder(CONTEXT_PREPROCESS_MESSAGES)
+                        .description("Tool-result messages transformed by the context pre-layer")
+                        .tag("action", "folded")
+                        .register(registry)
+                        .increment(foldedCount);
+            }
+            if (savedTokens > 0) {
+                Counter.builder(CONTEXT_PREPROCESS_SAVED_TOKENS)
+                        .description("Estimated tokens saved by the tool-result context pre-layer")
+                        .tag("outcome", safeOutcome)
+                        .register(registry)
+                        .increment(savedTokens);
+            }
+        } catch (Exception ignored) {
+            // metrics must never break chat/preprocessing
         }
     }
 

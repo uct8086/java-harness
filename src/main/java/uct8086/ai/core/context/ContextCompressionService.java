@@ -46,9 +46,10 @@ import uct8086.ai.persistence.MessageEntity;
 import uct8086.ai.persistence.MessageMapper;
 
 /**
- * Session context compression: token-budget detection, rolling incremental summary
- * creation, deterministic key-fact extraction/validation, PII redaction, versioned
- * persistence, and layered history assembly.
+ * Session context compression: deterministic lossless/low-loss tool-result pre-layer,
+ * token-budget detection, rolling incremental summary creation, deterministic key-fact
+ * extraction/validation, PII redaction, versioned persistence, and layered history
+ * assembly.
  *
  * <p>Raw {@code harness_message} rows are always the source of truth; summaries live in
  * {@code harness_session_summary} as versioned rebuildable views with a checkpoint
@@ -229,15 +230,23 @@ public class ContextCompressionService {
         SessionSummary effective = lookup.summary();
         ConversationState state = loadStateSafe(userId, sessionId);
         long trigger = cfg.triggerTokens();
+        int keep = effectiveKeepRecent(cfg);
+
+        // Lossless/low-loss pre-layer before summary compression: threshold-gated
+        // (deterministic history-only estimate), batch over earlier tool results,
+        // fail-open to the raw messages on any error.
+        PreLayerOutcome preLayer = applyPreLayer(userId, sessionId, messages, effective, cfg, keep);
+        List<MessageEntity> effectiveMessages = preLayer.messages();
+        Map<String, Object> preAttrs = preLayer.traceAttrs();
+
         long estimated = estimateContext(systemPrompt, query, effective,
-                messagesAfter(messages, checkpoint(effective)));
+                messagesAfter(effectiveMessages, checkpoint(effective)));
         String outcome = "skipped";
         String reason = "below_threshold";
         boolean attemptRecorded = false;
-        int keep = effectiveKeepRecent(cfg);
 
         if (estimated > trigger) {
-            List<MessageEntity> unarchived = messagesAfter(messages, checkpoint(effective));
+            List<MessageEntity> unarchived = messagesAfter(effectiveMessages, checkpoint(effective));
             if (unarchived.size() <= keep) {
                 outcome = "skipped";
                 reason = "no_archivable_messages";
@@ -255,7 +264,7 @@ public class ContextCompressionService {
                         boolean anyAttempt = false;
                         for (int round = 0; round < maxRounds; round++) {
                             List<MessageEntity> currentUnarchived =
-                                    messagesAfter(messages, checkpoint(effective));
+                                    messagesAfter(effectiveMessages, checkpoint(effective));
                             long currentEstimate = estimateContext(systemPrompt, query, effective,
                                     currentUnarchived);
                             if (currentEstimate <= trigger) {
@@ -277,7 +286,8 @@ public class ContextCompressionService {
                             }
                             List<MessageEntity> segment = selectSegment(candidates, cfg);
                             CompressAttempt attempt = compressAndPersist(userId, sessionId, segment,
-                                    effective, effective, state, cfg, false);
+                                    effective, effective, state, cfg, false,
+                                    preAttrs.isEmpty() ? null : preAttrs);
                             anyAttempt = true;
                             attemptRecorded = true;
                             if (attempt.saved()) {
@@ -305,14 +315,20 @@ public class ContextCompressionService {
 
         if (!attemptRecorded && !"compressed".equals(outcome)) {
             long checkpoint = checkpoint(effective);
+            Map<String, Object> extra = new LinkedHashMap<>();
+            extra.put("estimatedTokens", estimated);
+            extra.put("triggerTokens", trigger);
+            if (!preAttrs.isEmpty()) {
+                extra.putAll(preAttrs);
+            }
             recordOutcome(userId, sessionId,
                     effective != null ? effective.version() : 0, checkpoint,
                     outcome, reason, null, checkpoint, checkpoint, 0, 0, null, begin, cfg,
-                    Map.of("estimatedTokens", estimated, "triggerTokens", trigger));
+                    extra);
         }
 
         if (effective != null) {
-            List<MessageEntity> rawAfter = messagesAfter(messages, effective.upToMessageId());
+            List<MessageEntity> rawAfter = messagesAfter(effectiveMessages, effective.upToMessageId());
             List<MessageEntity> selected;
             if (rawAfter.size() <= keep) {
                 selected = rawAfter;
@@ -324,6 +340,20 @@ public class ContextCompressionService {
             }
             List<AgentMessage> history = selected.stream().map(this::toAgentMessage).toList();
             return new PreparedContext(history, effective, outcome);
+        }
+        if (preLayer.stats().changed()) {
+            // No summary yet: deliver the pre-layer transformed legacy window so the
+            // caller does not fall back to the raw last-N window (and keep the
+            // below-threshold / failure behavior unchanged when nothing changed).
+            List<MessageEntity> legacyWindow = legacyWindow(effectiveMessages,
+                    properties.getMaxHistoryMessages());
+            List<MessageEntity> rawLegacy = legacyWindow(messages,
+                    properties.getMaxHistoryMessages());
+            if (sameMessageContents(rawLegacy, legacyWindow)) {
+                return new PreparedContext(null, null, outcome);
+            }
+            List<AgentMessage> history = legacyWindow.stream().map(this::toAgentMessage).toList();
+            return new PreparedContext(history, null, outcome);
         }
         return new PreparedContext(null, null, outcome);
     }
@@ -380,7 +410,7 @@ public class ContextCompressionService {
         }
         try {
             CompressAttempt attempt = compressAndPersist(userId, sessionId, segment, null, latest,
-                    state, cfg, true);
+                    state, cfg, true, null);
             if (!attempt.saved()) {
                 throw new ContextCompressionException("重建摘要失败: " + attempt.reason());
             }
@@ -398,9 +428,19 @@ public class ContextCompressionService {
                                                SessionSummary expectedLatest,
                                                ConversationState state,
                                                HarnessProperties.ContextCompression cfg,
-                                               boolean rebuild) {
+                                               boolean rebuild,
+                                               Map<String, Object> preExtra) {
         long begin = System.currentTimeMillis();
-        Map<String, Object> extra = rebuild ? Map.of("trigger", "rebuild") : null;
+        Map<String, Object> extra = new LinkedHashMap<>();
+        if (rebuild) {
+            extra.put("trigger", "rebuild");
+        }
+        if (preExtra != null) {
+            extra.putAll(preExtra);
+        }
+        if (extra.isEmpty()) {
+            extra = null;
+        }
         int prevVersion = expectedLatest != null ? expectedLatest.version() : 0;
         long prevUpTo = expectedLatest != null ? expectedLatest.upToMessageId() : 0L;
         long fromMessageId = segment.get(0).getId() == null ? 0L : segment.get(0).getId();
@@ -837,6 +877,204 @@ public class ContextCompressionService {
                 .toList();
     }
 
+    private static List<MessageEntity> legacyWindow(List<MessageEntity> messages, int maxHistoryMessages) {
+        if (messages == null || messages.isEmpty()) {
+            return List.of();
+        }
+        List<MessageEntity> ordered = messages.stream()
+                .filter(m -> m != null && m.getId() != null)
+                .sorted(Comparator.comparing(MessageEntity::getId))
+                .toList();
+        int max = Math.max(0, maxHistoryMessages);
+        if (max == 0 || ordered.isEmpty()) {
+            return List.of();
+        }
+        return ordered.size() > max
+                ? ordered.subList(ordered.size() - max, ordered.size())
+                : ordered;
+    }
+
+    private static boolean sameMessageContents(List<MessageEntity> left,
+                                               List<MessageEntity> right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (int i = 0; i < left.size(); i++) {
+            MessageEntity a = left.get(i);
+            MessageEntity b = right.get(i);
+            String ac = a == null ? null : a.getContent();
+            String bc = b == null ? null : b.getContent();
+            if (!java.util.Objects.equals(ac, bc)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ========== Lossless/low-loss pre-layer ==========
+
+    private PreLayerOutcome applyPreLayer(Long userId, String sessionId,
+                                          List<MessageEntity> messages,
+                                          SessionSummary summary,
+                                          HarnessProperties.ContextCompression cfg,
+                                          int keep) {
+        if (!cfg.isPreLayerEnabled()) {
+            return new PreLayerOutcome(messages, PreprocessStats.disabled(), Map.of());
+        }
+        long begin = System.currentTimeMillis();
+        long preTrigger = cfg.preLayerTriggerTokens();
+        List<MessageEntity> candidate;
+        long summaryTokens;
+        long messageTokens;
+        try {
+            candidate = messagesAfter(messages, checkpoint(summary));
+            summaryTokens = summary == null ? 0L
+                    : Math.max(0L, summary.tokenCount() > 0
+                    ? summary.tokenCount() : TokenEstimator.estimate(summary.summaryText()));
+            messageTokens = 0L;
+            for (MessageEntity m : candidate) {
+                messageTokens += ContextToolResultPreprocessor.estimateMessageTokens(m);
+            }
+        } catch (Exception e) {
+            return handlePreLayerFailure(userId, sessionId, messages, preTrigger,
+                    "estimate_error", begin, e, 0L);
+        }
+        long historyTokens = summaryTokens + messageTokens;
+        if (candidate.isEmpty() || historyTokens <= preTrigger) {
+            PreprocessStats stats = new PreprocessStats(false, "skipped", "below_threshold",
+                    0, 0, 0, 0, messageTokens, messageTokens, 0L);
+            long duration = Math.max(0L, System.currentTimeMillis() - begin);
+            Map<String, Object> attrs = preLayerTraceAttrs(stats, preTrigger, duration);
+            recordPreprocessMetric("skipped", 0, 0, 0L, duration);
+            return new PreLayerOutcome(messages, stats, attrs);
+        }
+        try {
+            ContextToolResultPreprocessor.Result result =
+                    ContextToolResultPreprocessor.preprocess(messages, candidate, keep, cfg);
+            long duration = Math.max(0L, System.currentTimeMillis() - begin);
+            boolean changed = result.changed();
+            PreprocessStats stats = new PreprocessStats(true,
+                    changed ? "preprocessed" : "noop",
+                    changed ? null : "no_tool_results_changed",
+                    result.clearedCount(), result.foldedCount(), result.keptToolCount(),
+                    result.eligibleToolCount(), result.beforeTokens(), result.afterTokens(),
+                    result.savedTokens());
+            Map<String, Object> attrs = preLayerTraceAttrs(stats, preTrigger, duration);
+            recordPreprocessTrace(userId, sessionId, stats, preTrigger, duration);
+            recordPreprocessMetric(stats.outcome(), stats.clearedCount(), stats.foldedCount(),
+                    stats.savedTokens(), duration);
+            logPreprocess(userId, sessionId, stats, duration);
+            return new PreLayerOutcome(changed ? result.messages() : messages, stats, attrs);
+        } catch (Exception e) {
+            return handlePreLayerFailure(userId, sessionId, messages, preTrigger,
+                    "preprocess_error", begin, e, messageTokens);
+        }
+    }
+
+    private PreLayerOutcome handlePreLayerFailure(Long userId, String sessionId,
+                                                  List<MessageEntity> messages,
+                                                  long preTrigger, String reason,
+                                                  long begin, Exception e, long messageTokens) {
+        long duration = Math.max(0L, System.currentTimeMillis() - begin);
+        PreprocessStats stats = new PreprocessStats(true, "failed", reason,
+                0, 0, 0, 0, messageTokens, messageTokens, 0L);
+        Map<String, Object> attrs = preLayerTraceAttrs(stats, preTrigger, duration);
+        log.warn("[CONTEXT-PREPROCESS] failed userId={} sessionId={} reason={} error={}; "
+                        + "fail-open to raw history",
+                userId, sessionId, reason, e == null ? "unknown" : e.getClass().getSimpleName());
+        recordPreprocessTrace(userId, sessionId, stats, preTrigger, duration);
+        recordPreprocessMetric("failed", 0, 0, 0L, duration);
+        return new PreLayerOutcome(messages, stats, attrs);
+    }
+
+    private static Map<String, Object> preLayerTraceAttrs(PreprocessStats stats,
+                                                          long triggerTokens, long duration) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        attrs.put("preLayerTriggered", stats.triggered());
+        attrs.put("preLayerOutcome", stats.outcome());
+        if (stats.reason() != null) {
+            attrs.put("preLayerReason", stats.reason());
+        }
+        attrs.put("preLayerCleared", stats.clearedCount());
+        attrs.put("preLayerFolded", stats.foldedCount());
+        attrs.put("preLayerKeptTools", stats.keptToolCount());
+        attrs.put("preLayerEligibleTools", stats.eligibleToolCount());
+        attrs.put("preLayerBeforeTokens", stats.beforeTokens());
+        attrs.put("preLayerAfterTokens", stats.afterTokens());
+        attrs.put("preLayerSavedTokens", stats.savedTokens());
+        attrs.put("preLayerTriggerTokens", triggerTokens);
+        attrs.put("preLayerDurationMs", duration);
+        return attrs;
+    }
+
+    private static Map<String, Object> preprocessEventAttrs(PreprocessStats stats,
+                                                            long triggerTokens, long duration) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        attrs.put("outcome", stats.outcome());
+        if (stats.reason() != null) {
+            attrs.put("reason", stats.reason());
+        }
+        attrs.put("triggered", stats.triggered());
+        attrs.put("triggerTokens", triggerTokens);
+        attrs.put("clearedCount", stats.clearedCount());
+        attrs.put("foldedCount", stats.foldedCount());
+        attrs.put("keptToolCount", stats.keptToolCount());
+        attrs.put("eligibleToolCount", stats.eligibleToolCount());
+        attrs.put("beforeTokens", stats.beforeTokens());
+        attrs.put("afterTokens", stats.afterTokens());
+        attrs.put("savedTokens", stats.savedTokens());
+        attrs.put("durationMs", duration);
+        return attrs;
+    }
+
+    private void recordPreprocessTrace(Long userId, String sessionId, PreprocessStats stats,
+                                       long triggerTokens, long duration) {
+        if (traceRecorder == null) {
+            return;
+        }
+        String status = switch (stats.outcome() == null ? "failed" : stats.outcome()) {
+            case "preprocessed" -> "ok";
+            case "skipped", "noop" -> "skipped";
+            default -> "error";
+        };
+        try {
+            traceRecorder.record(TRACE_STAGE, "session.preprocess", status, duration,
+                    preprocessEventAttrs(stats, triggerTokens, duration));
+        } catch (Exception ignored) {
+            // trace must never break chat/preprocessing
+        }
+    }
+
+    private void recordPreprocessMetric(String outcome, int clearedCount, int foldedCount,
+                                        long savedTokens, long durationMs) {
+        if (metrics == null) {
+            return;
+        }
+        try {
+            metrics.recordContextPreprocess(outcome, clearedCount, foldedCount,
+                    savedTokens, durationMs);
+        } catch (Exception ignored) {
+            // metrics must never break chat/preprocessing
+        }
+    }
+
+    private void logPreprocess(Long userId, String sessionId, PreprocessStats stats,
+                               long duration) {
+        if (stats.changed()) {
+            log.info("[CONTEXT-PREPROCESS] userId={} sessionId={} outcome={} cleared={} "
+                            + "folded={} keptTools={} eligibleTools={} beforeTokens={} "
+                            + "afterTokens={} savedTokens={} durationMs={}",
+                    userId, sessionId, stats.outcome(), stats.clearedCount(),
+                    stats.foldedCount(), stats.keptToolCount(), stats.eligibleToolCount(),
+                    stats.beforeTokens(), stats.afterTokens(), stats.savedTokens(), duration);
+        } else {
+            log.debug("[CONTEXT-PREPROCESS] userId={} sessionId={} outcome={} reason={} "
+                            + "eligibleTools={} durationMs={}",
+                    userId, sessionId, stats.outcome(), stats.reason(),
+                    stats.eligibleToolCount(), duration);
+        }
+    }
+
     private static long checkpoint(SessionSummary summary) {
         return summary == null ? 0L : summary.upToMessageId();
     }
@@ -1041,8 +1279,10 @@ public class ContextCompressionService {
     /**
      * Result of preparing history for one turn.
      *
-     * @param history  raw messages after the summary checkpoint when {@code summary != null};
-     *                 {@code null} means "use the legacy max-history-messages window"
+     * @param history  raw/preprocessed messages after the summary checkpoint when
+     *                 {@code summary != null}; when {@code summary == null} it may carry
+     *                 the pre-layer transformed legacy window; {@code null} means
+     *                 "use the legacy max-history-messages window unchanged"
      * @param summary  latest summary to inject/use, or {@code null} for legacy assembly
      * @param outcome  compression decision/outcome for trace/debugging
      */
@@ -1080,6 +1320,24 @@ public class ContextCompressionService {
 
     private record LockState(String key, String token, RedisLockService.LockHandle redisHandle,
                              long expiresAt) {
+    }
+
+    private record PreprocessStats(boolean triggered, String outcome, String reason,
+                                   int clearedCount, int foldedCount, int keptToolCount,
+                                   int eligibleToolCount, long beforeTokens, long afterTokens,
+                                   long savedTokens) {
+        static PreprocessStats disabled() {
+            return new PreprocessStats(false, "disabled", "pre_layer_disabled",
+                    0, 0, 0, 0, 0L, 0L, 0L);
+        }
+
+        boolean changed() {
+            return clearedCount > 0 || foldedCount > 0;
+        }
+    }
+
+    private record PreLayerOutcome(List<MessageEntity> messages, PreprocessStats stats,
+                                   Map<String, Object> traceAttrs) {
     }
 
     private static final class LocalLock {

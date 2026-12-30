@@ -110,6 +110,7 @@ class HarnessObservabilityMetricsTest {
         nullMetrics.recordCanaryRun("passed");
         nullMetrics.recordStaleCleanup(3, false);
         nullMetrics.recordContextCompression("compressed", "deepseek-flash", 25, 120);
+        nullMetrics.recordContextPreprocess("preprocessed", 2, 1, 150, 5);
 
         @SuppressWarnings("unchecked")
         ObjectProvider<io.micrometer.core.instrument.MeterRegistry> provider = mock(ObjectProvider.class);
@@ -388,6 +389,38 @@ class HarnessObservabilityMetricsTest {
                 .tag("outcome", "compressed").counter().count()).isEqualTo(400.0);
         assertThat(registry.find("uct8086.context.compression.summary_tokens")
                 .tag("outcome", "skipped").counter()).isNull();
+    }
+
+    @Test
+    void contextPreprocessRecordsOutcomeActionsSavedTokensAndDuration() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        HarnessObservabilityMetrics metrics = new HarnessObservabilityMetrics(registry);
+
+        metrics.recordContextPreprocess("preprocessed", 2, 1, 150, 40);
+        metrics.recordContextPreprocess("skipped", 0, 0, 0, 2);
+        metrics.recordContextPreprocess("noop", 0, 0, 0, 1);
+        metrics.recordContextPreprocess("unknown-outcome", 0, 0, 0, 1);
+
+        assertThat(counter(registry, "uct8086.context.preprocess",
+                "outcome", "preprocessed")).isEqualTo(1.0);
+        assertThat(counter(registry, "uct8086.context.preprocess",
+                "outcome", "skipped")).isEqualTo(1.0);
+        assertThat(counter(registry, "uct8086.context.preprocess",
+                "outcome", "noop")).isEqualTo(1.0);
+        assertThat(counter(registry, "uct8086.context.preprocess",
+                "outcome", "unknown")).isEqualTo(1.0);
+        assertThat(counter(registry, "uct8086.context.preprocess.messages",
+                "action", "cleared")).isEqualTo(2.0);
+        assertThat(counter(registry, "uct8086.context.preprocess.messages",
+                "action", "folded")).isEqualTo(1.0);
+        assertThat(counter(registry, "uct8086.context.preprocess.saved_tokens",
+                "outcome", "preprocessed")).isEqualTo(150.0);
+        Timer timer = registry.get("uct8086.context.preprocess.duration")
+                .tag("outcome", "preprocessed").timer();
+        assertThat(timer).isNotNull();
+        assertThat(timer.count()).isEqualTo(1L);
+        assertThat(timer.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS))
+                .isEqualTo(40.0);
     }
 
     private static double counter(SimpleMeterRegistry registry, String name, String... tags) {

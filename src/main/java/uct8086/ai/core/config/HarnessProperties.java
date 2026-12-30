@@ -895,6 +895,39 @@ public class HarnessProperties {
         /** Prompt version recorded on summary rows/trace for A/B experiments. */
         private String promptVersion = "v1";
 
+        // ========== Lossless/low-loss pre-layer (before summary fallback) ==========
+
+        /** Master switch for the deterministic tool-result pre-layer that runs before
+         *  rolling-summary compression. When false, existing compression/legacy
+         *  behavior is unchanged. */
+        private boolean preLayerEnabled = true;
+
+        /** Pre-layer trigger ratio relative to {@link #triggerTokens()} (0 &lt; r &lt;= 1;
+         *  invalid values fall back to 0.8). The pre-layer checks a deterministic
+         *  history-only token estimate (summary + uncompressed raw messages, excluding
+         *  the current query and dynamic system/RAG/memory prefix) so a varying query
+         *  cannot re-enable/disable rewriting every turn. */
+        private double preLayerTriggerRatio = 0.8;
+
+        /** Minimum tool-result content length (characters) eligible for pre-layer
+         *  clearing/folding. Smaller tool results are left untouched. */
+        private int preLayerMinToolChars = 400;
+
+        /** Max characters kept when a large tool result is folded/truncated (head +
+         *  tail + key facts + message/tool pointer). */
+        private int preLayerFoldMaxChars = 1200;
+
+        /** Number of newest archivable (non-protected-tail) messages that form the
+         *  recent zone: eligible tool results there are only folded/truncated, never
+         *  replaced by a short placeholder. Older tool results are cleared. */
+        private int preLayerClearWindowMessages = 8;
+
+        /** Max deterministic key facts embedded in a cleared/folded tool placeholder. */
+        private int preLayerMaxPreservedFacts = 8;
+
+        /** Max characters of a cleared tool-result placeholder (pointer line first). */
+        private int preLayerPlaceholderMaxChars = 600;
+
         /** Effective trigger token threshold with defensive clamping. */
         public long triggerTokens() {
             long window = contextWindowTokens > 0 ? contextWindowTokens : 64000L;
@@ -902,6 +935,14 @@ public class HarnessProperties {
             long usable = Math.max(1L, window - reserve);
             double ratio = triggerRatio > 0.0 && triggerRatio <= 1.0 ? triggerRatio : 0.7;
             return Math.max(1L, (long) Math.floor(usable * ratio));
+        }
+
+        /** Effective pre-layer trigger threshold (history-only estimate compared to
+         *  this value). */
+        public long preLayerTriggerTokens() {
+            double ratio = preLayerTriggerRatio > 0.0 && preLayerTriggerRatio <= 1.0
+                    ? preLayerTriggerRatio : 0.8;
+            return Math.max(1L, (long) Math.floor(triggerTokens() * ratio));
         }
     }
 

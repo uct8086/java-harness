@@ -9,6 +9,10 @@ description: >
   CONTEXT_COMPRESSION_KEEP_RECENT_MESSAGES=4、CONTEXT_COMPRESSION_MIN_ARCHIVE_MESSAGES=2），
   然后检查 trace 的 context_compress 事件、summary_version 与 /api/sessions/{id}/summary。
   本套件断言不依赖真实压缩一定发生：stage context_compress 的 outcome 允许 compressed 或 skipped。
+  前置层（确定性工具结果清理/折叠）只作用于 harness_message 中 role=TOOL 的历史消息；
+  当前 eval harness 仅写入 user/assistant 轮次，无法确定性构造该历史，因此前置层由
+  ContextToolResultPreprocessorTest / ContextCompressionPreLayerTest 单测覆盖；
+  需要对照原摘要链路时可设置 CONTEXT_COMPRESSION_PRE_LAYER_ENABLED=false。
 gate:
   min_pass_at_1: 0.8
   min_coverage: 1.0

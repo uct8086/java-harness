@@ -455,16 +455,21 @@ public class AgentEngine {
         try {
             ContextCompressionService.PreparedContext prepared = contextCompressionService
                     .prepareContext(userId, sessionId, resolvedQuery, baseSystemPrompt);
-            if (prepared != null && prepared.summary() != null && prepared.history() != null) {
+            // history may be delivered without a summary when the pre-layer transformed
+            // the legacy window; summary is optional (null = no summary block injected).
+            if (prepared != null && prepared.history() != null) {
                 List<Message> converted = prepared.history().stream()
                         .filter(m -> m != null && m.content() != null && !m.content().isBlank())
                         .map(this::toSpringMessage)
                         .toList();
+                boolean usedSummary = prepared.summary() != null;
                 log.info("[CONTEXT-COMPRESS] history assembled userId={} session={} "
-                                + "usedSummary=true summaryVersion={} upToMessageId={} rawInjected={}",
-                        userId, sessionId, prepared.summary().version(),
-                        prepared.summary().upToMessageId(), converted.size());
-                return new PreparedHistory(converted, prepared.summary(), true,
+                                + "usedSummary={} summaryVersion={} upToMessageId={} rawInjected={}",
+                        userId, sessionId, usedSummary,
+                        usedSummary ? prepared.summary().version() : null,
+                        usedSummary ? prepared.summary().upToMessageId() : null,
+                        converted.size());
+                return new PreparedHistory(converted, prepared.summary(), usedSummary,
                         prepared.outcome());
             }
             String outcome = prepared != null ? prepared.outcome() : "failed";

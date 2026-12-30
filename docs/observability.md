@@ -33,7 +33,7 @@
 | 模型 API 重试 | `HarnessToolCallingAdvisor` | 同步/流式模型调用重试链最终结果 `success`/`exhausted`/`not_retryable`（流式仅在尚未输出 chunk 时重试）。 |
 | 多 Agent | `AgentTool` + `InMemorySubagentRegistry`/`RedisSubagentRegistry` | 派发（spawn success/rejected）、终态（completed/failed）、取消（stopped）、等待结果、深度拒绝（depth_rejected），`mode` 标签标识 redis/memory 后端。 |
 | 评测 Canary | `EvalCanaryService` | 锁冲突/运行中（locked）、校验或启动错误（error）、监控结果 passed/failed/error、监控超时 timeout。 |
-| 上下文压缩 | `ContextCompressionService` | 每次评估/压缩尝试记录 `outcome`（compressed/skipped/failed/validation_failed/lock_contended）、耗时与摘要 token；日志 `[CONTEXT-COMPRESS]`、trace `context_compress` 同步记录。 |
+| 上下文压缩 | `ContextCompressionService` | 每次评估/压缩尝试记录 `outcome`（compressed/skipped/failed/validation_failed/lock_contended）、耗时与摘要 token；前置层记录 `outcome`（preprocessed/noop/skipped/failed）、清理/折叠消息数与节省 token 估算；日志 `[CONTEXT-COMPRESS]`/`[CONTEXT-PREPROCESS]`、trace `context_compress`（`session.summary`/`session.preprocess`）同步记录。 |
 | 工具调用审计/幂等 | `ToolInvocationJournalService`（MySQL `harness_tool_invocation`） | 每次逻辑调用的状态/错误类型/尝试次数/耗时/脱敏参数与结果，供 SQL 报表与排障。 |
 | 全流程 Trace | `TraceRecorder`（MySQL `harness_trace_event` + MDC `[traceId]`） | 请求/模型/工具/审批/检索等阶段事件，`GET /api/traces/{traceId}` 查询。 |
 
@@ -96,8 +96,12 @@
 | `uct8086.context.compression` | `uct8086_context_compression_total` | Counter | `outcome=compressed\|skipped\|failed\|validation_failed\|lock_contended`（未知归 `unknown`）、`model` | 每次 token 预算评估/压缩尝试结果；`skipped` 含低于阈值/无可归档段/不足最小归档数，`failed` 含 LLM 超时/异常、非法 JSON/schema 超限、模型未解析、存储异常，`validation_failed` 为关键事实校验失败，`lock_contended` 含锁争用与乐观版本冲突（`context_compress` trace 的 `reason` 区分）。 |
 | `uct8086.context.compression.duration` | `uct8086_context_compression_duration_seconds_*` | Timer | `outcome`、`model` | 每次评估/压缩尝试耗时（毫秒记录，Prometheus 秒）。 |
 | `uct8086.context.compression.summary_tokens` | `uct8086_context_compression_summary_tokens_total` | Counter | `outcome` | 成功压缩（`outcome=compressed`）产出的摘要估算 token 数（按 `tokenCount` 累加）；非成功 outcome 不递增。 |
+| `uct8086.context.preprocess` | `uct8086_context_preprocess_total` | Counter | `outcome=preprocessed\|noop\|skipped\|failed`（未知归 `unknown`） | 摘要前工具结果前置层评估/处理结果：`skipped` 为低于前置层阈值（不改写历史），`noop` 为达到阈值但没有可转换工具结果，`failed` 为异常 fail-open，`preprocessed` 为发生清理/折叠。 |
+| `uct8086.context.preprocess.duration` | `uct8086_context_preprocess_duration_seconds_*` | Timer | `outcome` | 前置层评估/处理耗时（毫秒记录，Prometheus 秒）。 |
+| `uct8086.context.preprocess.messages` | `uct8086_context_preprocess_messages_total` | Counter | `action=cleared\|folded` | 前置层实际转换的消息数：`cleared`（较早工具结果替换为占位）、`folded`（近期大工具结果折叠/截断）。 |
+| `uct8086.context.preprocess.saved_tokens` | `uct8086_context_preprocess_saved_tokens_total` | Counter | `outcome` | 前置层节省的估算 token 数（`savedTokens > 0` 时累加，仅前置层后的候选消息 token 差，不含 system/query）。 |
 
-标签只使用受控低基数维度：`outcome` 固定枚举归一化，`model` 为摘要快速模型名（清洗/截断，不含 userId/sessionId/原文/secret）。`model` 未解析时记 `unknown`。
+标签只使用受控低基数维度：`outcome` 固定枚举归一化，`model` 为摘要快速模型名（清洗/截断，不含 userId/sessionId/原文/secret）。`model` 未解析时记 `unknown`；前置层指标只带 `outcome`/`action` 固定枚举。
 
 ---
 
@@ -123,7 +127,7 @@ scrape_configs:
 
 > 健康检查仍使用 `GET /actuator/health`（Docker healthcheck 判定 `UP`，默认仅本机回环映射）。不要为了抓取指标而把 `9081` 暴露到公网。
 
-可选日志排障：应用日志带 `[traceId]`（`logging.pattern.console/file` 含 `%X{traceId:-}`），日志滚动策略见 [deployment.md](./deployment.md) 第 5 节；业务日志前缀：`[TOOL-CALL]`、`[TOOL-RETRY]`、`[TOOL-APPROVAL]`、`[TOOL-JOURNAL]`、`[TOOL-METRICS]`、`[AGENT-LIMIT]`、`[MODEL-RETRY]`、`[SUBAGENT]`、`[EVAL-CANARY]`、`[SECRET-FILE]`。
+可选日志排障：应用日志带 `[traceId]`（`logging.pattern.console/file` 含 `%X{traceId:-}`），日志滚动策略见 [deployment.md](./deployment.md) 第 5 节；业务日志前缀：`[TOOL-CALL]`、`[TOOL-RETRY]`、`[TOOL-APPROVAL]`、`[TOOL-JOURNAL]`、`[TOOL-METRICS]`、`[AGENT-LIMIT]`、`[MODEL-RETRY]`、`[SUBAGENT]`、`[EVAL-CANARY]`、`[CONTEXT-COMPRESS]`、`[CONTEXT-PREPROCESS]`、`[SECRET-FILE]`。
 
 ---
 
@@ -248,6 +252,11 @@ sum(rate(uct8086_context_compression_total{outcome="compressed"}[1h]))
 # 平均摘要 token（成功压缩）
 sum(rate(uct8086_context_compression_summary_tokens_total[1h]))
   / clamp_min(sum(rate(uct8086_context_compression_total{outcome="compressed"}[1h])), 1e-9)
+
+# 前置层处理 outcome 分布 / 清理折叠速率 / 节省 token
+sum by (outcome) (increase(uct8086_context_preprocess_total[1h]))
+sum by (action) (rate(uct8086_context_preprocess_messages_total[15m]))
+sum(rate(uct8086_context_preprocess_saved_tokens_total[1h]))
 ```
 
 ---
@@ -508,6 +517,19 @@ WHERE stage = 'context_compress'
 GROUP BY outcome, reason
 ORDER BY events DESC;
 
+-- 前置层 trace（session.preprocess）清理/折叠/节省 token 统计
+SELECT JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.outcome')) AS outcome,
+       COUNT(*) AS events,
+       SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.clearedCount')) AS SIGNED)) AS cleared,
+       SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.foldedCount')) AS SIGNED)) AS folded,
+       SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.savedTokens')) AS SIGNED)) AS saved_tokens
+FROM harness_trace_event
+WHERE stage = 'context_compress'
+  AND name = 'session.preprocess'
+  AND created_at >= NOW() - INTERVAL 24 HOUR
+GROUP BY outcome
+ORDER BY events DESC;
+
 -- 请求完成事件关联 summary_version / usedSummary
 SELECT trace_id, session_id, status,
        JSON_UNQUOTE(JSON_EXTRACT(attributes_json, '$.usedSummary')) AS used_summary,
@@ -530,4 +552,5 @@ LIMIT 100;
 - 指标为进程内 Micrometer 聚合（重启清零），长期趋势依赖 Prometheus 持久化；Prometheus 不可用时看 SQL 报表（持久化在 MySQL，但工具/journal 表缺失时记录 best-effort 跳过）。
 - Canary 的 `currentRunId` 与进程内监控仍是单实例视图；`uct8086.eval.canary.runs` 展示的是触发/监控结果计数，跨实例排障以 `eval_canary_event` 为准。
 - 上下文压缩指标/`harness_session_summary` 依赖 `migration_add_context_summary_v1.sql` 已执行；表缺失/DB 异常时聊天与指标（failed）仍工作但无法落摘要；`skipped` 计数包含每次低于阈值的普通聊天评估（用于计算压缩触发率），实际压缩尝试看 `outcome=compressed|failed|validation_failed|lock_contended`。`token_count` 是 `TokenEstimator` 近似值，非 provider 真实 usage。
+- 前置层指标不依赖新表/迁移；`uct8086.context.preprocess` 的 `skipped` 表示低于前置层阈值（不改写历史），不代表摘要压缩 skipped；`saved_tokens` 是候选历史消息的确定性估算差值，非 provider 真实 usage；前置层日志/trace 不打印原文或 secret，只记录数量/枚举/估算值。
 - Secret `*_FILE` 只影响配置注入，不改变指标/trace 行为；日志只记录变量名与目标 key，不记录文件内容。

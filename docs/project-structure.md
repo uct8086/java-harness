@@ -45,7 +45,7 @@
 - **hook** — `HookManager`、`ToolHook` 接口（PreToolUse/PostToolUse 生命周期）
 - **prompt** — `PromptAssembler`（系统提示组装）
 - **session** — `SessionManager`（会话管理 + 消息历史，Redis ZSET + meta 缓存，消息缓存限 100 条）
-- **context**（`uct8086.ai.core.context`，会话上下文压缩 / 滚动摘要）— `TokenEstimator`（确定性近似 token 估算：CJK ~1.5 字/token、其他 ~4 字/token、消息 +4 开销）、`ContextRedactor`（PII/secret 脱敏，保留业务数字）、`ContextKeyFact`/`ContextKeyFactExtractor`（数字+单位/日期/权限/约束/ID/路径/slots 抽取与关键事实保留校验）、`ContextSummary`/`ContextSummaryParser`/`ContextSummaryFormatException`（固定 schema 严格 JSON 解析/上限校验）、`ContextSummaryRenderer`（摘要正文与 Prompt 区块渲染）、`SessionSummary`（摘要领域 record）、`SessionSummaryService`（安全读写 + 乐观版本/唯一键冲突）、`ContextCompressionService`（token 预算触发、最老段归档、滚动合并、脱敏、LLM 调用/超时/CostTracker 伪会话、关键事实校验、Redis 锁/本地降级、版本写入、重建、fallback、trace/metrics/日志）
+- **context**（`uct8086.ai.core.context`，会话上下文压缩 / 工具结果前置层 / 滚动摘要）— `TokenEstimator`（确定性近似 token 估算：CJK ~1.5 字/token、其他 ~4 字/token、消息 +4 开销）、`ContextRedactor`（PII/secret 脱敏，保留业务数字）、`ContextKeyFact`/`ContextKeyFactExtractor`（数字+单位/日期/权限/约束/ID/路径/slots 抽取与关键事实保留校验）、`ContextSummary`/`ContextSummaryParser`/`ContextSummaryFormatException`（固定 schema 严格 JSON 解析/上限校验）、`ContextSummaryRenderer`（摘要正文与 Prompt 区块渲染）、`SessionSummary`（摘要领域 record）、`SessionSummaryService`（安全读写 + 乐观版本/唯一键冲突）、`ContextToolResultPreprocessor`（确定性无损/低损前置层：较早 `role=TOOL` 结果清理占位/大结果折叠，保留关键事实与 `harness_message #id`/工具名/`tool_call_id` 回查指针，不改原始实体）、`ContextCompressionService`（前置层 fail-open 集成、token 预算触发、最老段归档、滚动合并、脱敏、LLM 调用/超时/CostTracker 伪会话、关键事实校验、Redis 锁/本地降级、版本写入、重建、fallback、trace/metrics/日志）
 - **cost** — `CostTracker`（Token 用量与成本追踪，MySQL 明细 + 按用户配额熔断）
 - **command** — `CommandRegistry`、`HarnessCommand` 接口（Slash 命令系统）
 - **config** — `HarnessProperties`（`uct8086.ai.*` 配置）、`HarnessCoreAutoConfiguration`（自动注册工具）
@@ -186,9 +186,9 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 
 ## 资源 / 迁移（上下文压缩）
 
-- `src/main/resources/eval/suites/context-compression.yaml` — 长对话上下文压缩评测套件（早期数字/日期/权限口径 + 多轮填充 + 追问；断言关键事实与 `context_compress` trace）；
+- `src/main/resources/eval/suites/context-compression.yaml` — 长对话上下文压缩评测套件（早期数字/日期/权限口径 + 多轮填充 + 追问；断言关键事实与 `context_compress` trace；说明前置层仅作用于 `role=TOOL` 历史、由单测覆盖）；
 - `docker/mysql/init/migration_add_context_summary_v1.sql` — `harness_session_summary` 建表（幂等），同步 `init.sql` 与 `migrate.sh` 缺表检测；
-- 文档 `docs/context-compression.md`（设计/配置/公式/schema/校验降级/API/指标/评测/边界）。
+- 文档 `docs/context-compression.md`（五层治理对照、前置层设计/配置/格式/指标/边界、摘要设计与公式/schema/校验降级/API/评测/边界）。
 
 ## sandbox / 配置
 

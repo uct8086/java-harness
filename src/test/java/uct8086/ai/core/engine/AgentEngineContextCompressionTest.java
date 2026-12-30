@@ -331,4 +331,37 @@ class AgentEngineContextCompressionTest {
         // summary block obeys summary-max-chars cap (footer may be truncated at the cap)
         assertThat(system.substring(start).length()).isLessThanOrEqualTo(600);
     }
+
+    @Test
+    void preprocessedHistoryWithoutSummaryIsUsedAndKeepsSystemPromptSafetyAndCurrentQuery() {
+        String placeholder = "[tool result cleared | tool=knowledge_search | tool_call_id=call_1 "
+                + "| msg #3 | pointer=harness_message #3]\n"
+                + "key_facts: 12.5天; 审批权限仅限部门经理";
+        when(compressionService.prepareContext(eq(7L), eq("s1"), eq("raw question"), anyString()))
+                .thenReturn(new ContextCompressionService.PreparedContext(
+                        List.of(AgentMessage.user(placeholder), AgentMessage.assistant("最近原始消息")),
+                        null, "skipped"));
+        when(chatModel.call(any(Prompt.class))).thenReturn(
+                new ChatResponse(List.of(new Generation(new AssistantMessage("answer")))));
+
+        AgentLoopResult result = engine.execute(7L, "raw question", "s1");
+
+        assertThat(result.success()).isTrue();
+        ArgumentCaptor<Prompt> promptCaptor = ArgumentCaptor.forClass(Prompt.class);
+        verify(chatModel).call(promptCaptor.capture());
+        Prompt prompt = promptCaptor.getValue();
+        String system = prompt.getSystemMessage().getText();
+        assertThat(system)
+                .contains("You are an AI agent powered by the UCT8086")
+                .contains("Safety Guidelines")
+                .doesNotContain("Conversation Summary");
+        List<String> instructions = promptTexts(prompt);
+        assertThat(instructions)
+                .contains(placeholder, "最近原始消息", "raw question")
+                .doesNotContain("legacy-1");
+        Map<String, Object> attrs = captureRequestCompleteAttrs();
+        assertThat(attrs.get("usedSummary")).isEqualTo(false);
+        assertThat(attrs).doesNotContainKey("summaryVersion");
+        assertThat(attrs.get("contextCompressionOutcome")).isEqualTo("skipped");
+    }
 }

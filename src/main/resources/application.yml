@@ -275,6 +275,18 @@ uct8086:
       # CostTracker pseudo session + prompt version recorded for A/B/replay.
       cost-session: context-compression
       prompt-version: ${CONTEXT_COMPRESSION_PROMPT_VERSION:v1}
+      # Lossless/low-loss pre-layer before summary compression: threshold-gated batch
+      # clearing/folding of earlier role=TOOL results. Raw harness_message rows are
+      # never modified; placeholders keep message #id/tool name/tool_call_id pointers.
+      pre-layer-enabled: ${CONTEXT_COMPRESSION_PRE_LAYER_ENABLED:true}
+      # Trigger ratio relative to triggerTokens, applied to deterministic history-only
+      # tokens (summary + uncompressed raw messages; excludes query/system/RAG).
+      pre-layer-trigger-ratio: ${CONTEXT_COMPRESSION_PRE_LAYER_TRIGGER_RATIO:0.8}
+      pre-layer-min-tool-chars: ${CONTEXT_COMPRESSION_PRE_LAYER_MIN_TOOL_CHARS:400}
+      pre-layer-fold-max-chars: ${CONTEXT_COMPRESSION_PRE_LAYER_FOLD_MAX_CHARS:1200}
+      pre-layer-clear-window-messages: ${CONTEXT_COMPRESSION_PRE_LAYER_CLEAR_WINDOW_MESSAGES:8}
+      pre-layer-max-preserved-facts: ${CONTEXT_COMPRESSION_PRE_LAYER_MAX_PRESERVED_FACTS:8}
+      pre-layer-placeholder-max-chars: ${CONTEXT_COMPRESSION_PRE_LAYER_PLACEHOLDER_MAX_CHARS:600}
 
     # ========== Conversation Understanding (Query Rewrite v2) ==========
     # LLM structured understanding is primary; rules only normalize and detect
