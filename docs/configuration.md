@@ -472,6 +472,8 @@ system prompt/权限/安全规则/工具技能描述与结构化 `ConversationSt
 | `uct8086.ai.memory.maintenance-semantic-lexical-threshold` | `0.25` | 维护词面候选补充阈值（中文 bigram + 英文 token Dice 相似度，0–1；超出范围回落 0.25） |
 | `uct8086.ai.memory.maintenance-semantic-max-candidate-pairs` | `35` | 维护词面相似候选对按分数取前 N（扫描最多 500 条 active 记忆） |
 
+> 记忆向量索引的连接/开关/维度/表名/重试等属于全局向量层配置，见下文「向量索引（PostgreSQL + pgvector 派生）」`uct8086.ai.vector.*`；MySQL `harness_memory` 仍是唯一真相源。
+
 ## Skills（渐进加载 + Skill Tree + 召回重排）
 
 | 配置项 | 默认值 | 说明 |
@@ -497,8 +499,8 @@ system prompt/权限/安全规则/工具技能描述与结构化 `ConversationSt
 
 ## 知识库 / RAG（阶段 A）
 
-知识库使用 MySQL 真相源（`harness_knowledge_document` / `harness_knowledge_chunk`）+ 独立
-pgvector 向量表（`knowledge_chunk_vec`）+ 混合检索（向量 + FULLTEXT/LIKE 稀疏召回 + RRF +
+知识库使用 MySQL 真相源（`harness_knowledge_document` / `harness_knowledge_chunk`）+ 派生
+pgvector 向量表（`harness_vector_index`，`source_type=knowledge_chunk`，不存原文）+ 混合检索（向量 + FULLTEXT/LIKE 稀疏召回 + RRF +
 可选 LLM 精排）+ `knowledge_search` / `knowledge_read` 工具。完整说明见 [rag.md](./rag.md)。
 
 | 配置项 | 默认值 | 说明 |
@@ -506,8 +508,8 @@ pgvector 向量表（`knowledge_chunk_vec`）+ 混合检索（向量 + FULLTEXT/
 | `uct8086.ai.rag.enabled` | `true` | RAG 注入与 `knowledge_`/`wiki_` 工具总开关 |
 | `uct8086.ai.rag.tools-enabled` | `true` | 是否注册 `knowledge_search` / `knowledge_read` 工具 |
 | `uct8086.ai.rag.default-visibility` | `shared` | ingest 默认可见性（`shared`/`private`） |
-| `uct8086.ai.rag.vector-table` | `knowledge_chunk_vec` | 知识库独立 pgvector 表名（不再与 Memory 共用 `vector_store`） |
-| `uct8086.ai.rag.dimensions` | `1024` | 向量维度（需与 embedding 模型一致） |
+| `uct8086.ai.rag.vector-table` | `knowledge_chunk_vec` | **[DEPRECATED]** 旧知识向量表名；运行时使用 `uct8086.ai.vector.table`（默认 `harness_vector_index`） |
+| `uct8086.ai.rag.dimensions` | `1024` | 维度回退值（仅当 `uct8086.ai.vector.dimensions <= 0` 时生效；需与 embedding 模型一致） |
 | `uct8086.ai.rag.auto-inject-enabled` | `true` | 是否自动向 system prompt 注入知识块 |
 | `uct8086.ai.rag.inject-max-chars` | `4000` | 注入知识块硬字符预算 |
 | `uct8086.ai.rag.inject-top-k` | `4` | 注入最多命中条数 |
@@ -551,6 +553,43 @@ pgvector 向量表（`knowledge_chunk_vec`）+ 混合检索（向量 + FULLTEXT/
 | `uct8086.ai.rag.wiki-refresh-max-pages` | `5` | 每次定时刷新最多重建的 stale 页数 |
 | `uct8086.ai.rag.wiki-build-cost-session` | `rag-wiki-build` | wiki 构建 LLM 用量记账伪会话 |
 | `uct8086.ai.rag.legacy-migration-batch-size` | `100` | `POST /api/knowledge/migrate-legacy` 默认批大小（请求 `limit` 未传时使用，1..500） |
+
+## 向量索引（PostgreSQL + pgvector 派生）
+
+**定位**：MySQL（知识文档/分块、Memory 事实/历史、权限/状态等）是唯一业务真相源；PostgreSQL + pgvector
+只保存**派生 embedding + 必要过滤/版本字段**（`source_type=knowledge_chunk|memory`、`source_id`、
+`document_id/memory_id`、`user_id`、`visibility`、`collection`、`status`、`scope_type/scope_id`、
+`category/kind`、`embedding_model`、`dimensions`、`content_hash`、`version`、`metadata` JSONB 快照、时间戳），
+**不存原文**。知识库与 Memory 共用表、由 `source_type` 隔离；向量始终回 MySQL 校验/取正文。
+
+`HarnessProperties.Vector`（`HarnessProperties.getVector()`）绑定 `uct8086.ai.vector.*`：
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `uct8086.ai.vector.enabled` | `true` | 总开关；`false` = 不创建 PG 连接池/不写向量，RAG/Memory 降级为 MySQL 词面/全文检索 |
+| `uct8086.ai.vector.url` | `${VECTOR_URL:jdbc:postgresql://${PGVECTOR_HOST:localhost}:${PGVECTOR_PORT:5432}/${PGVECTOR_DB:postgres}}` | 独立 PostgreSQL JDBC URL（与主 MySQL DataSource 隔离；PG 连接池懒初始化、短超时、失败 fail-open） |
+| `uct8086.ai.vector.username` | `${VECTOR_USER:${PGVECTOR_USER:postgres}}` | PostgreSQL 用户 |
+| `uct8086.ai.vector.password` | `${VECTOR_PASSWORD:${PGVECTOR_PASSWORD:321432}}` | PostgreSQL 密码（敏感；兼容 `PGVECTOR_PASSWORD_FILE`，勿提交 `.env`） |
+| `uct8086.ai.vector.schema` | `public` | 派生表 schema（非法标识符告警并回退默认值） |
+| `uct8086.ai.vector.table` | `harness_vector_index` | 派生表名；唯一约束 `(source_type, source_id)`，默认自动创建过滤索引 + HNSW cosine 索引 |
+| `uct8086.ai.vector.dimensions` | `1024` | 向量维度（须与 embedding 模型一致；bge-m3=1024；<=0 回退 `rag.dimensions`；变更需重建表/索引） |
+| `uct8086.ai.vector.embedding-model` | 空（回退 `rag.embedding-model`，默认 `bge-m3`） | 写入/检索/版本判定使用的模型名；旧模型向量被检索 SQL 过滤，需重建 API 重新生成 |
+| `uct8086.ai.vector.embedding-enabled` | `true` | 是否调用 embedding provider（false = 不依赖 Ollama，向量层降级） |
+| `uct8086.ai.vector.default-top-k` | `20` | 直接调用向量层的默认 topK（RAG/Memory 仍以各自 `recall-top-k`/`search-top-k` 为准） |
+| `uct8086.ai.vector.similarity-threshold` | `0.0` | 直接调用向量层的默认相似度阈值（0–1） |
+| `uct8086.ai.vector.auto-create-schema` | `true` | 首次使用时幂等执行 `CREATE EXTENSION/TABLE/INDEX IF NOT EXISTS`（失败只 warn 并 fail-open） |
+| `uct8086.ai.vector.max-pool-size` | `5` | 独立 PG Hikari 连接池大小 |
+| `uct8086.ai.vector.connection-timeout-ms` | `3000` | 独立 PG 连接超时（毫秒） |
+| `uct8086.ai.vector.retry-count` / `retry-backoff-ms` | `1` / `200` | 回填/重建逐项重试次数（clamp 0..5）与退避（毫秒） |
+
+- **写入/同步**：知识 ingest/reindex/delete 与 Memory save/update/forget/restore/supersede/merge/delete 均同步
+  幂等 upsert/按 `source_id` 删除；同 `content_hash + embedding_model + dimensions` 跳过重算（`force=true` 强制）。
+- **过滤/隔离**：知识向量下推 `source_type=knowledge_chunk AND status=active AND (visibility='shared' OR user_id=:userId)`
+  + `collection/document_id`；Memory 下推 `source_type=memory AND status=active AND user_id=:userId AND scope`；结果再回 MySQL 校验。
+- **重建/回填**：`POST /api/knowledge/vectors/rebuild`（`{collection?, dryRun?, force?}`）与
+  `POST /api/memory/vectors/rebuild`（`{dryRun?, force?}`），幂等、逐项重试/失败隔离；`dryRun=true` 只扫描不写。
+- **降级/观测**：disabled / 无 embedding provider / PG 不可用 / 表缺失 / 维度不匹配均 fail-open（检索返回空并走稀疏/关键词召回；ingest 向量失败按既有语义标记 `failed` 可 reindex），日志 `[VECTOR-INDEX]`/`[VECTOR-REBUILD]`，trace `vector_index`/`vector_rebuild`，指标见 rag.md §10.4；不打印原文/secret/embedding。
+- **建表 SQL/迁移/回滚**：`docker/postgres/init/02-vector-index.sql`；已有数据卷执行方法与回填/回滚步骤见 [deployment.md](./deployment.md) §6.1.1。
 
 ## 可观测 / Trace
 
@@ -693,7 +732,7 @@ PASSTHROUGH，judge/rerank 分别记为 ERROR/降级，记忆整理降级为空 
 | `spring.ai.openai.embedding.enabled` | `false` | DeepSeek 不支持 Embedding，必须关闭 |
 | `spring.ai.ollama.embedding.options.model` | `bge-m3` | Ollama Embedding 模型（1024 维） |
 | `spring.ai.ollama.chat.enabled` | `false` | Ollama 不用于 Chat，只用 Embedding |
-| `pgvector.datasource.url` | `jdbc:postgresql://${PGVECTOR_HOST:localhost}:${PGVECTOR_PORT:5432}/${PGVECTOR_DB:postgres}` | PostgreSQL 连接（向量存储） |
+| `pgvector.datasource.url` | `jdbc:postgresql://${PGVECTOR_HOST:localhost}:${PGVECTOR_PORT:5432}/${PGVECTOR_DB:postgres}` | **[兼容保留]** 旧占位符；运行时向量连接使用 `uct8086.ai.vector.url`（同样由 `PGVECTOR_*` 驱动） |
 
 ## 日志（Logging）
 
@@ -732,6 +771,13 @@ Docker Compose 默认直连宿主机 MySQL（`host.docker.internal:3306`，可�
 | `REDIS_PASSWORD` | 空 | Redis 密码（敏感） |
 | `PGVECTOR_HOST` / `PGVECTOR_PORT` | `localhost` / `5432` | pgvector 主机与端口 |
 | `PGVECTOR_DB` / `PGVECTOR_USER` / `PGVECTOR_PASSWORD` | `postgres` / `postgres` / `321432` | pgvector 库与账号（密码敏感） |
+| `VECTOR_STORE_ENABLED` | `true` | `uct8086.ai.vector.enabled`：向量索引总开关（false = 仅词面/全文检索） |
+| `VECTOR_SCHEMA` / `VECTOR_TABLE` / `VECTOR_DIMENSIONS` | `public` / `harness_vector_index` / `1024` | `uct8086.ai.vector.schema/table/dimensions` |
+| `VECTOR_EMBEDDING_ENABLED` / `VECTOR_EMBEDDING_MODEL` | `true` / 空 | `uct8086.ai.vector.embedding-enabled/embedding-model`（模型空 = 回退 rag.embedding-model） |
+| `VECTOR_DEFAULT_TOP_K` / `VECTOR_SIMILARITY_THRESHOLD` | `20` / `0.0` | `uct8086.ai.vector.default-top-k/similarity-threshold` |
+| `VECTOR_AUTO_CREATE_SCHEMA` | `true` | `uct8086.ai.vector.auto-create-schema` |
+| `VECTOR_MAX_POOL_SIZE` / `VECTOR_CONNECTION_TIMEOUT_MS` | `5` / `3000` | `uct8086.ai.vector.max-pool-size/connection-timeout-ms` |
+| `VECTOR_RETRY_COUNT` / `VECTOR_RETRY_BACKOFF_MS` | `1` / `200` | `uct8086.ai.vector.retry-count/retry-backoff-ms` |
 | `SPRING_AI_OPENAI_API_KEY` | 空（必填） | DeepSeek API Key（敏感） |
 | `SPRING_AI_OPENAI_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容接口地址 |
 | `SPRING_AI_MODEL` | `deepseek-v4-pro` | 对话模型 |
@@ -812,7 +858,7 @@ Docker Compose 默认直连宿主机 MySQL（`host.docker.internal:3306`，可�
 | `SPRING_DATA_REDIS_PASSWORD_FILE` | `spring.data.redis.password` | Redis 密码文件 |
 | `SPRING_AI_OPENAI_API_KEY_FILE` / `OPENAI_API_KEY_FILE` | `spring.ai.openai.api-key` | DeepSeek/OpenAI 兼容 API Key 文件 |
 | `MYSQL_PASSWORD_FILE` | `MYSQL_PASSWORD`（占位符）；未显式设置 `MYSQL_PASSWORD` 时也映射 `spring.datasource.password` | 对应 `application.yml` 的 `${MYSQL_PASSWORD:...}` |
-| `MYSQL_USER_FILE` / `REDIS_PASSWORD_FILE` / `PGVECTOR_PASSWORD_FILE` | 对应 `MYSQL_USER` / `REDIS_PASSWORD` / `PGVECTOR_PASSWORD`（后者在无显式 env 时也映射 `pgvector.datasource.password`） | `application.yml` 占位符解析 |
+| `MYSQL_USER_FILE` / `REDIS_PASSWORD_FILE` / `PGVECTOR_PASSWORD_FILE` | 对应 `MYSQL_USER` / `REDIS_PASSWORD` / `PGVECTOR_PASSWORD`（`PGVECTOR_PASSWORD` 被 `uct8086.ai.vector.password` 占位符消费；无显式 env 时也映射旧 `pgvector.datasource.password`） | `application.yml` 占位符解析 |
 | 未知 `*_FILE` | 去掉 `_FILE` 后的字面量属性名（以 `SPRING_` 开头时另映射规范化 kebab 属性，如 `SPRING_FOO_BAR_FILE` → `spring.foo.bar`） | 安全处理，不会抛异常；不会记录值 |
 
 **行为与优先级策略**：

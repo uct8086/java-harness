@@ -101,7 +101,10 @@ public class KnowledgeService {
             vectorAttempted = true;
             try {
                 List<KnowledgeVectorService.VectorHit> vectorResults =
-                        vectorService.searchByQuery(trimmedQuery, recallTopK, threshold);
+                        vectorService.supportsServerSideFilters()
+                                ? vectorService.searchByQuery(trimmedQuery, recallTopK, threshold,
+                                        userId, collection, documentId)
+                                : vectorService.searchByQuery(trimmedQuery, recallTopK, threshold);
                 if (vectorResults != null && !vectorResults.isEmpty()) {
                     List<String> chunkIds = vectorResults.stream()
                             .filter(Objects::nonNull)

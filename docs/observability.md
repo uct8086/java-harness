@@ -21,7 +21,7 @@
   - Prometheus 文本格式：`GET /actuator/prometheus`。
   - 指标列表：`GET /actuator/metrics`。
 - **访问控制注意**：`/actuator/prometheus` 与 `/actuator/metrics` 当前受 Spring Security 的 `anyRequest().authenticated()` 保护（仅 `/actuator/health` 公开），需要携带登录后的 `auth_token` Cookie，或由内网认证反代/边车转发。未在本批次放开该端点，避免把内部指标裸奔到公网。若 Prometheus 位于可信内网，可在运维侧通过认证反代抓取，或在明确网络隔离后于 `SecurityConfig` 显式放行 `/actuator/prometheus`。
-- 现有基础指标（`ChatMetrics`，P0 之前已有）：`uct8086.chat.requests/errors/duration/tokens.input/tokens.output/tool_calls/turns`、`harness.rag.search/empty/rerank.fallback/search.duration`、`harness.knowledge.tool`、`harness.wiki.build`，以及 P0 batch 2B 的 `harness.tool.invocations/duration/attempts`。P1 新增指标统一使用 `uct8086.*` 前缀（下文）。
+- 现有基础指标（`ChatMetrics`，P0 之前已有）：`uct8086.chat.requests/errors/duration/tokens.input/tokens.output/tool_calls/turns`、`harness.rag.search/empty/rerank.fallback/search.duration`、`harness.knowledge.tool`、`harness.wiki.build`，以及 P0 batch 2B 的 `harness.tool.invocations/duration/attempts`。P1 新增指标统一使用 `uct8086.*` 前缀（下文）。派生向量索引指标由 `VectorIndexMetrics` 暴露为 `harness.vector.*`（见 §2.6）。
 
 ### 埋点位置（真实业务路径）
 
@@ -35,6 +35,7 @@
 | 评测 Canary | `EvalCanaryService` | 锁冲突/运行中（locked）、校验或启动错误（error）、监控结果 passed/failed/error、监控超时 timeout。 |
 | 上下文压缩 | `ContextCompressionService` | 每次评估/压缩尝试记录 `outcome`（compressed/skipped/failed/validation_failed/lock_contended）、耗时与摘要 token；前置层记录 `outcome`（preprocessed/noop/skipped/failed）、清理/折叠消息数与节省 token 估算；日志 `[CONTEXT-COMPRESS]`/`[CONTEXT-PREPROCESS]`、trace `context_compress`（`session.summary`/`session.preprocess`）同步记录。 |
 | 工具调用审计/幂等 | `ToolInvocationJournalService`（MySQL `harness_tool_invocation`） | 每次逻辑调用的状态/错误类型/尝试次数/耗时/脱敏参数与结果，供 SQL 报表与排障。 |
+| 向量索引 | `PgDerivedVectorStore` / `VectorBackfillService` | `harness.vector.index/search/delete/fallback/rebuild` 计数与耗时；标签仅 `source_type`（`knowledge_chunk`/`memory`/`mixed`）、`result`/`reason`/`operation`，不记录 content/query/secret/embedding；降级/失败同时写日志 `[VECTOR-INDEX]`/`[VECTOR-REBUILD]` 与 trace `vector_index`/`vector_rebuild`。 |
 | 全流程 Trace | `TraceRecorder`（MySQL `harness_trace_event` + MDC `[traceId]`） | 请求/模型/工具/审批/检索等阶段事件，`GET /api/traces/{traceId}` 查询。 |
 
 所有标签只使用受控、低基数的维度（工具名、类别、outcome、错误类型、审批决定、限额类型、action、mode）；**不会**把用户 ID、会话 ID、参数、调用 ID 或任何 secret 值放入标签。
@@ -89,7 +90,20 @@
 | `harness.knowledge.tool` / `harness.wiki.build` | Counter | 知识库/ Wiki 工具调用（`status=ok\|error`） |
 | `harness.tool.invocations` / `harness.tool.duration` / `harness.tool.attempts` | Counter/Timer/Summary | P0 batch 2B 已有工具指标（保留兼容；新看板优先使用 `uct8086.tool.*`） |
 
-### 2.6 上下文压缩（Context Compression）
+### 2.6 派生向量索引（PostgreSQL + pgvector）
+
+| Micrometer 名 | Prometheus 名 | 类型 | 标签 | 含义 |
+|---|---|---|---|---|
+| `harness.vector.index` | `harness_vector_index_total` | Counter | `source_type`、`result=indexed\|skipped\|failed` | 向量 upsert 结果计数；`skipped` 表示 content_hash/model/dimensions 未变跳过重算 |
+| `harness.vector.index.duration` | `harness_vector_index_duration_seconds_*` | Timer | `source_type` | 向量 upsert 批次耗时 |
+| `harness.vector.search` | `harness_vector_search_total` | Counter | `source_type`、`result=ok\|empty\|degraded` | 向量召回结果（degraded 表示 disabled/embedding/PG/维度等降级） |
+| `harness.vector.search.duration` | `harness_vector_search_duration_seconds_*` | Timer | `source_type` | 向量召回耗时 |
+| `harness.vector.delete` | `harness_vector_delete_total` | Counter | `source_type`、`result=ok\|failed` | 按 source_id 删除向量计数 |
+| `harness.vector.fallback` | `harness_vector_fallback_total` | Counter | `operation=schema_init\|index\|search\|delete`、`reason=disabled\|embedding_unavailable\|embedding_error\|embedding_empty\|dimension_mismatch\|table_missing\|connection_error\|db_error\|schema_unavailable` | fail-open 降级原因计数 |
+| `harness.vector.rebuild` | `harness_vector_rebuild_total` | Counter | `source_type`、`result=ok\|degraded` | 回填/重建完成计数（至少 1） |
+| `harness.vector.rebuild.duration` | `harness_vector_rebuild_duration_seconds_*` | Timer | `source_type` | 回填/重建耗时 |
+
+### 2.7 上下文压缩（Context Compression）
 
 | Micrometer 名 | Prometheus 名 | 类型 | 标签 | 含义 |
 |---|---|---|---|---|

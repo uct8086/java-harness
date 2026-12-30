@@ -97,6 +97,18 @@ public class KnowledgeRepository {
         return documentMapper.markDeleted(id, now);
     }
 
+    /** Active documents (owned by the user or legacy owner-less shared) for vector rebuild. */
+    public List<KnowledgeDocumentEntity> findDocumentsForRebuild(Long userId, String collection) {
+        if (userId == null) {
+            return List.of();
+        }
+        String normalizedCollection = collection == null || collection.isBlank()
+                ? null : collection.trim();
+        List<KnowledgeDocumentEntity> rows =
+                documentMapper.findActiveForRebuild(userId, normalizedCollection);
+        return rows == null ? List.of() : rows;
+    }
+
     // ========== Chunks ==========
 
     public void insertChunks(List<KnowledgeChunkEntity> chunks) {

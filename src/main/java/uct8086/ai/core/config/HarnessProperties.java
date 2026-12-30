@@ -149,6 +149,10 @@ public class HarnessProperties {
     @Getter
     private final Rag rag = new Rag();
 
+    /** Derived vector index settings (PostgreSQL + pgvector; MySQL remains the truth source). */
+    @Getter
+    private final Vector vector = new Vector();
+
     /** Observability / full-flow trace settings. */
     @Getter
     private final Observability observability = new Observability();
@@ -721,6 +725,69 @@ public class HarnessProperties {
 
         /** Default batch size scanned by legacy vector_store knowledge migration. */
         private int legacyMigrationBatchSize = 100;
+    }
+
+    /**
+     * Derived vector index configuration ({@code uct8086.ai.vector.*}).
+     *
+     * <p>PostgreSQL + pgvector stores only derived embedding vectors and index/filter
+     * columns ({@code source_type=knowledge_chunk|memory}, {@code source_id},
+     * {@code user_id}, {@code collection}, {@code embedding_model}, {@code dimensions},
+     * {@code content_hash}, ...). Original content stays in MySQL; vectors are always
+     * hydrated/verified against MySQL and every operation fails open when PostgreSQL or
+     * the embedding provider is unavailable.
+     */
+    @Getter
+    @Setter
+    public static class Vector {
+
+        /** Master switch for the PostgreSQL/pgvector vector index. False = lexical only. */
+        private boolean enabled = true;
+
+        /** Dedicated PostgreSQL JDBC URL (never the MySQL datasource). */
+        private String url = "jdbc:postgresql://localhost:5432/postgres";
+
+        /** PostgreSQL user. */
+        private String username = "postgres";
+
+        /** PostgreSQL password (env/secret; never logged). */
+        private String password = "";
+
+        /** PostgreSQL schema holding the derived vector table. */
+        private String schema = "public";
+
+        /** Derived vector table name (shared by knowledge and memory, split by source_type). */
+        private String table = "harness_vector_index";
+
+        /** Vector dimensions; must match the embedding model (bge-m3 = 1024). */
+        private int dimensions = 1024;
+
+        /** Embedding model recorded/filtered on vectors; blank = rag.embedding-model. */
+        private String embeddingModel = "";
+
+        /** Whether embedding generation is allowed (false = vector index degrades, no Ollama needed). */
+        private boolean embeddingEnabled = true;
+
+        /** Default topK for direct store searches when a request omits it. */
+        private int defaultTopK = 20;
+
+        /** Default similarity threshold (0..1) for direct store searches when omitted. */
+        private double similarityThreshold = 0.0;
+
+        /** Auto-create the pgvector extension/table/indexes idempotently on first use. */
+        private boolean autoCreateSchema = true;
+
+        /** Max JDBC connection pool size for the dedicated PostgreSQL pool. */
+        private int maxPoolSize = 5;
+
+        /** JDBC connection timeout in milliseconds (kept short so failures fail open fast). */
+        private long connectionTimeoutMs = 3000L;
+
+        /** Retries per item for rebuild/backfill operations (0 = no retry). */
+        private int retryCount = 1;
+
+        /** Backoff in milliseconds between rebuild/backfill retries. */
+        private long retryBackoffMs = 200L;
     }
 
     /**

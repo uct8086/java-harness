@@ -24,14 +24,16 @@
         │    → 子块（level=child，chunkSize=800 / overlap=120）
         │    → 父块（level=parent，parentChunkSize=2000，Small-to-Big；不向量化）
         ├─ MySQL 真相源：harness_knowledge_document + harness_knowledge_chunk
-        └─ 向量索引：KnowledgeVectorService.index（仅 child 块，Document id = chunk UUID）
-               → PostgreSQL 独立表 knowledge_chunk_vec（metadata 白名单）
+        └─ 向量索引：KnowledgeVectorService.index（仅 child 块，source_id = chunk UUID）
+               → PostgreSQL 派生表 harness_vector_index（source_type=knowledge_chunk）
+                 仅存 embedding + 必要过滤/版本字段（不存原文；content_hash/model/dims 相同则跳过）
                失败 → 文档 status=failed（文档/分块已保存，可 reindex）
 
 检索（Search）
   KnowledgeService.search(userId, query, options)
         ├─ 权限/状态过滤：visibility='shared' OR owner_user_id=userId；status=active；collection/documentId 过滤
-        ├─ 向量召回：knowledgeVectorStore.similaritySearch(topK=recall-top-k, threshold) → 回查 MySQL 子块
+        ├─ 向量召回：KnowledgeVectorService.searchByQuery（下推 owner/visibility/collection/document
+        │            + source_type/status 过滤；topK=recall-top-k, threshold）→ 回查 MySQL 子块
         ├─ 稀疏召回：MySQL FULLTEXT(title, content) WITH PARSER ngram（MATCH...AGAINST）
         │            失败或为空 → LIKE + 分词关键词回退（英文词 + 中文 bigram）
         ├─ RRF 融合（hybrid-enabled，rrf-k=60）→ chunkId 去重 → 按分数排序
@@ -114,7 +116,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 | 列 | 说明 |
 |---|---|
-| `id` | 分块 UUID；**子块 id 即向量 Document id**（满足 PgVectorStore UUID 约束） |
+| `id` | 分块 UUID；**子块 id 即向量 source_id / Document id**（父块不向量化） |
 | `document_id` / `owner_user_id` | 所属文档/用户 |
 | `chunk_index` | 块序号（子块 `0..N-1`；父块 `0..M-1`） |
 | `parent_id` | 子块指向父块 `id`（`level=parent` 行），无父块为 `NULL` |
@@ -152,13 +154,43 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 ### 2.5 向量表与 metadata 白名单
 
-- 表：`uct8086.ai.rag.vector-table`（默认 `knowledge_chunk_vec`），独立于 Memory 的 `vector_store`。
-- 维度：`uct8086.ai.rag.dimensions`（默认 1024，需与 bge-m3 一致）。
-- 仅以下 metadata 写入向量库（`KnowledgeVectorService.ALLOWED_METADATA_KEYS`）：
-  `type=knowledge`、`documentId`、`chunkId`、`ownerUserId`（统一字符串）、`visibility`、
-  `collection`、`status`、`chunkIndex`、`title`。
-- 向量表由 `PgVectorStore.initializeSchema(true)` 启动时自动创建（`CREATE TABLE IF NOT EXISTS`）；
-  修改维度需手动删表/重建索引（`initializeSchema` 不会修改已存在列的维度）。
+- **真相源 vs 派生索引**：知识文档/分块正文、版本、状态、权限**仍以 MySQL 为唯一真相源**
+  （`harness_knowledge_document` / `harness_knowledge_chunk`）；PostgreSQL/pgvector 只存**派生向量 +
+  必要索引字段**，**不保存原文**（命中后一律回 MySQL 读取/校验）。
+- 表：`uct8086.ai.vector.table`（默认 `harness_vector_index`，schema 默认 `public`；配置标识符会校验，
+  非法回退默认值）。知识（`source_type=knowledge_chunk`）与 Memory（`source_type=memory`）共用该表，
+  由 `source_type` 隔离；旧 `public.vector_store` / `knowledge_chunk_vec` 不再用于新读写。
+- 列：`source_type`、`source_id`（子块 UUID/memory id）、`document_id`、`memory_id`、`user_id`、
+  `visibility`、`collection`、`status`、`scope_type/scope_id`、`category/kind`、`embedding_model`、
+  `dimensions`、`content_hash`、`version`、`metadata`(JSONB，过滤/回填元数据快照，不含正文)、
+  `embedding vector(N)`、`created_at/updated_at`；唯一约束 `(source_type, source_id)` 保证幂等 upsert。
+- 维度/模型：`uct8086.ai.vector.dimensions`（默认 1024，须与 bge-m3 一致）与
+  `uct8086.ai.vector.embedding-model`（留空回退 `rag.embedding-model`）；写入时记录
+  model/dimensions，检索 SQL 只匹配当前 model/dimensions，旧模型向量不会误召回，可通过重建 API 重新生成。
+- metadata 白名单（`KnowledgeVectorService.ALLOWED_METADATA_KEYS`）：
+  `type=knowledge`、`documentId`、`chunkId`、`ownerUserId`（字符串）、`visibility`、`collection`、
+  `status`、`chunkIndex`、`title`、`contentHash`、`version`、`embeddingModel`、`embeddingVersion`。
+- **写入同步**：ingest/reindex/删除文档分别执行幂等 upsert/按旧 chunk id 删除；内容未变（同
+  content_hash/model/dims）跳过重算，`force` 或模型/维度变化时重新生成并覆盖。
+- **检索过滤与隔离**：向量 SQL 下推 `source_type=knowledge_chunk AND status=active AND
+  (visibility='shared' OR user_id=:userId)` + 可选 `collection/document_id`；命中后再回 MySQL
+  `findVisibleChunksByIds`/`findVisibleDocumentsByIds` 二次校验权限/状态，孤儿/越权向量直接丢弃。
+- **建表与迁移**：默认首次使用自动幂等建表/建索引（`VECTOR_AUTO_CREATE_SCHEMA=true`），
+  首次启动/部署也提供幂等 SQL `docker/postgres/init/02-vector-index.sql`（含 `CREATE EXTENSION
+  IF NOT EXISTS vector`、表、唯一约束、过滤索引、HNSW cosine 索引；默认维度 1024）。
+  已有数据卷不会自动重跑 init 脚本，可手工执行该 SQL 或依赖应用自动建表（见 deployment.md）。
+- **重建/回填**：`POST /api/knowledge/vectors/rebuild`（可按 `collection`，`dryRun`/`force`）从 MySQL
+  重新扫描当前用户自有 + 历史无 owner 共享文档的子块并幂等补齐/重建；idempotent、逐文档失败隔离、
+  `VECTOR_RETRY_COUNT` 重试；脚本/API 均可重复执行。旧知识向量迁移见 4.5。
+- **降级/边界**：`VECTOR_STORE_ENABLED=false`、embedding provider 缺失/Ollama 不可用、PG 不可用/表缺失/
+  维度不匹配时一律 fail-open：检索回退 MySQL FULLTEXT/LIKE 稀疏召回（不阻塞聊天/知识库），
+  ingest 期间向量失败仍按既有语义标记 `status=failed` 可 reindex；日志 `[VECTOR-INDEX]` +
+  trace `vector_index`/`vector_rebuild` + Micrometer 指标（见 10.4），不打印原文/secret/embedding。
+- **Embedding 前置条件与可插拔性**：向量层通过 Spring AI `EmbeddingModel` 接口注入（默认 Ollama `bge-m3`，
+  1024 维；需宿主机/容器可访问 Ollama 且模型已拉取）；无该 provider、被禁用或调用失败时不会强制外部依赖，
+  自动走上述 fail-open 降级。单元测试/集成测试使用 mock 或确定性 `EmbeddingModel`（不调用外部模型）；
+  接入其他 embedding 只需提供 Spring AI `EmbeddingModel` Bean 并同步 `uct8086.ai.vector.dimensions` /
+  `embedding-model` 后重建向量。
 
 ---
 
@@ -172,8 +204,8 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `enabled` | `true` | RAG 注入与 `knowledge_`/`wiki_` 工具总开关 |
 | `tools-enabled` | `true` | 是否注册 `knowledge_search`/`knowledge_read` |
 | `default-visibility` | `shared` | ingest 默认可见性（`shared`/`private`） |
-| `vector-table` | `knowledge_chunk_vec` | 知识库 pgvector 表名 |
-| `dimensions` | `1024` | 向量维度（与 embedding 模型一致） |
+| `vector-table` | `knowledge_chunk_vec` | **[DEPRECATED]** 旧知识向量表名；运行时使用 `uct8086.ai.vector.table`（默认 `harness_vector_index`） |
+| `dimensions` | `1024` | 向量维度回退值（仅当 `uct8086.ai.vector.dimensions <= 0` 时生效） |
 | `auto-inject-enabled` | `true` | 是否自动注入知识块到 system prompt |
 | `inject-max-chars` | `4000` | 注入块硬字符预算 |
 | `inject-top-k` | `4` | 注入最多命中条数 |
@@ -291,6 +323,8 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 ```
 
 - 只返回 MySQL 知识库真相源中当前用户可见、active 的文档分块；不再读取共享 `vector_store`，修复历史 memory 泄露。
+- 向量召回在 SQL 层下推当前用户可见性（`visibility='shared' OR owner_user_id=userId`）、
+  `collection`/`documentId` 与 `source_type=knowledge_chunk/status=active` 过滤，结果仍回 MySQL 二次校验。
 - 空白 `q` / `topK<1` → 400；检索异常降级为空数组（不 500 裸抛）。
 
 ### 4.3 新增管理端点
@@ -301,6 +335,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `GET /api/knowledge/documents/{id}` | 文档详情：`{document, chunks}`（含分块内容与元数据）；不存在/不可见 → 404 |
 | `DELETE /api/knowledge/documents/{id}` | 软删文档 + 清除分块 + 删除向量 + 触发 wiki stale 钩子；成功返回 `{"deleted":true,"documentId":"..."}`；不存在/无权 → 404 |
 | `POST /api/knowledge/documents/{id}/reindex` | 删除旧分块/向量后重建，`version+1`，触发 wiki stale 钩子；返回同 ingest 结果字段 |
+| `POST /api/knowledge/vectors/rebuild` | 从 MySQL 重建当前用户知识向量（自有 + 历史无 owner 共享文档；可选 `{collection, dryRun, force}`，`dryRun=true` 只扫描不写）；返回 `{success, sourceType, scanned, indexed, skipped, failed, durationMs, errors?}`；幂等、逐文档失败隔离、带重试/日志/指标/trace |
 
 前端原有 `KnowledgeView.vue` 继续使用 ingest/search 旧契约即可工作，无需改动。
 
@@ -320,7 +355,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 ### 4.5 新增：`POST /api/knowledge/migrate-legacy`（历史知识迁移）
 
-将旧 `public.vector_store` 中历史上未标记 `type=knowledge` 的知识向量（排除 `type=memory` 与已标记 `type=knowledge` 的行）同步迁移到 MySQL 真相源 + 独立 `knowledge_chunk_vec`。需登录（`CurrentUser.requireId()`），同步执行。
+将旧 `public.vector_store` 中历史上未标记 `type=knowledge` 的知识向量（排除 `type=memory` 与已标记 `type=knowledge` 的行）同步迁移到 MySQL 真相源 + 派生向量索引表（`uct8086.ai.vector.table`，默认 `harness_vector_index`）。需登录（`CurrentUser.requireId()`），同步执行。
 
 请求（body 可空，字段均可选）：
 
@@ -441,11 +476,31 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
   会通过 `table_exists` 检查三张知识库表与 `harness_trace_event`，缺表时自动执行
   `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`，执行后再次校验缺表则报错退出。
   默认模式直连宿主机 MySQL，不运行 `mysql-migrate`，需手动执行上述脚本。
-- **PostgreSQL**：`knowledge_chunk_vec` 表由 `PgVectorConfig.knowledgeVectorStore` 启动时
-  `initializeSchema(true)` 自动创建；无需手工 SQL。Memory 仍使用 `pgVectorStore`（`vector_store`），互不影响。
-- **历史数据**：旧 `vector_store` 中无 `type=knowledge` 的知识向量不自动迁移；升级后可调用
-  `POST /api/knowledge/migrate-legacy` 批量迁移（见 4.5，支持 `dryRun` 预演与 `limit` 分批），
-  或重新调用 `POST /api/knowledge/ingest` 写入新表/真相源。
+- **PostgreSQL 派生向量索引**：
+  - 幂等 SQL：`docker/postgres/init/02-vector-index.sql`（`CREATE EXTENSION IF NOT EXISTS vector` +
+    `CREATE TABLE IF NOT EXISTS public.harness_vector_index` + 唯一约束 `(source_type, source_id)` +
+    过滤索引 + HNSW `vector_cosine_ops` 索引；默认 `vector(1024)`）。
+  - 新数据卷首次启动自动执行 `docker/postgres/init/*.sql`；已有数据卷不会重跑，可手工执行：
+
+    ```bash
+    docker exec -i java-harness-postgres psql -U postgres -d postgres \
+      < docker/postgres/init/02-vector-index.sql
+    ```
+
+    或保持 `VECTOR_AUTO_CREATE_SCHEMA=true`（默认）由应用在首次向量操作时自动幂等建表。
+  - `uct8086.ai.vector.enabled=false` 时不创建 PG 连接池/不写向量，仅保留 MySQL 词面检索。
+  - **变更维度/模型**：`vector(N)` 列不可原地变更；修改 `VECTOR_DIMENSIONS`（并同步 embedding 模型）
+    后需新建表/索引（例如 `DROP TABLE public.harness_vector_index;` 后由应用或 SQL 重建）并调用
+    `POST /api/knowledge/vectors/rebuild` + `POST /api/memory/vectors/rebuild` 从 MySQL 重新生成。
+  - **回滚**：先 `VECTOR_STORE_ENABLED=false` 即可停止语义检索、保留词面检索；确认后可选
+    `DROP TABLE public.harness_vector_index;`（不影响 MySQL 真相源）。旧 `public.vector_store` /
+    `knowledge_chunk_vec` 不会被自动修改/删除，可作为历史备份。
+- **历史数据兼容**：
+  - 旧 `public.vector_store` 中无 `type=knowledge` 的知识向量不自动迁移；可调用
+    `POST /api/knowledge/migrate-legacy` 批量迁移（见 4.5，支持 `dryRun` 与 `limit` 分批）或重新 ingest。
+  - MySQL 已有文档/分块可直接调用 `POST /api/knowledge/vectors/rebuild` 从 MySQL 重建向量（不依赖旧表）。
+  - 旧 `public.vector_store` 中的记忆向量不再被读取；调用 `POST /api/memory/vectors/rebuild`（或维护任务
+    reindex）从 MySQL `harness_memory` 重建即可；旧表保留不删。
 
 ---
 
@@ -455,13 +510,13 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
 |---|---|
 | ingest 返回 `success=false, status=failed`，error 提示向量索引失败 | MySQL 文档/分块已保存；检查 pgvector/Ollama 可用性后调用 `POST /api/knowledge/documents/{id}/reindex` |
 | 搜索无结果 | 检查 `status=active`、`visibility`/owner、`collection` 过滤；查看日志 `[KNOWLEDGE-SEARCH]` 的 vectorHits/sparseHits；若 FULLTEXT 报错会看到 `[KNOWLEDGE-SEARCH] FULLTEXT recall failed, falling back to LIKE` |
-| 向量检索不可用 | `knowledgeVectorStore` Bean 缺失或 PG 不可用：向量召回返回空并降级稀疏召回（FULLTEXT/LIKE）；ingest 会标记 failed，应用不崩溃（但 PG 启动失败仍会阻断启动，与现有 `pgVectorStore` 行为一致） |
+| 向量检索不可用 | `VECTOR_STORE_ENABLED=false`、无 embedding provider 或 PG 不可用/表缺失：向量召回 fail-open 返回空并降级稀疏召回（FULLTEXT/LIKE），日志 `[VECTOR-INDEX]` + 指标 `harness_vector_fallback_total`；ingest 会标记 failed（可 reindex），应用启动不被 PG 阻断（PG 连接池懒初始化、短连接超时） |
 | 精排很慢/失败 | 查看 `[RAG-RERANK]` 日志（已带 `model=`）；超时/异常/非法 JSON/所有 chunkId 无效均自动降级为 RRF 融合顺序（trace `rerank` outcome=`rerank_degraded`），可通过 `rerank-enabled=false` 或 `rerank-timeout-ms` 调整；默认 `rerank-model=deepseek-flash`（快速模型），若 provider 不支持该模型（或出现 `400 ... passed gpt-5-mini` 说明未解析到模型），请覆盖 `RAG_RERANK_MODEL` 或设空回退主模型 |
 | 精排后无结果（不注入） | `{"selected":[]}` 是**有效空**（outcome=`no_relevant`，日志 `no_relevant after rerank`）：表示候选均不相关，`KnowledgeService` 返回空、`RagContextBuilder` route=none 不注入，属于预期行为而非故障；若希望更宽松可调整提示词或关闭精排（`rerank-enabled=false` 走融合顺序） |
 | 注入内容太长/太短 | 调整 `inject-max-chars`（默认 4000）与 `inject-top-k`（默认 4）；日志 `[RAG-ROUTE]` 输出 route/strategy/injected/chars/tokens |
 | 工具没出现 | 确认 `uct8086.ai.rag.enabled=true` 且 `uct8086.ai.rag.tools-enabled=true`；启动日志 `knowledgeTools: true` |
 | consumed 去重异常 | Redis 不可用时工具仍正常返回（`[KNOWLEDGE-TOOL]` debug 日志），可通过 `consumed-dedup-enabled=false` 关闭 |
-| 向量维度不匹配 | 确认 `dimensions` 与 embedding 模型一致（bge-m3=1024）；变更维度需删除 `knowledge_chunk_vec` 表后重启由 `initializeSchema` 重建 |
+| 向量维度不匹配 | 确认 `uct8086.ai.vector.dimensions` 与 embedding 模型一致（bge-m3=1024）；写入/检索遇到维度不一致会记 `dimension_mismatch` 并跳过；变更维度需重建 `harness_vector_index` 表/索引并调用 `POST /api/knowledge/vectors/rebuild` 与 `POST /api/memory/vectors/rebuild` |
 | 库表缺少 knowledge 表 | 新库执行 `init.sql`；旧库执行 `migration_add_knowledge_v2.sql`（默认宿主机 MySQL 手动执行；可选内置 MySQL 模式也可重启 Compose 的 `mysql-migrate`） |
 
 ---
@@ -473,6 +528,11 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
 - `rag/TextChunkerTest`、`rag/KnowledgeIngestServiceTest`、`rag/KnowledgeVectorServiceTest`、
   `rag/KnowledgeServiceTest`、`rag/RagRerankerTest`、`rag/RagContextBuilderTest`、
   `rag/KnowledgeToolsTest`、`rag/KnowledgeToolRegistrationTest`、`rag/LegacyKnowledgeMigratorTest`
+- 派生向量层：`vector/PgDerivedVectorStoreTest`（派生列/不存原文/幂等跳过/模型维度变化/过滤下推/
+  fail-open/建表 SQL/标识符校验）、`vector/VectorBackfillServiceTest`（dryRun/force/重试/失败隔离/
+  knowledge+memory 重建）、`vector/VectorIndexSettingsTest`、`rag/KnowledgeVectorServiceFilterTest`、
+  `memory/MemoryVectorServiceFilterTest`、`api/HarnessControllerVectorRebuildTest`；
+  真实 PG 集成测试 `vector/PgVectorIntegrationTest` 仅在显式设置 `PGVECTOR_IT_URL` 时运行（默认跳过，CI 无 PG 不失败）
 - `core/engine/AgentEngineRagTest`、`core/prompt/PromptAssemblerKnowledgeTest`
 - `api/HarnessControllerKnowledgeTest`
 - 阶段 B：`rag/KnowledgeWikiServiceTest`、`rag/WikiBuildServiceTest`、`rag/RagContextBuilderWikiTest`、
@@ -650,6 +710,8 @@ warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]
 | `knowledge_delete` | 删除文档 | `documentId`、`chunksRemoved`、`vectorsRemoved`、`wikiStaleIds`、`status`、`reason` |
 | `knowledge_reindex` | 重建索引 | `documentId`、`version`、`chunksRemoved`、`vectorsRemoved`、`chunks`、`wikiStaleIds`、`status`、`error` |
 | `knowledge_migrate_legacy` | 旧 `vector_store` 历史知识迁移（`LegacyKnowledgeMigrator`） | `scanned`、`migrated`、`duplicate`、`skippedEmpty`、`failed`、`deletedLegacy`、`dryRun`、`durationMs`、`status`、`error` |
+| `vector_index` | `PgDerivedVectorStore` 建表/upsert/删除/检索降级（`name`=`schema_init`/`upsert`/`delete`/`search`） | `table`、`error`、`durationMs`、`status`（`degraded`） |
+| `vector_rebuild` | `VectorBackfillService` 回填/重建（`sourceType`=`knowledge_chunk`/`memory`） | `sourceType`、`scanned`、`indexed`、`skipped`、`failed`、`dryRun`、`force`、`durationMs`、`status`、`errors`（数量） |
 | `knowledge_tool.search` | `knowledge_search` 工具 | `query`、`topK`、`collection`、`hitIds`、`hitScores`、`consumedFiltered`、`chars`、`durationMs`、`error` |
 | `knowledge_tool.read` | `knowledge_read` 工具 | `chunkId`、`documentId`、`title`、`hitIds`、`chars`、`truncated`、`durationMs`、`error` |
 | `wiki_search` | `WikiSearchTool` | `query`、`topK`、`hitIds`、`scores`、`chars`、`durationMs`、`error` |
@@ -676,6 +738,12 @@ warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]
   `harness_knowledge_tool_total{tool,status}`、`harness_rag_search_duration_seconds`、
   `harness_knowledge_tool_duration_seconds{tool}`、`harness_wiki_build_total{status}`、
   `harness_wiki_build_duration_seconds{status}`。
+- 向量索引指标（`VectorIndexMetrics`，`/actuator/prometheus`）：`harness_vector_index_total{source_type,result}`
+  （`result=indexed|skipped|failed`）、`harness_vector_index_duration_seconds{source_type}`、
+  `harness_vector_search_total{source_type,result}`、`harness_vector_search_duration_seconds{source_type}`、
+  `harness_vector_delete_total{source_type,result}`、`harness_vector_fallback_total{operation,reason}`、
+  `harness_vector_rebuild_total{source_type,result}`、`harness_vector_rebuild_duration_seconds{source_type}`；
+  标签只含类型/结果/原因，不含 content/query/secret/embedding。
 
 ### 10.5 示例评测 SQL
 

@@ -26,7 +26,7 @@
 | 层 | 技术 |
 |---|---|
 | 后端 | Java 21、Spring Boot 4.0.0、Spring AI 2.0.0、Spring Security 7.x、MyBatis-Plus 3.5.17、Lombok、Jackson |
-| 持久化 | MySQL 8（业务/评测/Trace/成本/配置/审计）、Redis 7（缓存/锁/熔断/分布式 Registry）、PostgreSQL 17 + pgvector（`vector_store` 记忆向量、`knowledge_chunk_vec` 知识向量） |
+| 持久化 | MySQL 8（业务真相源/评测/Trace/成本/配置/审计）、Redis 7（缓存/锁/熔断/分布式 Registry）、PostgreSQL 17 + pgvector（派生向量索引 `harness_vector_index`，`source_type=knowledge_chunk|memory`；只存 embedding + 索引字段，不存原文） |
 | 模型/嵌入 | DeepSeek（OpenAI 兼容，主模型/辅助模型分离）、Ollama `bge-m3`（1024 维本地 Embedding） |
 | 可观测 | Spring Boot Actuator、Micrometer + Prometheus、`harness_trace_event` 全链路 Trace |
 | 前端 | Vue 3.4 + Vue Router 4 + Vite 5 + axios + marked/DOMPurify，生产 Nginx |
@@ -38,7 +38,7 @@
 browser ──▶ frontend(nginx:8081) ──▶ backend(9081)
                                       ├─▶ MySQL 8      (truth source / audit / eval / cost / trace)
                                       ├─▶ Redis 7      (cache / locks / breaker / registry / canary runtime)
-                                      ├─▶ PostgreSQL+pgvector (memory vectors / knowledge vectors)
+                                      ├─▶ PostgreSQL+pgvector (derived vector index only: knowledge_chunk / memory)
                                       ├─▶ Ollama bge-m3       (embedding)
                                       └─▶ DeepSeek API         (chat/judge/rerank/understanding)
 ```
@@ -99,7 +99,7 @@ browser ──▶ frontend(nginx:8081) ──▶ backend(9081)
 │ 存储与基础设施                                                         │
 │ MySQL：用户/会话/消息/记忆/历史/知识/技能/MCP/成本/Trace/评测/复核/工具日志│
 │ Redis：会话缓存/成本熔断/记忆锁/水位/SubagentRegistry/Canary锁与运行态  │
-│ pgvector：vector_store(记忆) + knowledge_chunk_vec(知识)；Ollama Embedding│
+│ pgvector：派生表 harness_vector_index（knowledge_chunk/memory，不存原文）；Ollama Embedding│
 └───────────────────────────────────────────────────────────────────────┘
 
 并行治理体系（评测与发布）：
@@ -252,7 +252,7 @@ ToolRegistry / 用户 MCP callbacks
 
 ## 7. 长期记忆子系统
 
-**数据模型**：`harness_memory`（`fact/preference/rule/summary`，`active/superseded/forgotten`，`importance 1-5`、`verified`、`sourceType`、`scope_type/scope_id`、`supersedes_id`、`content_hash`）+ `harness_memory_history`（append-only，可 restore）+ pgvector `vector_store`（type=memory，metadata userId）。
+**数据模型**：`harness_memory`（`fact/preference/rule/summary`，`active/superseded/forgotten`，`importance 1-5`、`verified`、`sourceType`、`scope_type/scope_id`、`supersedes_id`、`content_hash`）+ `harness_memory_history`（append-only，可 restore）为 MySQL 真相源；PostgreSQL 派生表 `harness_vector_index`（`source_type=memory`、`source_id=memoryId`、`user_id`、`scope_type/scope_id`、`embedding_model`、`dimensions`、`content_hash`、`metadata`、embedding，**不存原文**）。
 
 **写入与去重**：
 1. `MemorySanitizer` 归一化 + SHA-256 + 秘密检测（拒绝保存敏感信息）；
@@ -266,7 +266,7 @@ ToolRegistry / 用户 MCP callbacks
 - 所有变更写 history、同步向量；LLM 失败/空 plan 降级并保持水位推进。
 
 **维护与重建（P1 后）**：维护 cron（默认 03:30）与 `POST /api/memory/reorganize`（`dryRun=true` 预览、`maxMerges`/`limit` 可多轮收敛，返回 `exactMerged/semanticMerged/profileSummaryUpdated/profileFactsMerged/vectorsReindexed/activeBefore/activeAfter/merges/hasMore/remainingMergeable`）：
-- 补齐缺失向量（`reindexMissingVectors`）；
+- 补齐缺失/模型或维度过期向量（`reindexMissingVectors` 查询派生表当前用户/模型/维度已有 id）；也可调用 `POST /api/memory/vectors/rebuild` 全量幂等重建（dryRun/force/重试/指标）；
 - exact hash 合并 → 跨类别语义合并（向量候选 + 词面 Dice 候选阈值 0.25，包含判断 + MergeAdvisor，最多检查 80/合并 20/候选对 35）；
 - `MemoryProfileService` 合成分散 profile 事实成档案。
 
@@ -277,7 +277,7 @@ ToolRegistry / 用户 MCP callbacks
 
 ## 8. 知识库 RAG 与 Wiki
 
-**Ingest**：`/api/knowledge/ingest` → 规范化（`max-ingest-chars=200000`）→ 同 owner active SHA-256 幂等去重 → `TextChunker`（Markdown 章节/递归/overlap；child 800/overlap 120 向量化，parent 2000 仅扩展）→ MySQL `harness_knowledge_document/chunk` 真相源 → pgvector `knowledge_chunk_vec`（1024 维 bge-m3，metadata 白名单）；索引失败 `status=failed` 可 reindex。
+**Ingest**：`/api/knowledge/ingest` → 规范化（`max-ingest-chars=200000`）→ 同 owner active SHA-256 幂等去重 → `TextChunker`（Markdown 章节/递归/overlap；child 800/overlap 120 向量化，parent 2000 仅扩展）→ MySQL `harness_knowledge_document/chunk` 真相源 → 派生表 `harness_vector_index`（`source_type=knowledge_chunk`，1024 维 bge-m3，metadata 白名单，不存原文；`content_hash/model/dims` 相同跳过重算）；索引失败 `status=failed` 可 reindex，或 `POST /api/knowledge/vectors/rebuild` 按用户/collection 幂等重建。
 
 **Search / 注入**：权限/状态/collection 过滤（`visibility=shared/private + owner_user_id`）→ 向量召回（`recall-top-k=20` + threshold）→ MySQL FULLTEXT ngram 稀疏召回（失败/空回退 LIKE + 中英 bigram）→ RRF(k=60) → 回查 MySQL 二次过滤 → `RagReranker`（`deepseek-flash`，`rerank-top-n=4`，timeout 8000ms，严格校验候选 id；三种结果 `selected`/`no_relevant`/`rerank_degraded`）→ 父块扩展 → `RagContextBuilder` 注入（引用编号 + 安全声明）→ SSE/结果返回 `citations`。工具 `knowledge_search/read`、`wiki_search/read` 也走同一权限与 trace；`consumed` Redis 去重（TTL 1800s）。
 
@@ -316,7 +316,7 @@ ToolRegistry / 用户 MCP callbacks
 - 记忆 consolidation 锁/水位线 `harness:memory:*`；
 - SubagentRegistry 键、Canary 分布式锁 `harness:eval:canary:lock` 与当前运行态共享、记忆/评测分布式锁、上下文摘要压缩锁 `harness:session:summary:lock:{userId}:{sessionId}`（`RedisLockService`，Redis 不可用降级本地锁）等。
 
-**PostgreSQL + pgvector**：`vector_store`（记忆）与 `knowledge_chunk_vec`（知识）分开；维度 1024（bge-m3）；PgVectorConfig 手动管理独立数据源与 schema（排除 Spring AI 自动配置）；向量仅作召回索引，权限/状态/active 以 MySQL 为准。
+**PostgreSQL + pgvector（派生向量索引）**：`harness_vector_index` 单表承载 `source_type=knowledge_chunk|memory`（唯一约束 `(source_type, source_id)`），只存 embedding + 过滤/版本字段，**不存原文**；维度 1024（bge-m3）。`PgVectorConfig` 手动管理独立 PostgreSQL 数据源/连接池/schema（懒初始化、短超时、`uct8086.ai.vector.enabled` 开关，无法连接不影响主 MySQL DataSource/事务）；检索 SQL 下推 `source_type/status/user_id/visibility/collection/scope` 过滤并回 MySQL 二次校验；disabled/embedding 缺失/PG 故障/表缺失/维度或模型不一致均 fail-open 降级为 MySQL FULLTEXT/LIKE 词面检索（日志 `[VECTOR-INDEX]` + trace `vector_index`/`vector_rebuild` + `VectorIndexMetrics`）。幂等建表 SQL：`docker/postgres/init/02-vector-index.sql`；旧 `public.vector_store`/`knowledge_chunk_vec` 不读不删，可通过 rebuild API 从 MySQL 重建（迁移/回填/回滚见 deployment.md §6.1.1）。
 
 **迁移**：项目当前使用手工 SQL 迁移（`docker/mysql/init/init.sql` + `migration_*.sql`，`migrate.sh` 自动检测缺表/缺列），未引入 Flyway；新库执行 `init.sql`，旧库按 [deployment.md](./deployment.md) §6.1 顺序执行（含 `mcp_v1`、`eval_v2/v3/v4/v5/v6`、`tool_invocation_v1`、`context_summary_v1` 等）。原因与未来 Flyway baseline 方案见 deployment.md §6.1。
 
@@ -336,7 +336,7 @@ ToolRegistry / 用户 MCP callbacks
 
 ### 11.2 可观测性与成本
 - **Trace**：`TraceFilter` 生成/透传 `X-Trace-Id`；`TraceContextToolCallback` 保证工具线程继承 trace/user/session；`harness_trace_event` 记录全流程 stage + answerPreview/tokens/cost/turns；查询 API `/api/traces/{traceId}`、`/api/traces?sessionId=`。
-- **Metrics**：`ChatMetrics`（请求/错误/耗时/token/tool_calls/turns、rag 等）+ `HarnessObservabilityMetrics`（P1-B：`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`、`uct8086.context.compression/duration/summary_tokens`），低基数标签、安全 no-op；`/actuator/prometheus` 暴露（仍受登录保护，未放开匿名访问）。
+- **Metrics**：`ChatMetrics`（请求/错误/耗时/token/tool_calls/turns、rag 等）+ `HarnessObservabilityMetrics`（P1-B：`uct8086.tool.invocations/duration/retries/approvals/error_types`、`uct8086.agent.limits/model_retries`、`uct8086.subagent.events`、`uct8086.eval.canary.runs`、`uct8086.tool.invocation.stale_cleaned`、`uct8086.context.compression/duration/summary_tokens`）+ `VectorIndexMetrics`（`harness.vector.index/search/delete/fallback/rebuild` 计数与耗时，标签仅 source_type/result/reason），低基数标签、安全 no-op；`/actuator/prometheus` 暴露（仍受登录保护，未放开匿名访问）。
 - **成本**：`cost_usage` 明细 + SQL SUM；session/total 告警、user 硬限熔断（进入请求时 `assertQuota` → 429 + Redis breaker）；伪会话 `memory-consolidation/memory-merge/memory-profile/rag-rerank/rag-wiki-build/skill-routing/context-compression`；流式 `stream_options.include_usage`，缺失时 chars/2 估算兜底；无按模型分价、无请求中途成本熔断（P0-1 请求预算已覆盖主 Agent Loop）。
 - 指标清单/PromQL/MySQL SQL 报表见 [observability.md](./observability.md)；无生产历史指标数据（不编造）。
 
@@ -358,6 +358,7 @@ ToolRegistry / 用户 MCP callbacks
 | 评测 | 不支持业务写库副作用/完整 DB 重置/容器级隔离/写库断言；遗留 Outcome 字段 unsupported；Judge 人工复核单人覆盖无历史/多评委/仲裁，κ 无置信区间、小样本不稳定；A/B 无额外显著性检验；无前端实验页/独立 suite 校准页；无自动归因“召回正确答错”工具；无真实浏览器 E2E |
 | 记忆/RAG/上下文压缩 | 会话压缩已实现滚动摘要/版本 checkpoint/关键事实校验/脱敏/降级（边界：token 估算为近似、摘要只覆盖已归档段、最近 K 条不压缩、未做真实长会话基准指标与前端管理页、摘要 LLM 成本计入用户累计成本）；无跨文档语义冲突仲裁/全局版本冲突表；reorganize/history/restore 无前端 UI；语义合并不确定时保守（可能保留少量相似条目）；profile 默认 `category=profile`，其他类别不自动进档案 |
 | Secret/迁移 | 支持 `*_FILE`，无 Vault/KMS；未引入 Flyway（手工迁移 + 顺序/规范文档，未来需 baseline 演练） |
+| 向量索引 | PostgreSQL/pgvector 仅作 MySQL 真相源的派生索引（不存原文，可删除重建）；disabled/不可用时 fail-open 降级词面检索；变更 embedding 模型/维度需重建派生表并调用 rebuild API；旧 `public.vector_store`/`knowledge_chunk_vec` 保留不自动清理/迁移（提供 `migrate-legacy` 与 rebuild 路径） |
 | 发布 | 自动回滚仅镜像级，不包含 DB 数据/迁移/数据卷回滚；无蓝绿/K8s/发布审批工作流（仅可选 flag 门禁）；无生产延迟/成本/成功率历史指标报表（已提供指标与 SQL 采集基础） |
 
 ---

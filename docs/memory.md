@@ -42,7 +42,7 @@
                        └───────────────────┬─────────────────────────┘
                                            ▼
                       MySQL: harness_memory (truth) + harness_memory_history
-                      pgvector: vector_store (type=memory metadata, optional)
+                      pgvector: harness_vector_index (source_type=memory, 仅派生向量/索引字段，可选)
 
   Background           ┌─────────────────────────────────────────────┐
                        │ MemoryConsolidationService (@Scheduled cron)│
@@ -123,7 +123,10 @@
   - 该脚本**非幂等**（MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`），只需执行一次；重复执行会报列已存在。
   - 不影响在途的 `migration_add_session_state.sql`（针对 `harness_session.state_json`），两者可分别执行。
 - 没有 Flyway/Liquibase（项目现状），迁移依靠手工执行 SQL；应用启动不会自动建表（`spring.sql.init.mode: never`）。
-- pgvector 无需迁移：沿用 `vector_store` 表，记忆文档通过 metadata `type=memory` 与知识库文档区分；旧记忆文档即使缺少 `status/scopeType/scopeId` 元数据，也会按 `userId` 匹配并回 MySQL 校验为 active 后才返回。
+- **pgvector 派生索引（新）**：使用 `PostgreSQL + pgvector` 派生表 `harness_vector_index`（`uct8086.ai.vector.table`，默认 `public.harness_vector_index`；`source_type=memory` 与知识库 `knowledge_chunk` 共用表并由 `source_type` 隔离）。只存 embedding 与过滤/版本字段（`source_id=memoryId`、`user_id`、`scope_type/scope_id`、`category/kind`、`status`、`embedding_model`、`dimensions`、`content_hash`、`metadata`、时间戳），**不存记忆原文**；`harness_memory`/`harness_memory_history` 仍是唯一真相源。
+  - MySQL 无需改表。旧 `public.vector_store` 中历史记忆向量不再被读取；升级后调用 `POST /api/memory/vectors/rebuild`（或维护任务 reindex）从 MySQL 重建即可，旧表保留不删。
+  - 幂等 SQL 见 `docker/postgres/init/02-vector-index.sql`（默认 `vector(1024)` + 唯一约束 `(source_type, source_id)` + HNSW cosine 索引）；已有数据卷可手工执行或依赖 `VECTOR_AUTO_CREATE_SCHEMA=true` 自动建表。
+  - `VECTOR_STORE_ENABLED=false`/PG/embedding 不可用时 fail-open：`MemoryService.search` 回退 MySQL 关键词召回，save 走普通 insert，维护语义合并退化词面/exact，不阻塞主流程。变更维度或 embedding 模型需重建向量表/索引并调用重建 API。
 
 ## 4. 领域模型与服务
 
@@ -167,11 +170,12 @@
 
 ### 4.4 `MemoryVectorService`
 
-- `index(userId, entry)`：Document id = memory id（更新即覆盖），metadata 含 `type=memory/userId/memoryId/category/kind/status/scopeType/scopeId`；pgvector 不可用/异常仅 warn。
-- `delete(userId, memoryId)`：调用 `VectorStore.delete(List.of(memoryId))`，失败降级不抛错。
-- `search(userId, query, topK)`：代码层过滤 `type=memory`、`userId`、`status=active`（缺省按旧文档兼容）、user scope，再**从 MySQL 回查完整 `MemoryEntry`**（修复之前 `createdAt/updatedAt` 恒为 null；孤儿向量/已删除/跨用户行被丢弃）；MySQL 未配置时回退 metadata；pgvector 单次抓取量 `fetchTopK = min(100, max(topK*5, 20))` 有上限保护。
-- `findSimilar(userId, content, topK, threshold)`：供保存路径语义去重/维护语义合并使用的相似召回；`threshold` clamp 到 `0..1` 并传给 `SearchRequest.similarityThreshold(...)`，`fetchTopK = min(100, max(topK*5, 20))`，同样按 type/user/active/scope 过滤并回查 MySQL；pgvector 不可用、embedding/检索异常、空白内容或 `topK<=0` 均返回空列表（不抛异常）。
-- `reindexMissingVectors(userId[, activeEntries])`：缺失向量补建。通过 `@Qualifier("pgVectorJdbcTemplate") JdbcTemplate` 执行 `SELECT DISTINCT metadata->>'memoryId' FROM public.vector_store WHERE metadata->>'type'='memory' AND metadata->>'userId'=? AND metadata->>'memoryId' IS NOT NULL` 获取该用户已有向量 id 集合；仅对 active、属于该用户 scope 且缺失的 memory 调用 `index` 补齐（不重复索引已有向量）。pgvector/JdbcTemplate 不可用、SQL 查询异常、单条索引异常均只 warn 并跳过（返回成功补齐数），日志 `[MEMORY-INDEX] reindex userId=... active=... existingInVector=... missing=... indexed=...`。
+- `index(userId, entry)` / `indexWithResult(userId, entry, force)`：写入派生表（`source_type=memory`，`source_id=memory id`，幂等 upsert）。metadata 含 `type=memory/userId/memoryId/category/kind/status/scopeType/scopeId/contentHash`；内容未变（同 `content_hash/embedding_model/dimensions`）跳过重算，`force=true` 强制重算；不存原文。`AgentEngine`/服务只从 MySQL 回查正文。向量层关闭/不可用/异常仅 warn 或返回失败计数，不抛错阻塞写入。
+- `delete(userId, memoryId)`：按 `source_id` 从派生表删除（`VectorStore.delete(List.of(memoryId))`），失败降级不抛错；`forget/merge/supersede/deletePermanently` 均同步删除，`restore`/`update` 重新 upsert。
+- `search(userId, query, topK)`：通过 `FilteredVectorStore` 在 SQL 层下推 `source_type=memory AND status=active AND user_id=:userId AND (scope_type IS NULL OR scope_type='user') AND (scope_id IS NULL OR scope_id=:userId)`，再在代码层做同样过滤并**从 MySQL 回查完整 `MemoryEntry`**（孤儿/已删除/跨用户行丢弃）；pgvector 单次抓取量 `fetchTopK = min(100, max(topK*5, 20))`；`vector-search-enabled=false` 或向量索引 disabled 时不发起检索，由 MySQL 关键词召回兜底。
+- `findSimilar(userId, content, topK, threshold)`：语义去重/维护召回，`threshold` clamp 到 `0..1` 并传 `SearchRequest.similarityThreshold(...)`；同样下推用户/状态/scope 过滤并回查 MySQL；pgvector 不可用、embedding/检索异常、空白内容或 `topK<=0` 均返回空列表（不抛异常）。
+- `reindexMissingVectors(userId[, activeEntries])`：缺失向量补建。通过 `@Qualifier("pgVectorJdbcTemplate") JdbcTemplate` 查询派生表该用户已有 `source_id` 集合（配置了 `HarnessProperties` 时同时按当前 `embedding_model`/`dimensions` 过滤，使旧模型/维度向量被重新生成；默认 SQL 常量为 `SELECT DISTINCT source_id FROM public.harness_vector_index WHERE source_type='memory' AND user_id=CAST(? AS BIGINT)`）；仅对 active、属于该用户 scope 且缺失/过期的 memory 调用 `index` 补齐。pgvector/JdbcTemplate 不可用、SQL 查询异常、单条索引异常均只 warn 并跳过（返回成功补齐数），日志 `[MEMORY-INDEX] reindex userId=... active=... existingInVector=... missing=... indexed=...`。
+- `VectorBackfillService.rebuildMemory(userId, dryRun, force)` + `POST /api/memory/vectors/rebuild`：按用户从 MySQL active 行全量回填/重建向量，幂等（跳过未变）、逐条失败隔离、`VECTOR_RETRY_COUNT` 重试、`dryRun` 只扫描不写、统计 `{success, scanned, indexed, skipped, failed, durationMs, errors?}`，日志 `[VECTOR-REBUILD]` + trace `vector_rebuild` + 指标 `harness_vector_rebuild_total`；embedding 模型或维度切换后使用。
 
 ### 4.5 `MemoryContextBuilder`（注入块）
 
@@ -235,7 +239,7 @@
 - `@Scheduled(cron = "${uct8086.ai.memory.maintenance-cron:0 30 3 * * *}")`；`enabled && maintenance-enabled` 才执行；`maintainAllUsers` 逐个启用用户执行并隔离失败。
 - `maintainUser(userId)` 返回总合并行数（exact + semantic + profile facts merged）；`maintainUserDetailed(userId)` 等价于 `maintainUserDetailed(userId, dryRun=false, maxMerges=null)`；`maintainUserDetailed(userId, dryRun, maxMergesOverride)` 返回 `MaintenanceStats(exactMerged, semanticMerged, profileSummaryUpdated, profileFactsMerged, activeBefore, activeAfter, vectorsReindexed, dryRun, maxMerges, remainingMergeable, hasMore, mergesTotal, merges, profilePreview)`，供 `POST /api/memory/reorganize` 返回分项统计、合并对与收敛提示；`maxMergesOverride` 必须为正整数（≤0 抛 `IllegalArgumentException` → API 400；注意 memory/maintenance 关闭时会在参数校验前直接返回空统计）。
 - 维护分三阶段（`maintainUserDetailed`）：
-  0. **reindex（`maintenance-reindex-vectors-enabled`，默认开启；仅真实运行，dryRun 不写向量）**：调用 `MemoryVectorService.reindexMissingVectors(userId)` 在合并前为 active 且缺失的向量补齐索引，日志/统计 `vectorsReindexed`；补齐后后续 `findSimilar` 才能看到旧记忆。
+0. **reindex（`maintenance-reindex-vectors-enabled`，默认开启；仅真实运行，dryRun 不写向量）**：调用 `MemoryVectorService.reindexMissingVectors(userId)` 在合并前为 active 且缺失/模型或维度过期的向量补齐索引（查询派生表 `harness_vector_index` 当前用户/模型/维度已有 id），日志/统计 `vectorsReindexed`；补齐后后续 `findSimilar` 才能看到旧记忆。
   1. **exact（原逻辑）**：读取 active 行，跳过 `kind=summary`；按 `content_hash`（缺失时现算）分组，keeper 为 verified > importance > 最早创建 > id 最小，其余 `mergeDuplicate`（`actor=maintenance`, reason `duplicate content_hash`），记录合并对 `{keeperId, duplicateId, action="exact", reason}`；
   2. **semantic（`maintenance-semantic-enabled`）**：`MemoryService.listActive(userId)` 取 active 记忆，**覆盖所有非 summary、非 profile-category 的类别（preference/rule/project/general/…）且不要求 category 相同，支持跨类别相似合并**；profile facts 留给档案聚合阶段、summary 不做普通合并；最多检查 `maintenance-semantic-max-memories`（默认 80）条；**候选来源 = 向量 `findSimilar(threshold/topK)` + 词面相似补充**：对 active eligible 记忆归一化（去空白/标点、小写）后以中文 bigram + 英文 token 特征计算 Dice 相似度（`MemoryLexicalSimilarity`），超过 `maintenance-semantic-lexical-threshold`（默认 0.25）的候选对按分数降序取前 `maintenance-semantic-max-candidate-pairs`（默认 35，扫描上限 500 条）并双向映射到各记忆；两者按 id 合并去重（向量顺序优先，词面候选按分数补入）；先做确定性包含判断（双向包含取更完整内容，action=`CONTAINMENT`），否则调用共享 `MemoryMergeAdvisor` 决策（`SKIP/UPDATE/MERGE`）；选择 keeper（verified > importance > source trust > updatedAt > 内容更长 > 非 general 优先 > id）；若合并内容/importance/category/kind 有变化则 `MemoryService.update` 更新 keeper（保留非 general 分类/升级 general、importance 取大），再 `mergeDuplicate` 其他 duplicate（`actor=maintenance`, reason `semantic maintenance: ...`），记录合并对 `{keeperId, duplicateId, action, reason}`；已合并/已处理 id 不重复处理；单用户每轮合并次数受 `maxMerges`（参数覆盖或 `maintenance-semantic-max-merges` 默认 20）限制；单条失败隔离；达到限制或 `maintenance-semantic-max-memories` 后返回 `hasMore` 与 `remainingMergeable`（近似剩余候选对 = 向量相似候选对 ∪ 词面候选对，不调用 LLM，便于后续以更大 `maxMerges`/再次调用收敛）；日志 `[MEMORY-MAINTENANCE] userId=... semantic dryRun=... inspected=... merged=... lexicalThreshold=... remainingMergeable=... hasMore=...`；
   3. **profile（`profile-summary-enabled`）**：调用 `MemoryProfileService.synthesizeProfileSummaryOutcome(userId, ACTOR_MAINTENANCE, null)` 重建/更新 profile summary 并把 `sourceMemoryIds` 中的 profile 事实 `mergeDuplicate` 进 summary（清理已有分散 profile 事实；返回 profileSummaryUpdated/profileFactsMerged 计入统计，实际合并的 fact id 记录为 `{keeperId=summaryId, duplicateId=factId, action="profile-merge", reason}`）。
@@ -370,7 +374,7 @@ Advisor usage 记入 `CostTracker` 会话 `memory-merge`（userId 取自 `incomi
 
 **阶段（`maintainUserDetailed`）**
 
-0. **reindex（`maintenance-reindex-vectors-enabled=true`，仅非 dryRun）**：`MemoryVectorService.reindexMissingVectors(userId)` 通过 `pgVectorJdbcTemplate` 查询 `public.vector_store` 中该用户已有 `memoryId`（`metadata->>'type'='memory'`），只对 active、同用户 scope 且缺失的 memory 调 `index` 补齐，返回 `vectorsReindexed`；失败只 warn 不抛错。
+0. **reindex（`maintenance-reindex-vectors-enabled=true`，仅非 dryRun）**：`MemoryVectorService.reindexMissingVectors(userId)` 通过 `pgVectorJdbcTemplate` 查询派生表 `harness_vector_index` 中该用户已有 `source_id`（`source_type='memory'`，配置了属性时叠加当前 `embedding_model`/`dimensions`），只对 active、同用户 scope 且缺失/过期的 memory 调 `index` 补齐，返回 `vectorsReindexed`；失败只 warn 不抛错。
 1. **exact**：active 记忆跳过 `kind=summary`，按 `content_hash`（缺失现算）分组；keeper 按 verified > importance > 最早创建 > id 最小；其余 `mergeDuplicate`（`actor=maintenance`，旧行 `superseded` + history `merge`），合并对 `action="exact"`。
 2. **semantic（`maintenance-semantic-enabled=true`）**：覆盖所有**非 summary、非 profile-category** 的 active 记忆（preference/rule/project/general 等），**允许跨类别合并**；profile facts 留给档案阶段。候选来源：
    - 向量：`findSimilar(userId, content, semantic-dedupe-top-k, semantic-dedupe-similarity-threshold)`；
@@ -525,6 +529,8 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 | `maintenance-semantic-max-candidate-pairs` | `35` | 词面相似候选对按分数取前 N（默认 35；扫描最多 500 条 active 记忆） |
 | `consolidation-model` | `${MEMORY_CONSOLIDATION_MODEL:}`（默认空） | 记忆整理模型；空 = 主模型；显式 `OpenAiChatOptions(temperature=0, maxTokens=2000)` |
 
+> 向量索引的连接/开关/表名/维度/重试等全局配置见 [configuration.md](./configuration.md)「向量索引（PostgreSQL + pgvector 派生）」`uct8086.ai.vector.*`（`VECTOR_*` 环境变量）；`harness_memory` 始终是记忆真相源，PG 仅存派生向量索引。
+
 兼容说明：既有 `max-history-messages`、`memory-file` 字段保持不变；曾声明但未实现/未消费的 `context-compression`、`compression-threshold` 已移除（会话压缩未实现，历史仅按 `max-history-messages` 截断）；`uct8086.ai.memory.consolidation-cron` 继续生效。`HarnessProperties.Memory` 同步绑定上述属性，`@Scheduled` 直接解析 Environment 占位符。
 
 **环境变量与 Compose 透传**
@@ -553,6 +559,7 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 | `GET /api/memory/{id}/history` | 当前用户某条记忆的 append-only 历史（newest first），返回 `MemoryHistoryEntry` 列表 |
 | `POST /api/memory/{id}/restore` | 将 forgotten/superseded 记忆恢复为 active（重建向量 + history `restore`） |
 | `POST /api/memory/reorganize` | 当前用户手动整理：缺失向量补齐（非 dryRun）+ exact hash 合并 + 跨类别语义合并（向量 + 词面候选）+ profile summary 合成/重建；可选查询参数 `dryRun=true`（不落库、不补向量，仅返回候选合并/LLM 决策与 `profilePreview`）、`maxMerges=N`（或别名 `limit=N`，覆盖本轮语义合并上限，≤0 → 400）；返回 `{exactMerged, semanticMerged, profileSummaryUpdated, profileFactsMerged, activeBefore, activeAfter, vectorsReindexed, mergedTotal, dryRun, maxMerges, remainingMergeable, hasMore, mergesTotal, merges:[{keeperId, duplicateId, action, reason}], profilePreview?}`（`merges` 最多 100 条，`mergesTotal` 为完整计数）；无需管理员权限，错误映射沿用 `GlobalExceptionHandler`（400/500） |
+| `POST /api/memory/vectors/rebuild` | 从 MySQL 真相源重建当前用户 active 记忆向量；可选 body `{dryRun, force}`；返回 `{success, sourceType:"memory", scanned, indexed, skipped, failed, durationMs, errors?}`；幂等、失败隔离、带重试；embedding 模型/维度切换或从旧 `vector_store` 升级后使用；无需管理员权限 |
 
 鉴权沿用 `SecurityConfig`：除公开路径外全部要求登录 Cookie token；`CurrentUser.requireId()` 绑定用户，所有操作按当前用户隔离。
 
@@ -562,7 +569,7 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 
 统一标签：`[MEMORY-INJECT]`（上下文构建/注入，含 `profileSummary=`）、`[MEMORY-SEARCH]`、`[MEMORY-SIMILAR]`（相似召回不可用）、`[MEMORY-SAVE]`（新增/更新/exact 去重/semantic merge/supersede）、`[MEMORY-FORGET]`、`[MEMORY-RESTORE]`、`[MEMORY-HISTORY]`、`[MEMORY-CONSOLIDATE]`（含 `existingContext`、`op=...`、结束计数）、`[MEMORY-MAINTENANCE]`（含 semantic/profile 分项）、`[MEMORY-MERGE-ADVISOR]`、`[MEMORY-PROFILE]`、`[MEMORY-INDEX]`。日志不输出记忆原文，只输出用户/id/action/计数/usage。
 
-v1 暂未接入 Micrometer 指标（设计标注可选），也暂未提供注入 token/hit-rate 的持久化统计表；检索命中已通过 `access_count/last_accessed_at` 记录。
+除记忆业务日志外，向量索引接入 `VectorIndexMetrics`（`harness_vector_index_total`/`harness_vector_search_total`/`harness_vector_delete_total`/`harness_vector_fallback_total`/`harness_vector_rebuild_total` 及 duration，标签仅 source_type/result/reason，不含原文/secret/embedding）；向量降级/失败同时写 trace `vector_index`/`vector_rebuild`。检索命中仍通过 `access_count/last_accessed_at` 记录。
 
 ## 9. 测试
 
@@ -582,6 +589,9 @@ v1 暂未接入 Micrometer 指标（设计标注可选），也暂未提供注�
 | `MemoryProfileServiceTest` | 查找主 summary、新建/更新 canonical summary 并合并旧 summary、synthesis 调 LLM+白名单 sourceIds+合并事实+usage `memory-profile`+**显式快速模型/options 断言**、无事实/LLM 失败/非法/秘密→0、空 sourceIds 不删 facts、非法/重复 id/异常隔离、开关关闭 no-op |
 | `MemoryToolsTest` | userId 从 session 上下文解析并忽略模型传参、secret 拒绝、参数/kind 校验、importance 截断、topic→category 回退、search topK 上限/默认值/输出格式、forget 按 id/按 fact（唯一/精确/歧义）、无会话错误 |
 | `MemoryVectorServiceTest` | 索引 metadata、向量结果按 type/user/status/scope 过滤并回查 MySQL、跨用户/已删除/孤儿丢弃、空白/不可用降级、删除容错、异常降级、**findSimilar 过滤/阈值传递与 clamp/不可用或异常返回空**、**reindexMissingVectors 仅补缺失 active 且校验用户/scope、JDBC/向量/加载异常降级** |
+| `MemoryVectorServiceFilterTest` | 派生表过滤下推（userId/status/scope）、`contentHash` metadata、disabled store fail-open（search/index/delete/reindex）、配置属性下 reindex 按当前模型/维度查询 |
+| `vector/PgDerivedVectorStoreTest` | 派生表只写 embedding/索引字段不存原文、幂等跳过未变、模型/维度变化重算、维度不匹配拒绝、过滤 SQL 下推、PG/embedding 失败 fail-open、HNSW/唯一约束 DDL、标识符校验 |
+| `vector/VectorBackfillServiceTest` | 按用户重建 knowledge/memory 向量、dryRun/force、逐项重试与失败隔离、不可用降级、统计/指标/trace |
 | `MemoryLexicalSimilarityTest` | 中文近义偏好/OAH 项目描述 Dice 召回、标点/大小写归一化、英文 token 重叠、单字/空输入边界 |
 | `MemoryMaintenanceServiceTest` | 重复组合并保留 verified keeper、缺失 hash 现算、禁用跳过、定时遍历仅启用用户、**reindex 开头补齐/开关/dryRun 不写**、**语义包含合并 keeper 更新+mergeDuplicate**、**LLM advisor 语义合并**、**跨类别语义合并（preference vs general）与合并对 action/reason 报告**、**词面候选召回中文近义偏好与 OAH 项目并交给 advisor**、**向量/词面候选去重**、**summary/profile 跳过普通语义合并**、**dryRun 仅返回 exact/semantic/词面/profilePreview 候选不写库**、**maxMerges 限制 + hasMore/remainingMergeable（含词面候选估算）**、**非法 maxMerges 拒绝**、**profile synth 调用与分项统计 map** |
 | `MemoryReorganizeControllerTest` | `POST /api/memory/reorganize` 认证当前用户、返回分项 stats、`dryRun`/`maxMerges`/`limit` 参数与 `merges/profilePreview/hasMore/remainingMergeable` 返回、非法 limit→400、IllegalArgument/MemoryValidation→400、未认证不调用 service、null stats 安全 |

@@ -1,6 +1,8 @@
 # 容器化部署指南（一键部署）
 
 `java-harness` 支持通过 Docker Compose 一键部署完整前后端及依赖。**默认模式直连宿主机本地 MySQL（`host.docker.internal:3306`）**，容器编排只包含 `postgres`/pgvector + `redis` + `backend` + `frontend` 4 个服务；没有本地 MySQL 的机器可追加可选 override 文件，额外启动内置 `mysql` + `mysql-migrate`（映射 `127.0.0.1:3307`）。
+
+> 存储定位：**MySQL = 业务真相源**（知识文档/chunk 原文、版本、权限、Memory 事实/历史等）；**PostgreSQL + pgvector = 派生向量索引**（只存 embedding 与必要过滤/版本字段，不存原文，可随时从 MySQL 重建）。向量索引默认写入 `public.harness_vector_index`（`docker/postgres/init/02-vector-index.sql` 幂等建表），旧 `public.vector_store` / `knowledge_chunk_vec` 不再用于新读写且不会被自动删除。
 本文档覆盖一键脚本、两种 MySQL 模式、端口、配置、日志、停止/重置以及已有数据库的迁移。
 
 ## 1. 部署拓扑
@@ -50,6 +52,7 @@
   - 本仓库根目录当前不含 `.env`，deploy 脚本首次运行会从 `.env.example` 复制生成；请按本机宿主机 MySQL 实际凭据核对 `MYSQL_*`。
 - **可选内置 MySQL（没有本地 MySQL 的机器）**：无需宿主机 MySQL，通过 `-BundledMysql` / `--bundled-mysql` 或 `docker-compose.bundled-mysql.yml` 启动自带的 `mysql`（8.0）+ `mysql-migrate` 容器。
 - （可选）宿主机 Ollama + `bge-m3` 模型，用于 Embedding / RAG / 记忆向量检索；未启动 Ollama 时后端仍可启动和对话，RAG 与记忆向量检索会优雅降级（日志 WARN），不会导致主流程不可用。
+- 向量索引表由 `docker/postgres/init/02-vector-index.sql` 在新数据卷首次启动时幂等创建；已有数据卷可手工执行（见 §6）或依赖 `VECTOR_AUTO_CREATE_SCHEMA=true` 应用首次使用时自动建表。`VECTOR_STORE_ENABLED=false` 可完全关闭语义向量索引，仅保留 MySQL FULLTEXT/LIKE 词面检索。
 - LLM API Key（DeepSeek，`SPRING_AI_OPENAI_API_KEY`）。
 
 ## 3. 一键部署
@@ -241,6 +244,14 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml ps
 | `POSTGRES_USER` | `postgres` | pgvector/PostgreSQL 用户 |
 | `POSTGRES_PASSWORD` | `321432` | PostgreSQL 密码 |
 | `POSTGRES_DB` | `postgres` | PostgreSQL 数据库 |
+| `VECTOR_STORE_ENABLED` | `true` | pgvector 派生向量索引总开关；`false` = 不连 PG 写向量、降级为词面/全文检索（不阻塞主链路） |
+| `VECTOR_SCHEMA` / `VECTOR_TABLE` | `public` / `harness_vector_index` | 派生向量表 schema/表名（标识符校验，非法回退默认值） |
+| `VECTOR_DIMENSIONS` | `1024` | 向量维度（须与 embedding 模型一致；bge-m3=1024；改变需重建表/索引并回填） |
+| `VECTOR_EMBEDDING_ENABLED` / `VECTOR_EMBEDDING_MODEL` | `true` / 空 | 是否允许生成 embedding；模型名留空回退 `uct8086.ai.rag.embedding-model`（bge-m3） |
+| `VECTOR_DEFAULT_TOP_K` / `VECTOR_SIMILARITY_THRESHOLD` | `20` / `0.0` | 直接调用向量层的默认 topK / 相似度阈值（RAG/Memory 仍以各自配置为准） |
+| `VECTOR_AUTO_CREATE_SCHEMA` | `true` | 首次向量操作时自动幂等创建 extension/表/索引；失败只 warn 并 fail-open |
+| `VECTOR_MAX_POOL_SIZE` / `VECTOR_CONNECTION_TIMEOUT_MS` | `5` / `3000` | 独立 PostgreSQL 连接池大小 / 连接超时（毫秒，避免 PG 故障拖慢主链路） |
+| `VECTOR_RETRY_COUNT` / `VECTOR_RETRY_BACKOFF_MS` | `1` / `200` | 回填/重建逐项重试次数（0..5）与退避（毫秒） |
 | `EVAL_ALLOWED_USERS` | `mofete` | 允许访问 `/api/eval/**` 的用户名（逗号分隔；不按角色放行） |
 | `EVAL_USERNAME` | `mofete` | 评测专用账号（fixture/trial 执行；CI 门禁脚本默认用户名） |
 | `EVAL_PASSWORD` | `mofete123`（仅脚本默认） | eval-gate 门禁脚本登录密码（`.env.example` 有示例；生产请改密码/用 secret，勿提交 `.env`） |
@@ -266,6 +277,7 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml ps
 - 旧版 `.env` 中的 `MYSQL_ROOT_PASSWORD` 已改为 `BUNDLED_MYSQL_ROOT_PASSWORD`（仅 bundled 模式使用）；旧变量不会影响默认宿主机模式，但请按 `.env.example` 新模板核对。
 - **评测/Canary 环境变量透传**：`docker-compose.yml` 已显式把 `CONVERSATION_LLM_MODEL`、`RAG_RERANK_MODEL`、`EVAL_ALLOWED_USERS`、`EVAL_USERNAME`、`EVAL_JUDGE_MODEL`、`EVAL_KEEP_WORKSPACE`、`EVAL_CANARY_*`（ENABLED/CRON/SUITE/EPOCHS/NAME_PREFIX/POLL_INTERVAL_MS/TIMEOUT_MS/WEBHOOK_URL/ALERT_FORMAT/ALERT_ON_GATE_FAIL/ALERT_ON_REGRESSION/ALERT_ON_RUN_ERROR/ALERT_COOLDOWN_SECONDS/DASHBOARD_URL）注入 `backend` 容器；在 `.env` 中配置后执行 `deploy` 或 `docker compose up -d` 即可生效（容器配置变化会重建）。例外：`EVAL_PASSWORD` 供 `deploy.sh`/`deploy.ps1` 从 `.env` 读取用于门禁登录，直接运行 `scripts/eval-gate.*` 时需在进程环境变量提供；`EVAL_BASE_URL` 只从 shell 环境或 `--eval-base-url`/`-EvalBaseUrl` 读取（脚本不解析 `.env`）；`EVAL_WORKSPACE_ROOT`、`EVAL_SUITE_DIR`、`EVAL_USER_ID` 在 `application.yml` 中为注释占位符，需取消注释或通过 `JAVA_OPTS -D` 传入。`EVAL_USERNAME` 同时供 deploy/门禁脚本与后端容器使用。额外覆盖/其他变量仍可在 `docker-compose.override.yml` 添加；本机 `mvn spring-boot:run`/IDE 启动可直接使用环境变量。示例见 6.5。
 - 后端连接串已改为环境变量驱动（`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`PGVECTOR_HOST`、`PGVECTOR_PORT`、`PGVECTOR_DB`、`PGVECTOR_USER`、`PGVECTOR_PASSWORD`），未设置时仍回退本机默认值（`MYSQL_HOST` 未设置时为 `127.0.0.1`），兼容本机直接 `mvn spring-boot:run` 开发；Compose 默认注入 `MYSQL_HOST=host.docker.internal`、`MYSQL_PORT=3306`。
+- 向量索引连接仍由 `PGVECTOR_HOST/PORT/DB/USER/PASSWORD` 驱动（Compose 已透传到 backend，映射到独立 PostgreSQL 数据源，不影响主 MySQL DataSource/事务）；可选 `VECTOR_URL`/`VECTOR_USER`/`VECTOR_PASSWORD` 可通过 `docker-compose.override.yml` 或 `JAVA_OPTS -Duct8086.ai.vector.*` 覆盖。`VECTOR_*` 开关/表名/维度/池参数由 Compose 显式注入 backend，`.env.example` 已给出默认值；修改后重新 `deploy`/`docker compose up -d` 生效。
 - 应用日志目录由 `LOG_DIR` 控制：本地默认 `./logs`（相对启动工作目录），容器内由 Dockerfile/Compose 固定为 `/app/logs`，并通过 `LOG_HOST_DIR` 挂载到宿主机（默认 `./logs`）。日志格式/级别/滚动策略见 [configuration.md](./configuration.md)。
 - 如需更换 npm/maven 镜像源：前端可在构建时传 `--build-arg NPM_REGISTRY=...` / `PNPM_VERSION=...`；后端编辑 `docker/maven-settings.xml`。
 - MCP 服务器配置已持久化到 MySQL 表 `harness_mcp_server`（按 `user_id` 隔离），不再写入容器内 `.uct8086/mcp-servers/{userId}.json`，容器重建后不会丢失；旧版 JSON 文件会在后端启动时只读自动导入（仅当该用户在 DB 中尚无任何 MCP 配置时导入，旧文件保留不删除）。旧库需先按第 6 节执行 `migration_add_mcp_v1.sql` 建表。
@@ -325,7 +337,7 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml ps
 | `SPRING_DATA_REDIS_PASSWORD_FILE` | `spring.data.redis.password` |
 | `SPRING_AI_OPENAI_API_KEY_FILE` / `OPENAI_API_KEY_FILE` | `spring.ai.openai.api-key` |
 | `MYSQL_PASSWORD_FILE` | `MYSQL_PASSWORD`（application.yml 占位符）；无显式 env 时也映射 `spring.datasource.password` |
-| `REDIS_PASSWORD_FILE` / `PGVECTOR_PASSWORD_FILE` | 对应 `REDIS_PASSWORD` / `PGVECTOR_PASSWORD` 占位符（后者无显式 env 时映射 `pgvector.datasource.password`） |
+| `REDIS_PASSWORD_FILE` / `PGVECTOR_PASSWORD_FILE` | 对应 `REDIS_PASSWORD` / `PGVECTOR_PASSWORD` 占位符（`PGVECTOR_PASSWORD` 被 `uct8086.ai.vector.password` 的连接配置消费；无显式 env 时也映射旧 `pgvector.datasource.password`） |
 | 其他 `*_FILE` | 去掉 `_FILE` 后的字面量属性（`SPRING_*` 另映射规范化 kebab 属性） |
 
 文件读取规则：UTF-8；去除首尾空白/末尾换行（保留内部内容）；空文件、缺失、目录/非普通文件、超过 64 KiB、
@@ -568,6 +580,40 @@ docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d -
   保留/替换 `migrate.sh` 为 Flyway 一次性任务并保留最终 schema 校验；在未完成 baseline 演练与回滚方案前不要切换。
 - **本批次替代保障**：`migrate.sh` 缺列/缺表检测与最终校验保留；本节列出全部脚本与顺序；README/deployment 迁移
   步骤同步更新；新库/旧库升级路径均有明确文档与验证 SQL。迁移脚本无破坏性删除/重命名操作。
+
+### 6.1.1 PostgreSQL + pgvector 派生向量索引（迁移 / 回填 / 回滚）
+
+**原则**：MySQL 业务表结构**不迁移、不修改**（知识文档/chunk、Memory 真相表/历史表等继续留在 MySQL）；PostgreSQL 仅承载派生向量索引，且可随时删除并从 MySQL 重建。
+
+1. **幂等建表 SQL**：`docker/postgres/init/02-vector-index.sql`（`CREATE EXTENSION IF NOT EXISTS vector`、`CREATE TABLE IF NOT EXISTS public.harness_vector_index`、唯一约束 `(source_type, source_id)`、过滤索引、HNSW `vector_cosine_ops` 索引；默认 `vector(1024)`）。
+   - 新数据卷：`postgres` 容器首次初始化自动执行 `docker/postgres/init/*.sql`，无需手工操作。
+   - 已有数据卷：init 脚本不会自动重跑，手工执行（可重复、幂等）：
+
+     ```bash
+     docker exec -i java-harness-postgres psql -U postgres -d postgres \
+       < docker/postgres/init/02-vector-index.sql
+     ```
+
+     或保持默认 `VECTOR_AUTO_CREATE_SCHEMA=true`，应用首次向量操作时自动幂等建表/建索引（失败只 warn 并 fail-open，不阻断启动）。
+2. **升级后回填/重建**（任选其一或都执行，均幂等、可重复）：
+   - 应用 API（需登录，当前用户维度）：
+     - `POST /api/knowledge/vectors/rebuild`，可选 body `{collection?, dryRun?, force?}`：扫描当前用户自有 + 历史无 owner 共享知识文档的 active child chunks，跳过未变内容（`content_hash/model/dimensions` 一致），失败逐文档隔离并重试；`dryRun=true` 只统计不写。
+     - `POST /api/memory/vectors/rebuild`，可选 body `{dryRun?, force?}`：扫描当前用户 active 记忆，幂等 upsert/重建；`force=true` 强制重算。
+   - 历史知识向量（仅旧 `public.vector_store` 中无 `type=knowledge` 的行）：`POST /api/knowledge/migrate-legacy`（支持 `{limit, dryRun}` 分批）迁移到 MySQL 真相源 + 新派生表，成功后删除旧行；旧记忆向量无需迁移，直接调用 memory rebuild 从 MySQL 重建即可。
+   - 旧 `public.vector_store` / `knowledge_chunk_vec` 保留不删，可作为回滚/对照数据；新检索不再读取它们。
+3. **变更 embedding 模型或维度**：
+   - 同步更新 `VECTOR_DIMENSIONS` / `VECTOR_EMBEDDING_MODEL`（或 `uct8086.ai.rag.embedding-model`）与 Ollama 模型；`vector(N)` 列不可原地变更，需要重建表：
+
+     ```bash
+     # 确认已备份/可重建后（只影响派生索引，不影响 MySQL 真相源）
+     docker exec -i java-harness-postgres psql -U postgres -d postgres \
+       -c "DROP TABLE IF EXISTS public.harness_vector_index;"
+     ```
+
+   - 重启/等待应用自动建表或再次执行 `02-vector-index.sql`（按新维度调整 `vector(N)`/脚本注释），然后按用户调用 `POST /api/knowledge/vectors/rebuild` 与 `POST /api/memory/vectors/rebuild` 重新生成向量。旧模型/维度的向量在检索 SQL 中会被过滤掉（不会误召回），重建期间词面/全文检索仍可用。
+4. **回滚**：
+   - 一级回滚：`.env` 设置 `VECTOR_STORE_ENABLED=false` 并 `docker compose up -d backend`，应用不创建 PG 向量池/不写向量，RAG/Memory 自动降级为 MySQL 词面/全文检索，主链路不受影响。
+   - 二级回滚：确认无需语义检索后可 `DROP TABLE public.harness_vector_index;`（仅删除派生索引）；MySQL 业务表与旧 `public.vector_store`/`knowledge_chunk_vec` 均不受影响。恢复时重新开启开关并执行回填/重建即可。
 
 ### 默认模式：宿主机 MySQL 手动升级（推荐路径）
 
@@ -974,7 +1020,7 @@ $env:DEPLOY_FAKE='1'; .\deploy.ps1 -DryRun
 - **宿主机 `./logs` 没有日志或容器报权限错误**：确认 `.env` 的 `LOG_HOST_DIR` 指向的目录存在且可写；后端以 uid/gid `10001` 运行，Linux 下执行 `sudo chown -R 10001:10001 logs`（或 `chmod o+wx logs`）后重启后端（`docker compose restart backend`）。若通过 `docker compose up` 手动启动且目录不存在，Docker 可能以 root 创建该目录，同样需要处理权限。也可用 `docker compose logs backend` / `docker compose exec backend ls -l /app/logs` 进一步确认。
 - **日志占用磁盘过多**：日志保留 30 天且历史总大小上限 5GB；可删除历史滚动文件 `logs/uct8086-ai.20*.log`，或按需调小 `src/main/resources/logback-spring.xml` 的 `maxHistory` / `totalSizeCap`。
 - **`mysql-migrate` 失败（仅 bundled 模式）**：查看 `docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs mysql-migrate`；确认 `harness_session` 表存在；若使用已有数据卷且数据卷内账号与 `.env` 的 `BUNDLED_MYSQL_*` 不一致，需用 root 登录容器手动同步账号或重置 `mysql-data`（默认宿主 MySQL 模式不运行 `mysql-migrate`，迁移脚本需按第 6 节手动执行）。
-- **Ollama**：未在 Compose 中启动；默认通过 `host.docker.internal:11434` 访问宿主机 Ollama。未运行 Ollama 时对话主流程可用，但知识库 RAG / 记忆向量检索不可用（相关异常捕获后降级）。
+- **Ollama / pgvector**：Ollama 未在 Compose 中启动；默认通过 `host.docker.internal:11434` 访问。未运行 Ollama、`VECTOR_STORE_ENABLED=false` 或 PG 不可用时，对话主流程与 MySQL 词面/全文检索仍可用，向量召回 fail-open 降级为空（日志 WARN + `harness_vector_fallback_total` 指标），不会阻塞聊天/知识库/RAG。向量表缺失可执行 `docker/postgres/init/02-vector-index.sql` 或开启 `VECTOR_AUTO_CREATE_SCHEMA=true`。
 - **前端 `dist` / `node_modules`**：已通过 `.dockerignore` 排除，镜像内始终重新构建。
 - **Windows 脚本**：`deploy.ps1` 仅使用 ASCII 输出以兼容 Windows PowerShell 5.1；`deploy.sh` 为 LF 行尾，可在 Git Bash / WSL / Linux 运行。
 - **评测菜单不可见 / `/eval` 被重定向 / 评测 API 403**：确认当前登录账号在 `EVAL_ALLOWED_USERS`（默认 `mofete`）名单内、`/api/auth/me` 返回 `canEvaluate=true`；`admin`/`Cruise` 无评测权限（不按 `ROLE_ADMIN` 放行）。若名单修改后仍未生效，检查变量是否真正进入 backend 容器（见第 4 节透传说明）。

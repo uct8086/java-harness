@@ -99,4 +99,23 @@ public interface KnowledgeDocumentMapper extends BaseMapper<KnowledgeDocumentEnt
             WHERE id = #{id} AND deleted_at IS NULL
             """)
     int markDeleted(@Param("id") String id, @Param("now") LocalDateTime now);
+
+    /**
+     * Active documents eligible for a vector backfill/rebuild for one user: documents
+     * owned by the user plus legacy owner-less shared documents. Optional collection filter.
+     */
+    @Select("""
+            <script>
+            SELECT * FROM harness_knowledge_document
+            WHERE status = 'active'
+              AND deleted_at IS NULL
+              AND (owner_user_id = #{ownerUserId} OR owner_user_id IS NULL)
+              <if test="collection != null and collection != ''">
+                AND `collection` = #{collection}
+              </if>
+            ORDER BY created_at ASC
+            </script>
+            """)
+    List<KnowledgeDocumentEntity> findActiveForRebuild(@Param("ownerUserId") Long ownerUserId,
+                                                       @Param("collection") String collection);
 }

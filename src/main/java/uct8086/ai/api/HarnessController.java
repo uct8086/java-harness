@@ -59,6 +59,8 @@ import uct8086.ai.observability.TraceRecorder;
 import uct8086.ai.observability.TraceContextHolder;
 import uct8086.ai.tasks.BackgroundTask;
 import uct8086.ai.tasks.TaskManager;
+import uct8086.ai.vector.VectorBackfillService;
+import uct8086.ai.vector.VectorRebuildResult;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -115,6 +117,9 @@ public class HarnessController {
 
     @Autowired(required = false)
     private LegacyKnowledgeMigrator legacyKnowledgeMigrator;
+
+    @Autowired(required = false)
+    private VectorBackfillService vectorBackfillService;
 
     @Autowired(required = false)
     private ToolApprovalService toolApprovalService;
@@ -628,6 +633,31 @@ public class HarnessController {
         return stats == null ? Map.of() : stats.toMap();
     }
 
+    /**
+     * Backfill/rebuild the current user's memory vectors from the MySQL truth source.
+     * Idempotent (unchanged rows are skipped unless {@code force=true}); {@code dryRun=true}
+     * only scans candidates without writing.
+     */
+    @PostMapping("/memory/vectors/rebuild")
+    public Map<String, Object> rebuildMemoryVectors(
+            @RequestBody(required = false) VectorRebuildRequest request) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        boolean dryRun = request != null && Boolean.TRUE.equals(request.dryRun());
+        boolean force = request != null && Boolean.TRUE.equals(request.force());
+        if (vectorBackfillService == null) {
+            return VectorRebuildResult.failureMap("vector rebuild service unavailable");
+        }
+        try {
+            VectorRebuildResult result = vectorBackfillService.rebuildMemory(userId, dryRun, force);
+            return result.toMap();
+        } catch (Exception e) {
+            log.warn("Memory vector rebuild failed userId={}: {}", userId, e.getMessage());
+            return VectorRebuildResult.failureMap(
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        }
+    }
+
     // ========== Tasks ==========
 
     @GetMapping("/tasks")
@@ -819,6 +849,33 @@ public class HarnessController {
     }
 
     /**
+     * Backfill/rebuild the current user's knowledge chunk vectors from the MySQL truth
+     * source (owned documents plus legacy owner-less shared documents), optionally scoped
+     * to one collection. Idempotent; {@code dryRun=true} only scans candidates.
+     */
+    @PostMapping("/knowledge/vectors/rebuild")
+    public Map<String, Object> rebuildKnowledgeVectors(
+            @RequestBody(required = false) VectorRebuildRequest request) {
+        Long userId = CurrentUser.requireId();
+        TraceContextHolder.updateUser(userId);
+        boolean dryRun = request != null && Boolean.TRUE.equals(request.dryRun());
+        boolean force = request != null && Boolean.TRUE.equals(request.force());
+        String collection = request != null ? request.collection() : null;
+        if (vectorBackfillService == null) {
+            return VectorRebuildResult.failureMap("vector rebuild service unavailable");
+        }
+        try {
+            VectorRebuildResult result =
+                    vectorBackfillService.rebuildKnowledge(userId, collection, dryRun, force);
+            return result.toMap();
+        } catch (Exception e) {
+            log.warn("Knowledge vector rebuild failed userId={}: {}", userId, e.getMessage());
+            return VectorRebuildResult.failureMap(
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        }
+    }
+
+    /**
      * Migrate historical knowledge vectors from the legacy {@code public.vector_store}
      * table into the MySQL truth source + isolated knowledge vector table. Synchronous;
      * always returns HTTP 200 JSON (failure responses carry {@code ok=false + error}).
@@ -872,6 +929,9 @@ public class HarnessController {
      * (clamped to 1..500), {@code dryRun} defaults to {@code false}.
      */
     public record LegacyMigrationRequest(Integer limit, Boolean dryRun) {}
+
+    /** Optional payload for {@code POST /api/knowledge/vectors/rebuild} / memory rebuild. */
+    public record VectorRebuildRequest(String collection, Boolean dryRun, Boolean force) {}
 
     // ========== Knowledge Wiki (LLM Wiki, phase B) ==========
 

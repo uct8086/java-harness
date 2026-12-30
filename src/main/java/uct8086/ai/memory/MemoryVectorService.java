@@ -9,6 +9,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import uct8086.ai.core.config.HarnessProperties;
+import uct8086.ai.vector.FilteredVectorStore;
+import uct8086.ai.vector.PgDerivedVectorStore;
+import uct8086.ai.vector.VectorIndexSettings;
+import uct8086.ai.vector.VectorQueryFilter;
+import uct8086.ai.vector.VectorStoreControl;
+import uct8086.ai.vector.VectorUpsertResult;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -49,26 +56,29 @@ public class MemoryVectorService {
     public static final String METADATA_STATUS = "status";
     public static final String METADATA_SCOPE_TYPE = "scopeType";
     public static final String METADATA_SCOPE_ID = "scopeId";
+    public static final String METADATA_CONTENT_HASH = "contentHash";
 
     /** Upper bound for the number of documents fetched from pgvector per search. */
     static final int MAX_FETCH_TOP_K = 100;
 
-    /** Existing memory vector ids for one user (metadata filter, user-scoped). */
+    /** Existing memory vector ids for one user (derived index table, user-scoped). */
     public static final String EXISTING_MEMORY_IDS_SQL =
-            "SELECT DISTINCT metadata->>'memoryId' AS memory_id FROM public.vector_store "
-                    + "WHERE metadata->>'type' = 'memory' "
-                    + "AND metadata->>'userId' = ? "
-                    + "AND metadata->>'memoryId' IS NOT NULL";
+            "SELECT DISTINCT source_id FROM public.harness_vector_index "
+                    + "WHERE source_type = 'memory' "
+                    + "AND user_id = CAST(? AS BIGINT)";
 
     private final MemoryMapper memoryMapper;
 
     @Autowired(required = false)
-    @Qualifier("pgVectorStore")
+    @Qualifier("harnessVectorStore")
     private VectorStore vectorStore;
 
     @Autowired(required = false)
     @Qualifier("pgVectorJdbcTemplate")
     private JdbcTemplate pgVectorJdbcTemplate;
+
+    @Autowired(required = false)
+    private HarnessProperties properties;
 
     public MemoryVectorService(MemoryMapper memoryMapper) {
         this.memoryMapper = memoryMapper;
@@ -81,13 +91,23 @@ public class MemoryVectorService {
         tryIndex(userId, entry);
     }
 
-    private boolean tryIndex(Long userId, MemoryEntry entry) {
-        if (entry == null || entry.id() == null || entry.content() == null || entry.content().isBlank()) {
-            return false;
+    /**
+     * Index/upsert one memory and return detailed counts. Unchanged rows (same content
+     * hash/model/dimensions) are skipped unless {@code force} is true; disabled index is a
+     * successful no-op.
+     */
+    public VectorUpsertResult indexWithResult(Long userId, MemoryEntry entry, boolean force) {
+        if (entry == null || entry.id() == null || entry.id().isBlank()
+                || entry.content() == null || entry.content().isBlank()) {
+            return VectorUpsertResult.failure(1, "invalid memory entry");
         }
         if (vectorStore == null) {
             log.warn("Vector store unavailable; memory not indexed: {}", entry.id());
-            return false;
+            return VectorUpsertResult.failure(1, "vector store unavailable");
+        }
+        if (vectorStore instanceof VectorStoreControl control && !control.isEnabled()) {
+            log.info("[MEMORY-INDEX] vector index disabled; memory not indexed: {}", entry.id());
+            return VectorUpsertResult.ok(0, 1);
         }
         try {
             Map<String, Object> metadata = new HashMap<>();
@@ -99,15 +119,29 @@ public class MemoryVectorService {
             metadata.put(METADATA_STATUS, entry.status());
             metadata.put(METADATA_SCOPE_TYPE, entry.scopeType());
             metadata.put(METADATA_SCOPE_ID, entry.scopeId());
+            if (entry.contentHash() != null && !entry.contentHash().isBlank()) {
+                metadata.put(METADATA_CONTENT_HASH, entry.contentHash());
+            }
             Document doc = new Document(entry.id(), entry.content(), metadata);
-            vectorStore.add(List.of(doc));
-            log.info("[MEMORY-INDEX] Indexed memory id={} category={} kind={} userId={} into pgvector",
+            VectorUpsertResult result;
+            if (vectorStore instanceof PgDerivedVectorStore derived) {
+                result = derived.upsert(List.of(doc), force);
+            } else {
+                vectorStore.add(List.of(doc));
+                result = VectorUpsertResult.ok(1, 0);
+            }
+            log.info("[MEMORY-INDEX] indexed={} skipped={} failed={} memory id={} category={} kind={} userId={}",
+                    result.indexed(), result.skipped(), result.failed(),
                     entry.id(), entry.category(), entry.kind(), userId);
-            return true;
+            return result;
         } catch (Exception e) {
             log.warn("Failed to index memory {} for user {}", entry.id(), userId, e);
-            return false;
+            return VectorUpsertResult.failure(1, e.getMessage());
         }
+    }
+
+    private boolean tryIndex(Long userId, MemoryEntry entry) {
+        return indexWithResult(userId, entry, false).success();
     }
 
     /**
@@ -152,6 +186,10 @@ public class MemoryVectorService {
             log.warn("[MEMORY-INDEX] pgvector unavailable, skip vector backfill (userId={})", userId);
             return 0;
         }
+        if (vectorStore instanceof VectorStoreControl control && !control.isAvailable()) {
+            log.warn("[MEMORY-INDEX] vector index disabled/unavailable, skip vector backfill (userId={})", userId);
+            return 0;
+        }
         if (pgVectorJdbcTemplate == null) {
             log.warn("[MEMORY-INDEX] pgVectorJdbcTemplate unavailable, skip vector backfill (userId={})", userId);
             return 0;
@@ -159,8 +197,19 @@ public class MemoryVectorService {
         String userIdStr = String.valueOf(userId);
         Set<String> existingIds = new HashSet<>();
         try {
-            List<String> rows = pgVectorJdbcTemplate.queryForList(
-                    EXISTING_MEMORY_IDS_SQL, String.class, userIdStr);
+            List<String> rows;
+            if (properties != null) {
+                String sql = "SELECT DISTINCT source_id FROM "
+                        + VectorIndexSettings.fullTable(properties)
+                        + " WHERE source_type = 'memory' AND user_id = CAST(? AS BIGINT)"
+                        + " AND embedding_model = ? AND dimensions = ?";
+                rows = pgVectorJdbcTemplate.queryForList(sql, String.class, userIdStr,
+                        VectorIndexSettings.embeddingModel(properties),
+                        VectorIndexSettings.dimensions(properties));
+            } else {
+                rows = pgVectorJdbcTemplate.queryForList(
+                        EXISTING_MEMORY_IDS_SQL, String.class, userIdStr);
+            }
             if (rows != null) {
                 for (String id : rows) {
                     if (id != null && !id.isBlank()) {
@@ -212,6 +261,10 @@ public class MemoryVectorService {
             log.warn("Vector store unavailable; memory not removed from index: {}", memoryId);
             return;
         }
+        if (vectorStore instanceof VectorStoreControl control && !control.isEnabled()) {
+            log.info("[MEMORY-INDEX] vector index disabled; memory not removed from index: {}", memoryId);
+            return;
+        }
         try {
             vectorStore.delete(List.of(memoryId));
             log.info("[MEMORY-INDEX] Deleted memory id={} userId={} from pgvector", memoryId, userId);
@@ -256,6 +309,10 @@ public class MemoryVectorService {
             log.warn("[MEMORY-SEARCH] pgvector unavailable, skip memory retrieval (userId={})", userId);
             return List.of();
         }
+        if (vectorStore instanceof VectorStoreControl control && !control.isEnabled()) {
+            log.debug("[MEMORY-SEARCH] vector index disabled, skip memory retrieval (userId={})", userId);
+            return List.of();
+        }
         if (query == null || query.isBlank() || topK <= 0) {
             return List.of();
         }
@@ -267,7 +324,9 @@ public class MemoryVectorService {
                     ? SearchRequest.builder().query(query).topK(fetchTopK).build()
                     : SearchRequest.builder().query(query).topK(fetchTopK)
                             .similarityThreshold(similarityThreshold).build();
-            List<Document> docs = vectorStore.similaritySearch(request);
+            List<Document> docs = vectorStore instanceof FilteredVectorStore filtered
+                    ? filtered.similaritySearch(request, VectorQueryFilter.memory(userId))
+                    : vectorStore.similaritySearch(request);
             if (docs == null) {
                 docs = List.of();
             }
@@ -367,6 +426,7 @@ public class MemoryVectorService {
     }
 
     public boolean isAvailable() {
-        return vectorStore != null;
+        return vectorStore != null
+                && (!(vectorStore instanceof VectorStoreControl control) || control.isAvailable());
     }
 }

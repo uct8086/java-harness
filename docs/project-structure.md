@@ -71,13 +71,24 @@
 - `MemoryEntity` / `MemoryMapper`、`MemoryHistoryEntity` / `MemoryHistoryMapper` — `harness_memory` 与 `harness_memory_history`（append-only 审计）持久化
 - `MemoryService` — 编排门面：sanitize/hash、exact hash 去重、语义去重（`findSimilar` + `MemoryTextMatcher` 包含合并 + `MemoryMergeAdvisor`）、history/向量同步、`forget`/`restore`/`supersede`/`mergeDuplicate`、相关性优先混合检索
 - `MemorySanitizer`、`MemoryTextMatcher`、`MemoryLexicalSimilarity`、`MemoryLlmJson`、`MemoryProfileRules`、`MergeDecision` — 安全检查/包含判断/词面 Dice/LLM JSON 解析/档案规则/合并决策模型
-- `MemoryVectorService` — 记忆向量化写入 pgvector、按 userId 相关检索、`findSimilar` 语义相似召回、`reindexMissingVectors` 缺失向量补齐
+- `MemoryVectorService` — 记忆向量写入派生表 `harness_vector_index`（source_type=memory，幂等 upsert/跳过未变、不存原文）、按 userId 下推过滤检索、`findSimilar` 语义相似召回、`reindexMissingVectors` 缺失/过期向量补齐、`indexWithResult`
 - `MemoryContextBuilder` — system prompt 注入（active profile summary 优先 → relevant → pinned，硬预算 3500 字符、总条数 ≤ 8）
 - `MemoryConsolidationService` / `ConsolidationPlan` / `MemoryContextSelector` — 定时/手动增量整理（Redis 锁 + 水位线、现有记忆上下文、`ADD/UPDATE/MERGE/SUPERSEDE/SKIP` + `profileSummary`）
 - `MemoryMergeAdvisor` — 语义合并 LLM 决策（快速模型 `semantic-dedupe-model`、虚拟线程超时、失败回落 ADD）
 - `MemoryProfileService` — 用户档案 summary 合成/upsert/合并（`profile-categories`、`kind=summary`）
 - `MemoryMaintenanceService` — 定时维护与 `POST /api/memory/reorganize`（补齐向量、exact 去重、跨类别语义合并、profile 合成、dryRun/maxMerges/合并对统计）
 - `MemorySaveTool` / `MemorySearchTool` / `MemoryForgetTool` — `memory_save` / `memory_search` / `memory_forget` Agent 工具
+
+## vector
+
+派生向量索引层（PostgreSQL + pgvector；MySQL 为业务真相源，PG 只存 embedding + 索引字段，不存原文）：
+
+- `PgDerivedVectorStore` — 统一派生向量表 `harness_vector_index`（`source_type=knowledge_chunk|memory`）的 VectorStore/FilteredVectorStore/VectorStoreControl 实现：幂等 upsert（`content_hash+embedding_model+dimensions` 未变跳过、force 强制）、按 source_id 删除、SQL 下推 source_type/status/user/visibility/collection/scope 过滤与 cosine 相似度检索、懒初始化幂等建表（extension/表/唯一约束/过滤索引/HNSW）、PG/embedding 故障 fail-open、日志/trace/指标（不打印原文/secret/embedding）
+- `VectorQueryFilter` / `FilteredVectorStore` / `VectorStoreControl` / `VectorUpsertResult` / `VectorRebuildResult` — 过滤条件、可选能力接口、结果模型
+- `VectorIndexSettings` — `uct8086.ai.vector.*` 有效值解析与标识符校验（schema/table/维度/模型/池/重试/默认阈值）
+- `VectorIndexMetrics` — `harness.vector.index/search/delete/fallback/rebuild` 计数与耗时（`VectorIndexMetrics`）
+- `VectorBackfillService` — 按用户/collection 从 MySQL 回填/重建知识或记忆向量（幂等、dryRun/force、逐项重试与失败隔离、统计/日志/trace/指标）；API：`POST /api/knowledge/vectors/rebuild`、`POST /api/memory/vectors/rebuild`
+- `LegacyPublicVectorStore` — 旧 `public.vector_store` 删除适配器（仅供 `LegacyKnowledgeMigrator` 迁移后删除旧行，不创建/读取旧表）
 
 ## tasks
 
@@ -189,11 +200,12 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 - `src/main/resources/eval/suites/context-compression.yaml` — 长对话上下文压缩评测套件（早期数字/日期/权限口径 + 多轮填充 + 追问；断言关键事实与 `context_compress` trace；说明前置层仅作用于 `role=TOOL` 历史、由单测覆盖）；
 - `docker/mysql/init/migration_add_context_summary_v1.sql` — `harness_session_summary` 建表（幂等），同步 `init.sql` 与 `migrate.sh` 缺表检测；
 - 文档 `docs/context-compression.md`（五层治理对照、前置层设计/配置/格式/指标/边界、摘要设计与公式/schema/校验降级/API/评测/边界）。
+- 派生向量索引迁移：`docker/postgres/init/02-vector-index.sql`（幂等建 extension/表/唯一约束/过滤索引/HNSW，默认 `public.harness_vector_index`）；MySQL 业务表结构不变，向量可随时从 MySQL 重建（见 deployment.md §6.1.1）。
 
 ## sandbox / 配置
 
 - `uct8086.ai.sandbox` — Bash 沙箱可插拔执行器（见 core.sandbox）
-- `uct8086.ai.config.SecretFileEnvironmentPostProcessor` — 通用 `*_FILE` Secret 文件读取（Spring Boot 4 `org.springframework.boot.EnvironmentPostProcessor`，`META-INF/spring.factories` 注册；`SPRING_DATASOURCE_PASSWORD_FILE` 等映射、显式 env > 文件 > `application.yml`、内容不入日志）；`RedisConfig`、`PgVectorConfig` 等
+- `uct8086.ai.config.SecretFileEnvironmentPostProcessor` — 通用 `*_FILE` Secret 文件读取（Spring Boot 4 `org.springframework.boot.EnvironmentPostProcessor`，`META-INF/spring.factories` 注册；`SPRING_DATASOURCE_PASSWORD_FILE` 等映射、显式 env > 文件 > `application.yml`、内容不入日志）；`RedisConfig`、`MySqlJdbcConfig`（@Primary MySQL JdbcTemplate，避免与向量 JdbcTemplate 混淆）、`PgVectorConfig`（独立 PostgreSQL 连接池/`pgVectorJdbcTemplate`/`harnessVectorStore`/`pgVectorStore` 旧表删除适配器）等
 
 ## app
 
