@@ -29,12 +29,12 @@ import uct8086.ai.core.prompt.PromptAssembler;
 import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.ToolExecutionService;
 import uct8086.ai.core.tool.ToolRegistry;
-import uct8086.ai.mcp.McpConnectionManager;
-import uct8086.ai.memory.MemoryVectorService;
+import uct8086.ai.mcp.service.McpConnectionManager;
+import uct8086.ai.memory.service.MemoryVectorService;
 import uct8086.ai.metrics.ChatMetrics;
 import uct8086.ai.metrics.HarnessObservabilityMetrics;
 import uct8086.ai.observability.TraceRecorder;
-import uct8086.ai.skills.SkillRegistry;
+import uct8086.ai.skills.service.SkillRegistry;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;

@@ -34,24 +34,24 @@ import uct8086.ai.core.tools.FileWriteTool;
 import uct8086.ai.core.tools.GlobTool;
 import uct8086.ai.core.tools.GrepTool;
 import uct8086.ai.core.tools.FileReadTool;
-import uct8086.ai.memory.MemoryForgetTool;
-import uct8086.ai.memory.MemorySaveTool;
-import uct8086.ai.memory.MemorySearchTool;
-import uct8086.ai.memory.MemoryService;
-import uct8086.ai.rag.KnowledgeReadTool;
-import uct8086.ai.rag.KnowledgeSearchTool;
-import uct8086.ai.rag.KnowledgeService;
-import uct8086.ai.rag.KnowledgeWikiService;
-import uct8086.ai.rag.WikiReadTool;
-import uct8086.ai.rag.WikiSearchTool;
+import uct8086.ai.memory.tool.MemoryForgetTool;
+import uct8086.ai.memory.tool.MemorySaveTool;
+import uct8086.ai.memory.tool.MemorySearchTool;
+import uct8086.ai.memory.service.MemoryService;
+import uct8086.ai.rag.tool.KnowledgeReadTool;
+import uct8086.ai.rag.tool.KnowledgeSearchTool;
+import uct8086.ai.rag.knowledge.KnowledgeService;
+import uct8086.ai.rag.wiki.KnowledgeWikiService;
+import uct8086.ai.rag.tool.WikiReadTool;
+import uct8086.ai.rag.tool.WikiSearchTool;
 import uct8086.ai.sandbox.SandboxCommand;
 import uct8086.ai.sandbox.SandboxCommandResult;
 import uct8086.ai.sandbox.SandboxCommandRunner;
 import uct8086.ai.core.session.SessionManager;
-import uct8086.ai.skills.SkillLoadTool;
-import uct8086.ai.skills.SkillRegistry;
-import uct8086.ai.skills.SkillRetriever;
-import uct8086.ai.skills.SkillSearchTool;
+import uct8086.ai.skills.tool.SkillLoadTool;
+import uct8086.ai.skills.service.SkillRegistry;
+import uct8086.ai.skills.retrieval.SkillRetriever;
+import uct8086.ai.skills.tool.SkillSearchTool;
 
 /**
  * Verifies strict tool JSON schemas (output + validation) and business validation:

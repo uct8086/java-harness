@@ -1,7 +1,7 @@
 package uct8086.ai.core.engine;
 
 import uct8086.ai.common.model.TokenUsage;
-import uct8086.ai.rag.RagCitation;
+import uct8086.ai.rag.context.RagCitation;
 import java.util.List;
 
 /**

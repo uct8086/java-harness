@@ -8,7 +8,7 @@ import org.springframework.stereotype.Component;
 import uct8086.ai.common.enums.ToolCategory;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
-import uct8086.ai.coordinator.SubagentRegistry;
+import uct8086.ai.coordinator.registry.SubagentRegistry;
 import uct8086.ai.core.session.SessionManager;
 
 /**

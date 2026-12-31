@@ -20,7 +20,7 @@ import uct8086.ai.eval.model.TrialEvidence.TraceEventEvidence;
 import uct8086.ai.eval.model.TrialEvidence.TurnEvidence;
 import uct8086.ai.eval.model.TrialRecord;
 import uct8086.ai.eval.model.Verdict;
-import uct8086.ai.rag.RagCitation;
+import uct8086.ai.rag.context.RagCitation;
 
 import java.time.Instant;
 import java.util.ArrayList;

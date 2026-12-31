@@ -1,7 +1,7 @@
 package uct8086.ai.eval.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import uct8086.ai.rag.RagCitation;
+import uct8086.ai.rag.context.RagCitation;
 
 import java.util.ArrayList;
 import java.util.Collections;

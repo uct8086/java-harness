@@ -29,8 +29,8 @@ import org.springframework.context.ApplicationContext;
 import uct8086.ai.common.enums.PermissionMode;
 import uct8086.ai.common.model.ToolExecutionContext;
 import uct8086.ai.common.model.ToolResult;
-import uct8086.ai.coordinator.AgentScope;
-import uct8086.ai.coordinator.OrchestrationMode;
+import uct8086.ai.coordinator.model.AgentScope;
+import uct8086.ai.coordinator.model.OrchestrationMode;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.conversation.QueryRewriteService;
 import uct8086.ai.core.cost.CostTracker;
@@ -40,10 +40,10 @@ import uct8086.ai.core.session.SessionManager;
 import uct8086.ai.core.tool.HarnessTool;
 import uct8086.ai.core.tool.ToolExecutionService;
 import uct8086.ai.core.tool.ToolRegistry;
-import uct8086.ai.mcp.McpConnectionManager;
-import uct8086.ai.memory.MemoryVectorService;
+import uct8086.ai.mcp.service.McpConnectionManager;
+import uct8086.ai.memory.service.MemoryVectorService;
 import uct8086.ai.metrics.ChatMetrics;
-import uct8086.ai.skills.SkillRegistry;
+import uct8086.ai.skills.service.SkillRegistry;
 
 /**
  * Verifies P1 phase A depth propagation/exclusion in the engine: at max depth the

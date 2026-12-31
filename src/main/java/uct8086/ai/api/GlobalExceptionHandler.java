@@ -11,10 +11,10 @@ import uct8086.ai.common.exception.ContextCompressionException;
 import uct8086.ai.common.exception.SessionNotFoundException;
 import uct8086.ai.common.exception.Uct8086Exception;
 import uct8086.ai.eval.model.EvalError;
-import uct8086.ai.memory.MemoryValidationException;
-import uct8086.ai.rag.KnowledgeNotFoundException;
-import uct8086.ai.rag.KnowledgeValidationException;
-import uct8086.ai.skills.SkillNotFoundException;
+import uct8086.ai.memory.model.MemoryValidationException;
+import uct8086.ai.rag.model.KnowledgeNotFoundException;
+import uct8086.ai.rag.model.KnowledgeValidationException;
+import uct8086.ai.skills.model.SkillNotFoundException;
 
 import java.util.Map;
 

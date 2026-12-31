@@ -142,9 +142,9 @@ class PostgresSchemaSqlTest {
     void mapperSqlUsesPostgresDialect() throws Exception {
         List<String> mapperFiles = List.of(
                 "src/main/java/uct8086/ai/persistence/SessionMapper.java",
-                "src/main/java/uct8086/ai/rag/KnowledgeDocumentMapper.java",
-                "src/main/java/uct8086/ai/rag/KnowledgeChunkMapper.java",
-                "src/main/java/uct8086/ai/rag/KnowledgeWikiMapper.java",
+                "src/main/java/uct8086/ai/rag/persistence/KnowledgeDocumentMapper.java",
+                "src/main/java/uct8086/ai/rag/persistence/KnowledgeChunkMapper.java",
+                "src/main/java/uct8086/ai/rag/persistence/KnowledgeWikiMapper.java",
                 "src/main/java/uct8086/ai/eval/persistence/EvalCustomCaseMapper.java",
                 "src/main/java/uct8086/ai/eval/persistence/EvalCanaryEventMapper.java"
         );
@@ -157,7 +157,7 @@ class PostgresSchemaSqlTest {
                     .doesNotContain("ON DUPLICATE KEY")
                     .doesNotContain("LIMIT #{offset}, #{limit}");
         }
-        String chunk = read("src/main/java/uct8086/ai/rag/KnowledgeChunkMapper.java");
+        String chunk = read("src/main/java/uct8086/ai/rag/persistence/KnowledgeChunkMapper.java");
         assertThat(chunk)
                 .contains("word_similarity")
                 .contains("LIKE CONCAT('%', LOWER(#{query}), '%')");

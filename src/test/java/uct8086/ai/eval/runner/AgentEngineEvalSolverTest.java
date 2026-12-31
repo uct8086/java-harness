@@ -8,7 +8,7 @@ import org.mockito.ArgumentCaptor;
 import uct8086.ai.auth.entity.UserEntity;
 import uct8086.ai.auth.mapper.UserMapper;
 import uct8086.ai.common.model.TokenUsage;
-import uct8086.ai.coordinator.AgentScope;
+import uct8086.ai.coordinator.model.AgentScope;
 import uct8086.ai.core.config.HarnessProperties;
 import uct8086.ai.core.engine.AgentEngine;
 import uct8086.ai.core.engine.AgentLoopResult;

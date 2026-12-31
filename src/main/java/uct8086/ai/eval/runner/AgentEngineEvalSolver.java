@@ -13,7 +13,7 @@ import uct8086.ai.core.engine.AgentEngine;
 import uct8086.ai.core.engine.AgentLoopResult;
 import uct8086.ai.core.engine.AgentRunOptions;
 import uct8086.ai.core.session.SessionManager;
-import uct8086.ai.coordinator.AgentScope;
+import uct8086.ai.coordinator.model.AgentScope;
 import uct8086.ai.eval.model.EvalCase;
 import uct8086.ai.eval.model.TrialEvidence;
 import uct8086.ai.eval.service.EvalAccessService;

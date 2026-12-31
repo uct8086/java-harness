@@ -9,7 +9,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
-import uct8086.ai.api.EvalController;
+import uct8086.ai.eval.controller.EvalController;
 import uct8086.ai.api.GlobalExceptionHandler;
 import uct8086.ai.auth.entity.AuthUserPrincipal;
 import uct8086.ai.eval.service.EvalAccessService;

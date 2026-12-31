@@ -16,7 +16,7 @@ import uct8086.ai.eval.model.EvalSuite;
 import uct8086.ai.eval.model.GateConfig;
 import uct8086.ai.eval.model.GraderDescriptor;
 import uct8086.ai.eval.model.RunManifest;
-import uct8086.ai.mcp.McpConnectionManager;
+import uct8086.ai.mcp.service.McpConnectionManager;
 
 import java.time.Instant;
 import java.util.ArrayList;

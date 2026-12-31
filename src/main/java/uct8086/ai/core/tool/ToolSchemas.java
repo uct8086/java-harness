@@ -1,5 +1,6 @@
 package uct8086.ai.core.tool;
 
+
 /**
  * Central strict JSON Schema definitions for built-in / memory / skill / knowledge /
  * wiki tools. Schemas are used both for the model-facing tool definition and for

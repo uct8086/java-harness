@@ -6,8 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 import uct8086.ai.common.enums.PermissionMode;
 import uct8086.ai.common.enums.SandboxMode;
-import uct8086.ai.coordinator.OrchestrationMode;
-import uct8086.ai.coordinator.RegistryMode;
+import uct8086.ai.coordinator.model.OrchestrationMode;
+import uct8086.ai.coordinator.model.RegistryMode;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**

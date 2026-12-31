@@ -1,10 +1,10 @@
 package uct8086.ai.core.config;
 
-import uct8086.ai.coordinator.OrchestrationMode;
+import uct8086.ai.coordinator.model.OrchestrationMode;
 import uct8086.ai.core.tool.HarnessTool;
 import uct8086.ai.core.tool.ToolRegistry;
-import uct8086.ai.skills.Skill;
-import uct8086.ai.skills.SkillRegistry;
+import uct8086.ai.skills.model.Skill;
+import uct8086.ai.skills.service.SkillRegistry;
 import java.nio.file.Path;
 import java.util.List;
 import org.slf4j.Logger;
