@@ -1,8 +1,41 @@
 # 项目结构详情
 
-> 架构总览与知识地图见 [architecture.md](./architecture.md)；本文聚焦包/类职责与迁移脚本索引。
+> 架构总览与知识地图见 [architecture.md](./architecture.md)；本文聚焦目录/包结构规范、包/类职责与迁移脚本索引。
+> **强制规则**：所有 bot/开发者修改后端代码前必须遵守仓库根 [AGENTS.md](../AGENTS.md) 与本文「目录与包结构规范」。
 
 `uct8086-ai` 各模块的类职责说明。
+
+## 目录与包结构规范
+
+### 顶层分层
+
+后端只有单个 Maven 模块，Java 根包为 `uct8086.ai`。顶层包分两类：
+
+- **功能包（按业务能力）**：`auth`、`memory`、`mcp`、`skills`、`rag`、`eval`、`coordinator`。
+  **功能包内部必须按职责/层分子包**，参考样板 `uct8086.ai.auth`（`config`/`controller`/`entity`/`mapper`/`service`）；禁止把多个不相关职责的类平铺在功能包根目录。主代码功能包根目录当前不允许直接放 `.java`（仅当确需功能级聚合门面时保留并在此说明）。
+- **基础设施/横切层（保持既有分层）**：`core`（Agent 运行时、工具管线、会话/上下文/成本/权限/命令/锁）、`common`（公共枚举/模型/异常/审批 DTO）、`config`（全局数据源/Redis/PGVector/Secret 配置）、`api`（共享 REST 入口 `HarnessController` 与 `GlobalExceptionHandler`）、`auth`（认证授权，功能包样板）、`sandbox`（Bash 沙箱执行器）、`observability`（全流程 Trace）、`metrics`（Micrometer 指标）、`tasks`（Redis Stream 后台任务）、`persistence`（会话/消息共享持久化）、`vector`（PostgreSQL+pgvector 派生向量索引层）。
+
+### 功能包内部职责子包约定
+
+| 子包 | 职责 | 示例 |
+|---|---|---|
+| `controller` | 功能自有 REST Controller | `eval/controller/EvalController`、`auth/controller/AuthController` |
+| `service` | 编排/门面/定时任务/业务流程 | `memory/service/MemoryService`、`skills/service/SkillRegistry` |
+| `model` | 领域模型、枚举、DTO/请求/响应 record、异常 | `memory/model/MemoryEntry`、`rag/model/KnowledgeHit`、`skills/model/Skill` |
+| `persistence` | Entity、Mapper、Store/Repository、数据库访问 | `memory/persistence/MemoryEntity`、`rag/persistence/KnowledgeDocumentMapper` |
+| `tool` | Agent 工具（`HarnessTool` 实现）及工具私有支持类 | `memory/tool/MemorySaveTool`、`rag/tool/KnowledgeSearchTool` |
+| `config` / `support` | 配置绑定（`*Properties`，按需）与纯函数 helper（无 Spring 依赖的清洗/解析/规则） | `rag/config/RagProperties`、`memory/support/MemorySanitizer` |
+| 领域检索/上下文/合并子包 | 按功能语义拆分（`context`、`merge`、`retrieval`、`rerank`、`chunk`、`knowledge`、`wiki` 等） | `memory/context/MemoryContextBuilder`、`rag/context/RagContextBuilder`、`rag/rerank/RagReranker` |
+
+### 可执行 checklist（改代码前逐条确认）
+
+1. 先读 [AGENTS.md](../AGENTS.md)、本文目标功能包章节，以及 `auth` 或同类功能包已有子包风格，再动手。
+2. 新增类按职责放进既有子包；只有确实出现新职责才新建子包，并同步更新本文与 `docs/architecture.md`。
+3. **禁止平铺判定**：若功能包根目录出现 `*Controller`、`*Service`、`*Entity`/`*Mapper`、`*Tool`、`*Request`/`*Result` 等不同职责类混放，必须先按职责拆分子包。
+4. 不把某功能专用的 Mapper/Service/Tool 散落到全局 `persistence`/`core/tool`/`api`；跨功能共享代码放 `common`/`core` 并在文档说明。功能自有 Controller 放功能包 `controller`，`api` 只保留共享入口。
+5. 测试目录镜像主代码包结构（`src/test/java/uct8086/ai/<功能>/<职责>/...`）；移动后包级可见性（package-private）测试需与目标类同包，跨子包共享的 helper/方法须显式改为 `public`。
+6. 移动类只改包、不重命名类；同步更新 `package`、所有 `import`、测试、字符串形式的全限定类名、反射/MyBatis Mapper 扫描、配置/资源/文档；Spring Boot 从 `uct8086.ai` 扫描全部子包，Mapper 以 `@Mapper` + 注解 SQL 声明，无 XML namespace；`application.yml` 配置前缀 `uct8086.ai.*` 不变。
+7. 完成后执行 `git grep` 检查旧包名无残留、`mvn -q test` 全绿、`git diff --check` 通过，并更新 `docs/project-structure.md`、`docs/architecture.md` 及项目记忆 `.codebuddy/memory/`。
 
 ## common
 
@@ -15,7 +48,7 @@
 
 ## auth
 
-认证与授权（Spring Security）：
+认证与授权（Spring Security；**功能包结构样板**：按 `config`/`controller`/`entity`/`mapper`/`service` 分职责子包）：
 
 - `UserEntity` / `RoleEntity` — 用户、角色实体（PostgreSQL `auth_user`/`auth_role`）
 - `UserMapper` / `RoleMapper` — MyBatis-Plus Mapper
@@ -55,33 +88,43 @@
 
 ## skills
 
-技能加载与注册系统：
+技能加载、注册、检索与路由（`uct8086.ai.skills.*`）：
 
-- `Skill` — 技能 record（name, description, content, sourcePath, metadata）（包：`uct8086.ai.skills`）
-- `SkillLoader` — 从文件系统加载 Markdown 技能，解析 YAML frontmatter
-- `SkillRegistry` — 技能注册表：系统技能（项目目录）+ 用户技能（PostgreSQL `harness_skill` 表）
-- `SkillEntity` / `SkillMapper` — 用户技能持久化
+- **model** — `Skill`（name, description, content, sourcePath, metadata, whenToUse/whenNotToUse/category/subcategory）、`SkillMetadataPatch`、`SkillRoutingResult`、`SkillNotFoundException`
+- **persistence** — `SkillEntity` / `SkillMapper`（用户技能持久化，PostgreSQL `harness_skill` 表）
+- **retrieval** — `SkillRetriever`（关键词 + 可选 Embedding 粗排召回）、`SkillReranker`（LLM 精排，严格校验名称、失败降级粗排）、`SkillRouter`（渐进披露路由）、`SkillTree`（分类树）
+- **service** — `SkillLoader`（从文件系统加载 Markdown 技能，解析 YAML frontmatter）、`SkillRegistry`（系统技能（项目目录）+ 用户技能注册/更新）、`SkillNormalizer`、`SkillPromptBuilder`（目录/提示词注入与预算截断）
+- **tool** — `SkillLoadTool`、`SkillSearchTool`（`skill_load`/`skill_search` Agent 工具）、`SkillToolSupport`
 
 ## memory
 
-持久化记忆存储 + 向量检索 + 语义去重 + 增量整理 + 用户档案 + 维护重建（详见 [memory.md](./memory.md)）：
+持久化记忆存储 + 向量检索 + 语义去重 + 增量整理 + 用户档案 + 维护重建（`uct8086.ai.memory.*`，详见 [memory.md](./memory.md)）：
 
-- `MemoryEntry` / `MemoryHistoryEntry` / `MemoryKind` / `MemoryStatus` / `MemorySourceType` — 记忆领域模型与枚举（包：`uct8086.ai.memory`）
-- `MemoryStore` / `MySqlMemoryStore` / `FileMemoryStore` — 存储接口/PostgreSQL 实现（`harness_memory` 真相源；`MySqlMemoryStore` 为兼容类名）/旧文件实现（弃用，不再注册 Bean）
-- `MemoryEntity` / `MemoryMapper`、`MemoryHistoryEntity` / `MemoryHistoryMapper` — `harness_memory` 与 `harness_memory_history`（append-only 审计）持久化
-- `MemoryService` — 编排门面：sanitize/hash、exact hash 去重、语义去重（`findSimilar` + `MemoryTextMatcher` 包含合并 + `MemoryMergeAdvisor`）、history/向量同步、`forget`/`restore`/`supersede`/`mergeDuplicate`、相关性优先混合检索
-- `MemorySanitizer`、`MemoryTextMatcher`、`MemoryLexicalSimilarity`、`MemoryLlmJson`、`MemoryProfileRules`、`MergeDecision` — 安全检查/包含判断/词面 Dice/LLM JSON 解析/档案规则/合并决策模型
-- `MemoryVectorService` — 记忆向量写入派生表 `harness_vector_index`（source_type=memory，幂等 upsert/跳过未变、不存原文）、按 userId 下推过滤检索、`findSimilar` 语义相似召回、`reindexMissingVectors` 缺失/过期向量补齐、`indexWithResult`
-- `MemoryContextBuilder` — system prompt 注入（active profile summary 优先 → relevant → pinned，硬预算 3500 字符、总条数 ≤ 8）
-- `MemoryConsolidationService` / `ConsolidationPlan` / `MemoryContextSelector` — 定时/手动增量整理（Redis 锁 + 水位线、现有记忆上下文、`ADD/UPDATE/MERGE/SUPERSEDE/SKIP` + `profileSummary`）
-- `MemoryMergeAdvisor` — 语义合并 LLM 决策（快速模型 `semantic-dedupe-model`、虚拟线程超时、失败回落 ADD）
-- `MemoryProfileService` — 用户档案 summary 合成/upsert/合并（`profile-categories`、`kind=summary`）
-- `MemoryMaintenanceService` — 定时维护与 `POST /api/memory/reorganize`（补齐向量、exact 去重、跨类别语义合并、profile 合成、dryRun/maxMerges/合并对统计）
-- `MemorySaveTool` / `MemorySearchTool` / `MemoryForgetTool` — `memory_save` / `memory_search` / `memory_forget` Agent 工具
+- **model** — `MemoryEntry` / `MemoryHistoryEntry` / `MemoryKind` / `MemoryStatus` / `MemorySourceType`（记忆领域模型与枚举）、`MemorySearchOptions` / `MemorySearchResult`、`MemoryValidationException`
+- **context** — `MemoryContext`、`MemoryContextBuilder`（system prompt 注入：active profile summary 优先 → relevant → pinned，硬预算 3500 字符、总条数 ≤ 8）、`MemoryContextSelector`、`ConsolidationPlan`（整理操作计划，`ADD/UPDATE/MERGE/SUPERSEDE/SKIP`）
+- **merge** — `MemoryMergeAdvisor`（语义合并 LLM 决策：快速模型 `semantic-dedupe-model`、虚拟线程超时、失败回落 ADD）、`MergeDecision`、`MemoryTextMatcher`（包含判断）、`MemoryLexicalSimilarity`（中文 bigram + 英文 token Dice）
+- **persistence** — `MemoryEntity` / `MemoryMapper`、`MemoryHistoryEntity` / `MemoryHistoryMapper`（`harness_memory` 与 `harness_memory_history` append-only 审计）、`MemoryStore` / `MySqlMemoryStore`（PostgreSQL 实现，`harness_memory` 真相源；`MySqlMemoryStore` 为兼容类名保留）/ `FileMemoryStore`（旧文件实现，弃用，不再注册 Bean）
+- **service** — `MemoryService`（编排门面：sanitize/hash、exact hash 去重、语义去重（`findSimilar` + `MemoryTextMatcher` 包含合并 + `MemoryMergeAdvisor`）、history/向量同步、`forget`/`restore`/`supersede`/`mergeDuplicate`、相关性优先混合检索）、`MemoryConsolidationService`（定时/手动增量整理：Redis 锁 + 水位线、现有记忆上下文、`ADD/UPDATE/MERGE/SUPERSEDE/SKIP` + `profileSummary`）、`MemoryMaintenanceService`（定时维护与 `POST /api/memory/reorganize`：补齐向量、exact 去重、跨类别语义合并、profile 合成、dryRun/maxMerges/合并对统计）、`MemoryProfileService`（用户档案 summary 合成/upsert/合并，`profile-categories`、`kind=summary`）、`MemoryVectorService`（记忆向量写入派生表 `harness_vector_index`（source_type=memory，幂等 upsert/跳过未变、不存原文）、按 userId 下推过滤检索、`findSimilar` 语义相似召回、`reindexMissingVectors` 缺失/过期向量补齐、`indexWithResult`）
+- **tool** — `MemorySaveTool` / `MemorySearchTool` / `MemoryForgetTool`（`memory_save` / `memory_search` / `memory_forget` Agent 工具）、`MemoryToolSupport`
+- **support** — `MemorySanitizer`（规范化/SHA-256/secret 检查）、`MemoryLlmJson`（LLM JSON 包裹提取）、`MemoryProfileRules`（档案分类/同主题规则）
+
+## rag
+
+知识库 / RAG / Wiki（`uct8086.ai.rag.*`，详见 [rag.md](./rag.md)）：
+
+- **model** — `KnowledgeDocumentDetail`、`KnowledgeHit`、`KnowledgeIngestCommand`、`KnowledgeIngestResult`、`KnowledgeSearchOptions`、`KnowledgeSearchResult`、`KnowledgeNotFoundException`、`KnowledgeValidationException`、`KnowledgeWikiDetail`、`WikiBuildCandidate`、`WikiBuildRequest`、`WikiBuildResult`、`WikiSearchHit`、`WikiSourceRef`、`LegacyMigrationResult`
+- **persistence** — `KnowledgeChunkEntity` / `KnowledgeChunkMapper`、`KnowledgeDocumentEntity` / `KnowledgeDocumentMapper`、`KnowledgeWikiEntity` / `KnowledgeWikiMapper`、`KnowledgeRepository`（PostgreSQL 真相源 + 词面检索）
+- **chunk** — `TextChunker`（子块切分 + Small-to-Big 父块）
+- **config** — `RagProperties`
+- **context** — `RagContext`、`RagCitation`、`RagEnrichment`、`RagContextBuilder`（RAG 注入、wiki-first 路由、引用/预算/降级/trace）
+- **rerank** — `RagReranker`（可选 LLM 精排，严格校验候选 id、失败降级融合顺序）
+- **knowledge** — `KnowledgeService`（混合检索：向量 + 稀疏召回 RRF 融合）、`KnowledgeIngestService`（ingest/delete/reindex）、`KnowledgeVectorService`（知识向量写入派生索引）、`KnowledgeStaleHook`（文档更新后标记 wiki 过期）、`LegacyKnowledgeMigrator`（旧 `public.vector_store` 迁移）
+- **wiki** — `KnowledgeWikiService`、`WikiBuildService`（LLM Wiki 构建/刷新）
+- **tool** — `KnowledgeReadTool`、`KnowledgeSearchTool`、`KnowledgeToolSupport`、`WikiReadTool`、`WikiSearchTool`、`WikiToolSupport`（`knowledge_*` / `wiki_*` Agent 工具）
 
 ## vector
 
-派生向量索引层（PostgreSQL + pgvector；PostgreSQL 为业务真相源，PG 只存 embedding + 索引字段，不存原文）：
+派生向量索引层（基础设施包，保持现有结构；PostgreSQL + pgvector；PostgreSQL 为业务真相源，PG 只存 embedding + 索引字段，不存原文）：
 
 - `PgDerivedVectorStore` — 统一派生向量表 `harness_vector_index`（`source_type=knowledge_chunk|memory`）的 VectorStore/FilteredVectorStore/VectorStoreControl 实现：幂等 upsert（`content_hash+embedding_model+dimensions` 未变跳过、force 强制）、按 source_id 删除、SQL 下推 source_type/status/user/visibility/collection/scope 过滤与 cosine 相似度检索、懒初始化幂等建表（extension/表/唯一约束/过滤索引/HNSW）、PG/embedding 故障 fail-open、日志/trace/指标（不打印原文/secret/embedding）
 - `VectorQueryFilter` / `FilteredVectorStore` / `VectorStoreControl` / `VectorUpsertResult` / `VectorRebuildResult` — 过滤条件、可选能力接口、结果模型
@@ -99,48 +142,47 @@
 
 ## coordinator
 
-多 Agent 协作（P1 阶段 A 分布式化；`uct8086.ai.coordinator`）：
+多 Agent 协作（P1 阶段 A 分布式化；`uct8086.ai.coordinator.*`）：
 
-- `SubagentRegistry` — 子代理注册表接口 + `Status`/`SubagentState`（RUNNING → COMPLETED/FAILED/STOPPED，
-  STOPPED 终态且迟到结果丢弃；含 name/role/task/sessionId/depth/parentName/token/createdAt/updatedAt/lastResponse）
-- `InMemorySubagentRegistry` — 进程内 fallback（`registry-mode=memory`、Redis 不可用降级；重启丢状态、多副本不可见）
-- `RedisSubagentRegistry` / `SubagentRedisOps` / `StringRedisSubagentOps` / `SubagentRecord` — Redis 状态后端：
+- **model** — `AgentScope`、`OrchestrationMode`（拓扑范围与模式过滤：LOCAL/COORDINATOR/SWARM；深度上限由 `uct8086.ai.orchestration.max-subagent-depth` 控制，超深时拒绝并剔除 `agent` 工具）、`RegistryMode`（auto/redis/memory）
+- **registry** — `SubagentRegistry` 接口 + `Status`/`SubagentState`（RUNNING → COMPLETED/FAILED/STOPPED，
+  STOPPED 终态且迟到结果丢弃；含 name/role/task/sessionId/depth/parentName/token/createdAt/updatedAt/lastResponse）、
+  `InMemorySubagentRegistry`（进程内 fallback：`registry-mode=memory`、Redis 不可用降级；重启丢状态、多副本不可见）、
+  `RedisSubagentRegistry` / `SubagentRedisOps` / `StringRedisSubagentOps` / `SubagentRecord`（Redis 状态后端）：
   `harness:subagent:{userId}:{name}` JSON 状态、`harness:subagent:lock:{userId}:{name}` SET NX PX 幂等占位、
   `harness:subagent:index:{userId}` 诊断索引；Lua 按 token 条件终态迁移/停止/续租，心跳续租 + TTL，
   运行期 Redis 异常 warn 并降级内存
-- `SubagentRegistryConfiguration` — 按 `uct8086.ai.orchestration.registry-mode`（auto/redis/memory）装配后端
-- `RegistryMode` — 注册表后端选择枚举
-- `AgentScope` / `OrchestrationMode` — 拓扑范围与模式过滤（LOCAL/COORDINATOR/SWARM；深度上限由
-  `uct8086.ai.orchestration.max-subagent-depth` 控制，超深时拒绝并剔除 `agent` 工具）
+- **config** — `SubagentRegistryConfiguration`（按 `uct8086.ai.orchestration.registry-mode` 装配后端）
 
 已删除的遗留死代码：空文件 `TeamRegistry` 与无调用方的 `AgentCoordinator`/`Subagent` record（多 Agent 统一经
 `agent`/`send_message`/`task_stop` 工具 + `SubagentRegistry`；不再保留未接线的 SUBTASK 分布式生产者）。
 
 ## mcp
 
-MCP（Model Context Protocol）客户端集成：
+MCP（Model Context Protocol）客户端集成（`uct8086.ai.mcp.*`）：
 
-- `McpClientService` — 连接 MCP 服务器、列出工具、调用工具、读取资源
-- `McpConnectionManager` — MCP 连接管理（懒加载自动连接）
-- `McpConfigManager` — MCP 服务器配置管理（PostgreSQL `harness_mcp_server` 表，按 `user_id` 隔离，无内存缓存；启动时把旧 `.uct8086/mcp-servers/{userId}.json` 只读导入 DB，DB 已有配置则跳过）
-- `McpServerEntity` / `McpServerMapper` — MCP 配置表实体与 MyBatis-Plus Mapper（`args_json` ↔ `List<String>`）
-- `SyncMcpToolCallback` — Spring AI ToolCallback 适配
+- **client** — `McpClient`、`McpSyncClient`（自实现 MCP 客户端/Sync 适配，原 `uct8086.ai.client` 迁入；SyncSpec 用反射实例化底层 `McpAsyncClient`）
+- **config** — `McpConfigManager` — MCP 服务器配置管理（PostgreSQL `harness_mcp_server` 表，按 `user_id` 隔离，无内存缓存；启动时把旧 `.uct8086/mcp-servers/{userId}.json` 只读导入 DB，DB 已有配置则跳过）
+- **model** — `McpConnectionInfo`（连接元数据 record）
+- **persistence** — `McpServerEntity` / `McpServerMapper` — MCP 配置表实体与 MyBatis-Plus Mapper（`args_json` ↔ `List<String>`）
+- **service** — `McpClientService`（连接 MCP 服务器、列出工具、调用工具、读取资源）、`McpConnectionManager`（MCP 连接管理，懒加载自动连接/超时/错误脱敏/关闭）
+- **tool** — `SyncMcpToolCallback`、`SyncMcpToolCallbackProvider`（Spring AI ToolCallback 适配）、`McpToolUtils`（工具回调/名称/过滤辅助）
 
 ## api
 
-REST API 层：
+REST API 共享入口层（`uct8086.ai.api`）：
 
 - `HarnessController` — REST API 控制器，暴露所有子系统
   - 会话摘要 API：`GET /api/sessions/{id}/summary`（最新摘要/压缩中/可重建）、`GET /api/sessions/{id}/summaries`（版本历史回放）、`POST /api/sessions/{id}/summary/rebuild`（从原始消息强制重建新版本，失败不破坏旧摘要；会话归属校验/404/400）
-- `EvalController` — Agent 评测 API（`/api/eval/suites`、`/runs`、`/trials`、`rescore/cancel/resume`，B1 新增
-  `POST /cases/draft` 与 `GET/POST/PUT/DELETE /cases`）
-- `EvalCanaryController` — B2 Canary API（`/api/eval/canary/status|run|events`）
 - `GlobalExceptionHandler` — 全局异常处理（`CostLimitExceededException` → 429 等）
+
+> 约定：`api` 只保留共享入口；各功能自有 Controller 放在对应功能包 `controller` 子包（例如 `EvalController`、`EvalCanaryController` 位于 `uct8086.ai.eval.controller`）。
 
 ## eval
 
 Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [evaluation.md](./evaluation.md)）：
 
+- **controller** — `EvalController`（Agent 评测 API：`/api/eval/suites`、`/runs`、`/trials`、`rescore/cancel/resume`，B1 新增 `POST /cases/draft` 与 `GET/POST/PUT/DELETE /cases`）、`EvalCanaryController`（B2 Canary API：`/api/eval/canary/status|run|events`）
 - **model** — 结果契约：`Verdict`、`GraderResult`、`TrialEvidence`/`TurnEvidence`、`TrialRecord`、`EvalCase`、
   `EvalSuite`、`RunManifest`、`RunMetrics`/`RunCounts`/`SliceMetrics`/`KStats`/`ConfidenceInterval`、
   `GateConfig`/`GateConfigPatch`/`GateResult`/`GateCheck`、`BaselineComparison`、`EvalFixture`/`FixtureEvidence`/
@@ -204,7 +246,7 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 
 ## sandbox / 配置
 
-- `uct8086.ai.sandbox` — Bash 沙箱可插拔执行器（见 core.sandbox）
+- `uct8086.ai.sandbox` — Bash 沙箱可插拔执行器（运行时/基础设施层小包，保持现有结构；被 `core/tools/BashTool` 使用）
 - `uct8086.ai.config.SecretFileEnvironmentPostProcessor` — 通用 `*_FILE` Secret 文件读取（Spring Boot 4 `org.springframework.boot.EnvironmentPostProcessor`，`META-INF/spring.factories` 注册；`SPRING_DATASOURCE_PASSWORD_FILE` 等映射、显式 env > 文件 > `application.yml`、内容不入日志）；`RedisConfig`、`PostgresJdbcConfig`（@Primary PostgreSQL JdbcTemplate/Hikari 主数据源）、`PgVectorConfig`（复用主 `JdbcTemplate` 的 `pgVectorJdbcTemplate`/`harnessVectorStore`/`pgVectorStore` 旧表删除适配器）等
 
 ## app

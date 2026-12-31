@@ -47,27 +47,33 @@ UCT8086-AI（Open Agent Harness）是一个用 Java 技术栈实现的 AI Agent 
 
 ## 项目结构
 
-后端是**单个 Maven 模块**（根 `pom.xml`，不是多模块聚合工程）；Java 源码位于 `src/main/java/uct8086/ai/`，按包分层。前端是独立的 `web/` 目录（Vue 3 + Vite，独立 `package.json` 与镜像构建）。
+后端是**单个 Maven 模块**（根 `pom.xml`，不是多模块聚合工程）；Java 源码位于 `src/main/java/uct8086/ai/`，按「功能包 + 职责子包」组织（强制规范见 [AGENTS.md](./AGENTS.md)）。前端是独立的 `web/` 目录（Vue 3 + Vite，独立 `package.json` 与镜像构建）。
 
 ```
 java-harness/
 ├── pom.xml                          # 单 Maven 模块 POM（Spring Boot 4 / Spring AI 2.0 依赖与版本）
+├── AGENTS.md                        # 仓库权威规则：功能包必须按职责子包组织（所有 bot/开发者必读）
 ├── src/main/java/uct8086/ai/
-│   ├── api/                         # REST API：HarnessController、EvalController/CanaryController、全局异常处理
-│   ├── auth/                        # 认证授权：Spring Security + Cookie Token + RBAC
+│   ├── api/                         # 共享 REST 入口：HarnessController、GlobalExceptionHandler
+│   ├── auth/                        # 认证授权（功能包结构样板）：config/controller/entity/mapper/service
 │   ├── common/                      # 公共枚举/模型/异常；common/approval（审批 DTO）、common/enums（含 SandboxMode/ToolErrorType/ToolInvocationStatus）
 │   ├── config/                      # RedisConfig、PgVectorConfig、SecretFileEnvironmentPostProcessor（*_FILE）
-│   ├── coordinator/                 # 多 Agent 编排：SubagentRegistry（InMemory/Redis）、RegistryMode、OrchestrationMode/AgentScope
+│   ├── coordinator/                 # 多 Agent 编排：model/registry（SubagentRegistry：InMemory/Redis）、config
 │   ├── core/                        # Agent 引擎与工具管线：engine（AgentEngine/HarnessToolCallingAdvisor/AgentLoopGuard/ModelRetryPolicy）、
 │   │                                #   tool（DefaultToolExecutionService/ToolRetryPolicy/Journal/Schema/AgentTool/SendMessageTool/TaskStopTool）、
 │   │                                #   tools（Bash/Read/Write/Glob/Grep/AtomicFileWriter/WorkspacePathGuard）、approval（ToolApprovalService）、
 │   │                                #   permission/hook/session/cost/prompt/command/lock（RedisLockService）
-│   ├── eval/                        # Agent 评测：model/dsl/grader/runner/stats/service/canary/api/persistence（YAML 套件在 resources/eval/suites）
-│   ├── memory/                      # 记忆：PostgreSQL 真相源 + pgvector + 语义去重/自动总结/档案/维护
+│   ├── eval/                        # Agent 评测：controller/model/dsl/grader/runner/stats/service/canary/api/persistence（YAML 套件在 resources/eval/suites）
+│   ├── memory/                      # 记忆：model/context/merge/persistence/service/tool/support（PostgreSQL 真相源 + pgvector + 语义去重/自动总结/档案/维护）
+│   ├── mcp/                         # MCP 客户端集成：client/config/model/persistence/service/tool
 │   ├── metrics/                     # Micrometer 指标：ChatMetrics + HarnessObservabilityMetrics
 │   ├── observability/               # 全流程 Trace（harness_trace_event + MDC）
-│   ├── rag/ skills/ mcp/ tasks/ persistence/       # 知识库/RAG、技能、MCP 客户端、Redis Stream 任务、会话/消息持久化
-│   └── sandbox/                     # Bash 命令沙箱：ProcessSandboxRunner（默认加固）/ DockerSandboxRunner（可选容器）
+│   ├── persistence/                 # 会话/消息共享持久化（基础设施）
+│   ├── rag/                         # 知识库/RAG/Wiki：model/persistence/chunk/config/context/rerank/knowledge/wiki/tool
+│   ├── sandbox/                     # Bash 命令沙箱：ProcessSandboxRunner（默认加固）/ DockerSandboxRunner（可选容器）
+│   ├── skills/                      # 技能：model/persistence/retrieval/service/tool
+│   ├── tasks/                       # Redis Stream 后台任务
+│   └── vector/                      # PostgreSQL+pgvector 派生向量索引层
 ├── src/main/resources/              # application.yml、logback-spring.xml、eval/suites/*.yaml、META-INF/spring.factories
 ├── src/test/java/uct8086/ai/        # 单元测试（JUnit 5 + Mockito + SimpleMeterRegistry）
 ├── docker/                          # Dockerfile、postgres/init（PG 扩展/向量索引/业务表/seed 幂等 SQL）、postgres/migrate.sh；mysql/ 仅历史参考
@@ -76,7 +82,7 @@ java-harness/
 └── web/                             # 前端：Vue 3 + Vite Web UI（独立构建）
 ```
 
-> 各包/类职责、P0/P1 新增组件与迁移脚本详见 [docs/project-structure.md](./docs/project-structure.md)；可观测性指标与 SQL 报表见 [docs/observability.md](./docs/observability.md)。
+> **目录与包结构规范（强制）**：功能包内部必须按职责分子包，参考 `uct8086.ai.auth`；禁止把不同职责的类平铺在功能包根目录。详见 [AGENTS.md](./AGENTS.md) 与 [docs/project-structure.md](./docs/project-structure.md)；各包/类职责、P0/P1 新增组件与迁移脚本详见 [docs/project-structure.md](./docs/project-structure.md)；可观测性指标与 SQL 报表见 [docs/observability.md](./docs/observability.md)。
 
 
 ## 架构设计

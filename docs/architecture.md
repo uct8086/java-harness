@@ -3,7 +3,7 @@
 > 本文是项目的**统一架构入口**：一页看清当前框架体系、请求链路、运行时边界、存储、评测与发布治理，并提供到各专题文档的**知识地图**。
 > 基于当前代码（P0/P1/P2 升级后，Git 提交 `96e4a1d`）整理；如与代码细节不一致，以代码与专题文档为准。
 >
-> **快速导航**：[README 快速开始](../README.md) · [配置手册](./configuration.md) · [部署与回滚](./deployment.md) · [可观测性运维](./observability.md) · [评测体系](./evaluation.md) · [上下文压缩](./context-compression.md) · [项目结构](./project-structure.md) · [面试/演进总结](./总结.md) · [架构图 HTML](../architecture.html)
+> **快速导航**：[README 快速开始](../README.md) · [包结构规范 AGENTS.md](../AGENTS.md) · [配置手册](./configuration.md) · [部署与回滚](./deployment.md) · [可观测性运维](./observability.md) · [评测体系](./evaluation.md) · [上下文压缩](./context-compression.md) · [项目结构](./project-structure.md) · [面试/演进总结](./总结.md) · [架构图 HTML](../architecture.html)
 
 ---
 
@@ -18,6 +18,8 @@
 - **可复现与可发布**：评测记录版本指纹/Manifest、支持基线对比/门禁/Canary/CI；发布支持镜像快照、审批门与失败回滚。
 
 当前仍属“单实例优先 + 部分 Redis 分布式协调”，生产级完全 HA/多租户/Flyway 等边界见 [§12 当前边界](#12-当前边界与未做项)。
+
+> **代码组织约定（强制，所有 bot/开发者遵守）**：功能包（`auth`/`memory`/`mcp`/`skills`/`rag`/`eval`/`coordinator` 等）内部必须按职责/层分子包（`controller`/`service`/`model`/`persistence`/`tool`/`config`/`context`/`merge`/`retrieval`/`rerank` 等，参考样板 `uct8086.ai.auth`），禁止把多个不相关职责的类平铺在功能包根目录；`api` 仅保留共享入口（`HarnessController`/`GlobalExceptionHandler`），`core`/`common`/`config` 等为共享运行时/横切层。修改前必读 [AGENTS.md](../AGENTS.md)，目录映射、职责表与 checklist 见 [project-structure.md](./project-structure.md)。
 
 ---
 
@@ -398,7 +400,8 @@ ToolRegistry / 用户 MCP callbacks
 | 评测 DSL/Trial/Grader/Stats/Gate/回灌/Canary/A-B/校准/CI | [evaluation.md](./evaluation.md) |
 | 前端页面/组件/交互/限制 | [web-frontend.md](./web-frontend.md) |
 | 包/类职责、P0/P1 新组件、迁移脚本 | [project-structure.md](./project-structure.md) |
+| 目录/包结构规范、功能包如何按职责分子包（强制） | [AGENTS.md](../AGENTS.md) · [project-structure.md](./project-structure.md)（「目录与包结构规范」） |
 | 面试版叙述、踩坑记录、历史演进 | [总结.md](./总结.md) |
 | 历史生产就绪度评估（带时间线说明） | [production-readiness-assessment.md](./production-readiness-assessment.md) |
 | 架构可视化图 | [architecture.html](../architecture.html) · [diagrams/oah_system_architecture.html](./diagrams/oah_system_architecture.html) |
-| 实现代码 | `src/main/java/uct8086/ai/`（`core/` 运行时、`eval/` 评测、`memory/`/`rag/`/`skills/`/`mcp/`/`coordinator/`/`sandbox/`/`metrics/`） |
+| 实现代码 | `src/main/java/uct8086/ai/`（横切/基础设施：`core/`、`common/`、`config/`、`api/`、`auth/`、`sandbox/`、`observability/`、`metrics/`、`tasks/`、`persistence/`、`vector/`；功能包：`eval/`、`memory/`、`rag/`、`skills/`、`mcp/`、`coordinator/`，每个功能包内按 `controller/service/model/persistence/tool/...` 职责子包组织） |
