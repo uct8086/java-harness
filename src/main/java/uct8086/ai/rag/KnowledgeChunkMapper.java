@@ -10,8 +10,8 @@ import java.util.Collection;
 import java.util.List;
 
 /**
- * MyBatis-Plus mapper for {@link KnowledgeChunkEntity}. Sparse recall uses MySQL
- * FULLTEXT (ngram) with a LIKE/keyword fallback; both always enforce document
+ * MyBatis-Plus mapper for {@link KnowledgeChunkEntity}. Sparse recall uses PostgreSQL
+ * pg_trgm (word_similarity + ILIKE/LIKE) with a LIKE/keyword fallback; both always enforce document
  * permissions and active status in SQL.
  */
 @Mapper
@@ -51,7 +51,7 @@ public interface KnowledgeChunkMapper extends BaseMapper<KnowledgeChunkEntity> {
               AND c.id IN
               <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
               <if test="collection != null and collection != ''">
-                AND d.`collection` = #{collection}
+                AND d.collection = #{collection}
               </if>
               <if test="documentId != null and documentId != ''">
                 AND c.document_id = #{documentId}
@@ -84,13 +84,27 @@ public interface KnowledgeChunkMapper extends BaseMapper<KnowledgeChunkEntity> {
               AND d.deleted_at IS NULL
               AND (d.visibility = 'shared' OR d.owner_user_id = #{userId})
               <if test="collection != null and collection != ''">
-                AND d.`collection` = #{collection}
+                AND d.collection = #{collection}
               </if>
               <if test="documentId != null and documentId != ''">
                 AND c.document_id = #{documentId}
               </if>
-              AND MATCH(c.title, c.content) AGAINST (#{query} IN NATURAL LANGUAGE MODE)
-            ORDER BY MATCH(c.title, c.content) AGAINST (#{query} IN NATURAL LANGUAGE MODE) DESC
+              AND (
+                LOWER(COALESCE(c.title, '') || ' ' || COALESCE(c.content, ''))
+                    LIKE CONCAT('%', LOWER(#{query}), '%')
+                OR word_similarity(
+                    LOWER(#{query}),
+                    LOWER(COALESCE(c.title, '') || ' ' || COALESCE(c.content, ''))
+                ) >= 0.35
+              )
+            ORDER BY GREATEST(
+                CASE WHEN LOWER(COALESCE(c.title, '')) LIKE CONCAT('%', LOWER(#{query}), '%') THEN 1.0 ELSE 0.0 END,
+                CASE WHEN LOWER(COALESCE(c.content, '')) LIKE CONCAT('%', LOWER(#{query}), '%') THEN 0.9 ELSE 0.0 END,
+                word_similarity(
+                    LOWER(#{query}),
+                    LOWER(COALESCE(c.title, '') || ' ' || COALESCE(c.content, ''))
+                )
+            ) DESC, c.chunk_index ASC
             LIMIT #{limit}
             </script>
             """)
@@ -110,7 +124,7 @@ public interface KnowledgeChunkMapper extends BaseMapper<KnowledgeChunkEntity> {
               AND d.deleted_at IS NULL
               AND (d.visibility = 'shared' OR d.owner_user_id = #{userId})
               <if test="collection != null and collection != ''">
-                AND d.`collection` = #{collection}
+                AND d.collection = #{collection}
               </if>
               <if test="documentId != null and documentId != ''">
                 AND c.document_id = #{documentId}

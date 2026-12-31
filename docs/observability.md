@@ -1,8 +1,8 @@
 # 可观测性与生产指标
 
-本文档说明 `java-harness` 在生产环境如何采集「真实成功率 / 工具失败率 / 审批拒绝率 / 限额触发 / Canary 结果」等指标，包含 Micrometer 指标清单、Prometheus 抓取与 PromQL 示例、基于 MySQL 的 SQL 报表，以及 Trace 排障入口。
+本文档说明 `java-harness` 在生产环境如何采集「真实成功率 / 工具失败率 / 审批拒绝率 / 限额触发 / Canary 结果」等指标，包含 Micrometer 指标清单、Prometheus 抓取与 PromQL 示例、基于 PostgreSQL 的 SQL 报表，以及 Trace 排障入口。
 
-> **关于历史数据**：本版本之前没有任何生产指标采集记录，因此本文档不提供、也不编造历史成功率/失败率。`uct8086.*` 指标自本版本部署并开始被 Prometheus 抓取后才产生时间序列；`harness_tool_invocation`、`harness_trace_event`、`eval_run`/`eval_trial`、`eval_canary_event`、`cost_usage` 等 MySQL 报表现依赖对应迁移脚本已执行（见 [deployment.md](./deployment.md) 第 6 节），只覆盖功能启用/迁移完成之后的真实调用。仓库当前不内置 Grafana 看板与告警规则（除 Canary Webhook 外），需要按本文档在运维侧配置。
+> **关于历史数据**：本版本之前没有任何生产指标采集记录，因此本文档不提供、也不编造历史成功率/失败率。`uct8086.*` 指标自本版本部署并开始被 Prometheus 抓取后才产生时间序列；`harness_tool_invocation`、`harness_trace_event`、`eval_run`/`eval_trial`、`eval_canary_event`、`cost_usage` 等 PostgreSQL 报表现依赖对应迁移脚本已执行（见 [deployment.md](./deployment.md) 第 6 节），只覆盖功能启用/迁移完成之后的真实调用。仓库当前不内置 Grafana 看板与告警规则（除 Canary Webhook 外），需要按本文档在运维侧配置。
 
 ---
 
@@ -34,9 +34,9 @@
 | 多 Agent | `AgentTool` + `InMemorySubagentRegistry`/`RedisSubagentRegistry` | 派发（spawn success/rejected）、终态（completed/failed）、取消（stopped）、等待结果、深度拒绝（depth_rejected），`mode` 标签标识 redis/memory 后端。 |
 | 评测 Canary | `EvalCanaryService` | 锁冲突/运行中（locked）、校验或启动错误（error）、监控结果 passed/failed/error、监控超时 timeout。 |
 | 上下文压缩 | `ContextCompressionService` | 每次评估/压缩尝试记录 `outcome`（compressed/skipped/failed/validation_failed/lock_contended）、耗时与摘要 token；前置层记录 `outcome`（preprocessed/noop/skipped/failed）、清理/折叠消息数与节省 token 估算；日志 `[CONTEXT-COMPRESS]`/`[CONTEXT-PREPROCESS]`、trace `context_compress`（`session.summary`/`session.preprocess`）同步记录。 |
-| 工具调用审计/幂等 | `ToolInvocationJournalService`（MySQL `harness_tool_invocation`） | 每次逻辑调用的状态/错误类型/尝试次数/耗时/脱敏参数与结果，供 SQL 报表与排障。 |
+| 工具调用审计/幂等 | `ToolInvocationJournalService`（PostgreSQL `harness_tool_invocation`） | 每次逻辑调用的状态/错误类型/尝试次数/耗时/脱敏参数与结果，供 SQL 报表与排障。 |
 | 向量索引 | `PgDerivedVectorStore` / `VectorBackfillService` | `harness.vector.index/search/delete/fallback/rebuild` 计数与耗时；标签仅 `source_type`（`knowledge_chunk`/`memory`/`mixed`）、`result`/`reason`/`operation`，不记录 content/query/secret/embedding；降级/失败同时写日志 `[VECTOR-INDEX]`/`[VECTOR-REBUILD]` 与 trace `vector_index`/`vector_rebuild`。 |
-| 全流程 Trace | `TraceRecorder`（MySQL `harness_trace_event` + MDC `[traceId]`） | 请求/模型/工具/审批/检索等阶段事件，`GET /api/traces/{traceId}` 查询。 |
+| 全流程 Trace | `TraceRecorder`（PostgreSQL `harness_trace_event` + MDC `[traceId]`） | 请求/模型/工具/审批/检索等阶段事件，`GET /api/traces/{traceId}` 查询。 |
 
 所有标签只使用受控、低基数的维度（工具名、类别、outcome、错误类型、审批决定、限额类型、action、mode）；**不会**把用户 ID、会话 ID、参数、调用 ID 或任何 secret 值放入标签。
 
@@ -275,7 +275,7 @@ sum(rate(uct8086_context_preprocess_saved_tokens_total[1h]))
 
 ---
 
-## 5. 基于 MySQL 的 SQL 报表
+## 5. 基于 PostgreSQL 的 SQL 报表
 
 > 仅统计已落库的真实行；表不存在或迁移未执行时查询会报错，请先按 [deployment.md](./deployment.md) 第 6 节执行对应 `migration_add_*.sql`。示例默认库名 `uct8086_ai`。
 
@@ -563,7 +563,7 @@ LIMIT 100;
 
 - 本批次仅新增指标与文档，不包含 Grafana 看板、Alertmanager 规则或历史数据回填。
 - `harness.tool.*`（P0 旧指标）与 `uct8086.tool.*`（P1 新指标）同时存在，旧指标保留兼容；新看板以 `uct8086.*` 为准。
-- 指标为进程内 Micrometer 聚合（重启清零），长期趋势依赖 Prometheus 持久化；Prometheus 不可用时看 SQL 报表（持久化在 MySQL，但工具/journal 表缺失时记录 best-effort 跳过）。
+- 指标为进程内 Micrometer 聚合（重启清零），长期趋势依赖 Prometheus 持久化；Prometheus 不可用时看 SQL 报表（持久化在 PostgreSQL，但工具/journal 表缺失时记录 best-effort 跳过）。
 - Canary 的 `currentRunId` 与进程内监控仍是单实例视图；`uct8086.eval.canary.runs` 展示的是触发/监控结果计数，跨实例排障以 `eval_canary_event` 为准。
 - 上下文压缩指标/`harness_session_summary` 依赖 `migration_add_context_summary_v1.sql` 已执行；表缺失/DB 异常时聊天与指标（failed）仍工作但无法落摘要；`skipped` 计数包含每次低于阈值的普通聊天评估（用于计算压缩触发率），实际压缩尝试看 `outcome=compressed|failed|validation_failed|lock_contended`。`token_count` 是 `TokenEstimator` 近似值，非 provider 真实 usage。
 - 前置层指标不依赖新表/迁移；`uct8086.context.preprocess` 的 `skipped` 表示低于前置层阈值（不改写历史），不代表摘要压缩 skipped；`saved_tokens` 是候选历史消息的确定性估算差值，非 provider 真实 usage；前置层日志/trace 不打印原文或 secret，只记录数量/枚举/估算值。

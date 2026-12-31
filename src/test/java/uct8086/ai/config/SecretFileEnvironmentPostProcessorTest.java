@@ -19,9 +19,10 @@ import org.springframework.core.io.support.SpringFactoriesLoader;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 
 /**
- * Verifies {@code *_FILE} secret loading: common relaxed mappings, trimming, empty /
- * missing / directory / oversized / unreadable safety, unknown variable handling, and the
- * precedence policy (explicit env > secret file > application.yml defaults).
+ * Verifies {@code *_FILE} secret loading: common relaxed mappings, PostgreSQL
+ * datasource aliases, trimming, empty/missing/directory/oversized/unreadable safety,
+ * unknown variable handling, and the precedence policy (explicit env > secret file >
+ * application.yml defaults).
  */
 class SecretFileEnvironmentPostProcessorTest {
 
@@ -50,14 +51,16 @@ class SecretFileEnvironmentPostProcessorTest {
         Path db = file("db", "db-secret\n");
         Path redis = file("redis", "redis-secret");
         Path api = file("api", "sk-api-secret");
-        Path mysql = file("mysql", "mysql-secret");
+        Path pg = file("postgres", "postgres-secret");
+        Path vector = file("vector", "vector-secret");
         ConfigurableEnvironment env = new StandardEnvironment();
 
         Map<String, String> envVars = new LinkedHashMap<>();
         envVars.put("SPRING_DATASOURCE_PASSWORD_FILE", db.toString());
         envVars.put("SPRING_DATA_REDIS_PASSWORD_FILE", redis.toString());
         envVars.put("SPRING_AI_OPENAI_API_KEY_FILE", api.toString());
-        envVars.put("MYSQL_PASSWORD_FILE", mysql.toString());
+        envVars.put("POSTGRES_PASSWORD_FILE", pg.toString());
+        envVars.put("VECTOR_PASSWORD_FILE", vector.toString());
         processor.process(env, envVars);
 
         assertThat(env.getProperty("spring.datasource.password")).isEqualTo("db-secret");
@@ -65,21 +68,35 @@ class SecretFileEnvironmentPostProcessorTest {
         assertThat(env.getProperty("spring.data.redis.password")).isEqualTo("redis-secret");
         assertThat(env.getProperty("spring.ai.openai.api-key")).isEqualTo("sk-api-secret");
         assertThat(env.getProperty("SPRING_AI_OPENAI_API_KEY")).isEqualTo("sk-api-secret");
-        // MYSQL_PASSWORD placeholder used by application.yml; the more specific
+        // POSTGRES_PASSWORD placeholder used by application.yml; the more specific
         // SPRING_DATASOURCE_PASSWORD_FILE wins for the canonical Spring property.
-        assertThat(env.getProperty("MYSQL_PASSWORD")).isEqualTo("mysql-secret");
+        assertThat(env.getProperty("POSTGRES_PASSWORD")).isEqualTo("postgres-secret");
         assertThat(env.getProperty("spring.datasource.password")).isEqualTo("db-secret");
+        // VECTOR_PASSWORD alias keeps vector-layer secret compatibility.
+        assertThat(env.getProperty("VECTOR_PASSWORD")).isEqualTo("vector-secret");
+        assertThat(env.getProperty("uct8086.ai.vector.password")).isEqualTo("vector-secret");
     }
 
     @Test
-    void mysqlPasswordFileMapsToPlaceholderAndCanonicalProperty() throws IOException {
-        Path mysql = file("mysql-only", "mysql-secret\n");
+    void postgresPasswordFileMapsToPlaceholderAndCanonicalProperty() throws IOException {
+        Path pg = file("pg-only", "postgres-secret\n");
         ConfigurableEnvironment env = new StandardEnvironment();
 
-        processor.process(env, Map.of("MYSQL_PASSWORD_FILE", mysql.toString()));
+        processor.process(env, Map.of("POSTGRES_PASSWORD_FILE", pg.toString()));
 
-        assertThat(env.getProperty("MYSQL_PASSWORD")).isEqualTo("mysql-secret");
-        assertThat(env.getProperty("spring.datasource.password")).isEqualTo("mysql-secret");
+        assertThat(env.getProperty("POSTGRES_PASSWORD")).isEqualTo("postgres-secret");
+        assertThat(env.getProperty("spring.datasource.password")).isEqualTo("postgres-secret");
+    }
+
+    @Test
+    void legacyPgvectorPasswordFileStillMapsToVectorPlaceholder() throws IOException {
+        Path legacy = file("legacy-pgvector", "legacy-secret\n");
+        ConfigurableEnvironment env = new StandardEnvironment();
+
+        processor.process(env, Map.of("PGVECTOR_PASSWORD_FILE", legacy.toString()));
+
+        assertThat(env.getProperty("PGVECTOR_PASSWORD")).isEqualTo("legacy-secret");
+        assertThat(env.getProperty("uct8086.ai.vector.password")).isEqualTo("legacy-secret");
     }
 
     @Test
@@ -116,13 +133,13 @@ class SecretFileEnvironmentPostProcessorTest {
         envVars.put("SPRING_DATASOURCE_PASSWORD_FILE", empty.toString());
         envVars.put("SPRING_DATA_REDIS_PASSWORD_FILE", tempDir.resolve("missing").toString());
         envVars.put("SPRING_AI_OPENAI_API_KEY_FILE", directory.toString());
-        envVars.put("MYSQL_PASSWORD_FILE", large.toString());
+        envVars.put("POSTGRES_PASSWORD_FILE", large.toString());
         processor.process(env, envVars);
 
         assertThat(env.getProperty("spring.datasource.password")).isNull();
         assertThat(env.getProperty("spring.data.redis.password")).isNull();
         assertThat(env.getProperty("spring.ai.openai.api-key")).isNull();
-        assertThat(env.getProperty("MYSQL_PASSWORD")).isNull();
+        assertThat(env.getProperty("POSTGRES_PASSWORD")).isNull();
         assertThat(env.getProperty("spring.datasource.password")).isNull();
     }
 
@@ -159,18 +176,18 @@ class SecretFileEnvironmentPostProcessorTest {
 
     @Test
     void explicitPlaceholderEnvVariableWinsOverSecretFile() throws IOException {
-        Path mysql = file("mysql", "file-secret");
+        Path pg = file("postgres", "file-secret");
         ConfigurableEnvironment env = new StandardEnvironment();
         env.getPropertySources().replace("systemEnvironment",
                 new SystemEnvironmentPropertySource("systemEnvironment",
-                        Map.of("MYSQL_PASSWORD", "explicit-mysql-secret")));
+                        Map.of("POSTGRES_PASSWORD", "explicit-postgres-secret")));
 
         Map<String, String> envVars = new LinkedHashMap<>();
-        envVars.put("MYSQL_PASSWORD", "explicit-mysql-secret");
-        envVars.put("MYSQL_PASSWORD_FILE", mysql.toString());
+        envVars.put("POSTGRES_PASSWORD", "explicit-postgres-secret");
+        envVars.put("POSTGRES_PASSWORD_FILE", pg.toString());
         processor.process(env, envVars);
 
-        assertThat(env.getProperty("MYSQL_PASSWORD")).isEqualTo("explicit-mysql-secret");
+        assertThat(env.getProperty("POSTGRES_PASSWORD")).isEqualTo("explicit-postgres-secret");
         // canonical alias is not populated from the file when explicit env is present
         assertThat(env.getProperty("spring.datasource.password")).isNull();
     }

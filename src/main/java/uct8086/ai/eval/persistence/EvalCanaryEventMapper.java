@@ -32,7 +32,7 @@ public interface EvalCanaryEventMapper extends BaseMapper<EvalCanaryEventEntity>
     @Select("""
             SELECT * FROM eval_canary_event
             WHERE suite_id = #{suiteId}
-              AND alert_triggered = 1
+              AND alert_triggered = TRUE
               AND webhook_status IN ('SENT', 'FAILED')
             ORDER BY created_at DESC, id DESC
             LIMIT 1

@@ -1,32 +1,27 @@
 # =========================================
 # UCT8086-AI (java-harness) 一键部署 — Docker Compose
 # =========================================
-# 默认模式（连接宿主机 MySQL，4 个服务）:
+# 单一 PostgreSQL 数据源（4 个服务：postgres/pgvector + redis + backend + frontend）:
 #   docker compose up -d --build  （或 ./deploy.sh / .\deploy.ps1）
-#   backend 通过 host.docker.internal:3306 访问宿主机 MySQL（.env 中 MYSQL_HOST/MYSQL_PORT 可覆盖）
-# 可选内置 MySQL（无本地 MySQL 的机器，额外启动 mysql + mysql-migrate，映射 127.0.0.1:3307）:
-#   docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml up -d --build
-#   （或 ./deploy.sh --bundled-mysql / .\deploy.ps1 -BundledMysql）
+#   PostgreSQL 同时承载业务真相表（会话/消息/用户/角色/记忆/知识库/trace/评测等）
+#   与 pgvector 派生向量索引（public.harness_vector_index）。
 # 前端入口: http://localhost:8081        （FRONTEND_PORT 可配置）
 # 后端健康: http://127.0.0.1:9081/actuator/health （默认仅本机回环映射）
 # 应用日志: 宿主机 ./logs/uct8086-ai.log（LOG_HOST_DIR 可改；容器内 /app/logs）
 # 详细说明: docs/deployment.md（端口/日志/配置/重置/已有库迁移）
 #
-# 服务拓扑（默认 — 宿主机 MySQL）:
-#   宿主机 MySQL (host.docker.internal:3306) ─┐
-#   postgres (healthy) ─────────────────────▶ backend (healthy) ─▶ frontend
-#   redis (healthy) ────────────────────────┘
+# 服务拓扑:
+#   postgres/pgvector (healthy，业务真相表 + 派生向量索引) ─┐
+#   redis (healthy) ───────────────────────────────────────▶ backend (healthy) ─▶ frontend
 #
-# 服务拓扑（可选 bundled override）:
-#   mysql (healthy) ─▶ mysql-migrate (一次成功退出) ─┐
-#   postgres (healthy) ─────────────────────────────▶ backend (healthy) ─▶ frontend
-#   redis (healthy) ───────────────────────────────┘
+# 数据库初始化：新数据卷首次启动自动执行 docker/postgres/init/01~04；已有卷请执行
+# docker/postgres/migrate.sh（幂等），旧 MySQL 数据用 scripts/migrate-mysql-to-postgres.py 迁移。
 
 name: java-harness
 
 services:
 
-  # PostgreSQL 16 + pgvector — 向量存储（知识库 RAG + 记忆检索）
+  # PostgreSQL 16 + pgvector + pg_trgm — 业务真相表 + 派生向量索引（单一数据源）
   postgres:
     image: pgvector/pgvector:pg16
     container_name: java-harness-postgres
@@ -34,8 +29,8 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-321432}
-      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-uct8086_ai}
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
@@ -89,23 +84,21 @@ services:
       JAVA_OPTS: "${JAVA_OPTS:--XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=25.0 -XX:+UseG1GC -Dfile.encoding=UTF-8}"
       # 应用日志目录（容器内固定 /app/logs；宿主机映射见下方 volumes）
       LOG_DIR: /app/logs
-      # MySQL：默认连接宿主机 MySQL（经 extra_hosts 的 host.docker.internal）；
-      # 可在 .env / 环境变量中改为本机实际地址与凭据；bundled override 会覆盖为 mysql:3306
-      MYSQL_HOST: ${MYSQL_HOST:-host.docker.internal}
-      MYSQL_PORT: ${MYSQL_PORT:-3306}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-uct8086_ai}
-      MYSQL_USER: ${MYSQL_USER:-root}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-root.2026}
+      # PostgreSQL 单一数据源（业务真相表 + pgvector 派生索引，同一实例同库）
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-uct8086_ai}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-uct8086_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      PGVECTOR_HOST: postgres
-      PGVECTOR_PORT: "5432"
-      PGVECTOR_DB: ${POSTGRES_DB:-postgres}
-      PGVECTOR_USER: ${POSTGRES_USER:-postgres}
-      PGVECTOR_PASSWORD: ${POSTGRES_PASSWORD:-321432}
-      # Derived pgvector index (uct8086.ai.vector.*) — MySQL remains the truth source.
-      # Table/schema default to public.harness_vector_index; set VECTOR_STORE_ENABLED=false
-      # to disable semantic retrieval and keep lexical FULLTEXT/LIKE search.
+      # Derived pgvector index (uct8086.ai.vector.*) — PostgreSQL business tables are the
+      # single truth source and pgvector stores only derived embeddings. Table/schema default
+      # to public.harness_vector_index; set VECTOR_STORE_ENABLED=false to disable semantic
+      # retrieval and keep lexical pg_trgm/LIKE search.
       VECTOR_STORE_ENABLED: ${VECTOR_STORE_ENABLED:-true}
       VECTOR_SCHEMA: ${VECTOR_SCHEMA:-public}
       VECTOR_TABLE: ${VECTOR_TABLE:-harness_vector_index}
@@ -127,12 +120,12 @@ services:
       # 优先级：显式环境变量 > *_FILE 文件值 > application.yml 默认值；文件值不会写入日志。
       # 详见 docs/deployment.md「Secret 管理与 *_FILE」与 docs/configuration.md。
       SPRING_DATASOURCE_PASSWORD_FILE: ${SPRING_DATASOURCE_PASSWORD_FILE:-}
+      POSTGRES_PASSWORD_FILE: ${POSTGRES_PASSWORD_FILE:-}
       SPRING_DATA_REDIS_PASSWORD_FILE: ${SPRING_DATA_REDIS_PASSWORD_FILE:-}
       SPRING_AI_OPENAI_API_KEY_FILE: ${SPRING_AI_OPENAI_API_KEY_FILE:-}
       OPENAI_API_KEY_FILE: ${OPENAI_API_KEY_FILE:-}
-      MYSQL_PASSWORD_FILE: ${MYSQL_PASSWORD_FILE:-}
-      PGVECTOR_PASSWORD_FILE: ${PGVECTOR_PASSWORD_FILE:-}
       REDIS_PASSWORD_FILE: ${REDIS_PASSWORD_FILE:-}
+      VECTOR_PASSWORD_FILE: ${VECTOR_PASSWORD_FILE:-}
       # 本地 Ollama Embedding 默认在宿主机 11434（经 host.docker.internal 访问）
       SPRING_AI_OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       # 对话理解 / RAG 精排快速模型（可选；默认 deepseek-flash，空 = 主模型）
@@ -294,22 +287,22 @@ networks:
 # =========================================
 # 可选：通过 Docker Compose secrets 挂载文件（默认不启用，不把 secret 写进 compose）
 # =========================================
-# 默认仍是上面的 env 注入（.env 提供 SPRING_AI_OPENAI_API_KEY / MYSQL_PASSWORD 等）。
+# 默认仍是上面的 env 注入（.env 提供 SPRING_AI_OPENAI_API_KEY / POSTGRES_PASSWORD 等）。
 # 如需改用 Secret 文件，可在 docker-compose.override.yml 中声明 secrets 并挂载到 backend：
 #
 # secrets:
-#   mysql_password:
-#     file: ./secrets/mysql_password.txt
+#   postgres_password:
+#     file: ./secrets/postgres_password.txt
 #   deepseek_api_key:
 #     file: ./secrets/deepseek_api_key.txt
 #
 # services:
 #   backend:
 #     secrets:
-#       - mysql_password
+#       - postgres_password
 #       - deepseek_api_key
 #     environment:
-#       SPRING_DATASOURCE_PASSWORD_FILE: /run/secrets/mysql_password
+#       SPRING_DATASOURCE_PASSWORD_FILE: /run/secrets/postgres_password
 #       SPRING_AI_OPENAI_API_KEY_FILE: /run/secrets/deepseek_api_key
 #
 # K8s 示例见 docs/deployment.md「Secret 管理与 *_FILE」；secret 文件内容不会写入日志。

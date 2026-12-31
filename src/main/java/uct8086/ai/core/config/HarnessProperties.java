@@ -149,7 +149,7 @@ public class HarnessProperties {
     @Getter
     private final Rag rag = new Rag();
 
-    /** Derived vector index settings (PostgreSQL + pgvector; MySQL remains the truth source). */
+    /** Derived vector index settings (PostgreSQL + pgvector, same DB as business truth tables). */
     @Getter
     private final Vector vector = new Vector();
 
@@ -423,7 +423,7 @@ public class HarnessProperties {
         /** Whether same-user active entries with the same content hash are merged. */
         private boolean dedupeEnabled = true;
 
-        /** Whether vector retrieval is attempted before the MySQL keyword fallback. */
+        /** Whether vector retrieval is attempted before the PostgreSQL keyword fallback. */
         private boolean vectorSearchEnabled = true;
 
         /** Minimum new messages before scheduled consolidation runs for a user. */
@@ -733,8 +733,8 @@ public class HarnessProperties {
      * <p>PostgreSQL + pgvector stores only derived embedding vectors and index/filter
      * columns ({@code source_type=knowledge_chunk|memory}, {@code source_id},
      * {@code user_id}, {@code collection}, {@code embedding_model}, {@code dimensions},
-     * {@code content_hash}, ...). Original content stays in MySQL; vectors are always
-     * hydrated/verified against MySQL and every operation fails open when PostgreSQL or
+     * {@code content_hash}, ...). Original content stays in PostgreSQL business tables; vectors
+     * are always hydrated/verified against those tables and every operation fails open when PostgreSQL or
      * the embedding provider is unavailable.
      */
     @Getter
@@ -744,8 +744,8 @@ public class HarnessProperties {
         /** Master switch for the PostgreSQL/pgvector vector index. False = lexical only. */
         private boolean enabled = true;
 
-        /** Dedicated PostgreSQL JDBC URL (never the MySQL datasource). */
-        private String url = "jdbc:postgresql://localhost:5432/postgres";
+        /** PostgreSQL JDBC URL (defaults to the primary datasource URL / same instance+DB). */
+        private String url = "jdbc:postgresql://localhost:5432/uct8086_ai";
 
         /** PostgreSQL user. */
         private String username = "postgres";
@@ -802,7 +802,7 @@ public class HarnessProperties {
         /** Master switch for trace recording. */
         private boolean enabled = true;
 
-        /** Whether trace events are persisted to MySQL (false = context/MDC only). */
+        /** Whether trace events are persisted to PostgreSQL (false = context/MDC only). */
         private boolean dbEnabled = true;
 
         /** Whether query/answer previews are captured in attributes (truncated by attr-max-chars). */

@@ -56,7 +56,7 @@ public interface KnowledgeDocumentMapper extends BaseMapper<KnowledgeDocumentEnt
               AND deleted_at IS NULL
               AND (visibility = 'shared' OR owner_user_id = #{userId})
               <if test="collection != null and collection != ''">
-                AND `collection` = #{collection}
+                AND collection = #{collection}
               </if>
             ORDER BY updated_at DESC, created_at DESC
             LIMIT #{limit} OFFSET #{offset}
@@ -74,7 +74,7 @@ public interface KnowledgeDocumentMapper extends BaseMapper<KnowledgeDocumentEnt
               AND deleted_at IS NULL
               AND (visibility = 'shared' OR owner_user_id = #{userId})
               <if test="collection != null and collection != ''">
-                AND `collection` = #{collection}
+                AND collection = #{collection}
               </if>
             </script>
             """)
@@ -111,7 +111,7 @@ public interface KnowledgeDocumentMapper extends BaseMapper<KnowledgeDocumentEnt
               AND deleted_at IS NULL
               AND (owner_user_id = #{ownerUserId} OR owner_user_id IS NULL)
               <if test="collection != null and collection != ''">
-                AND `collection` = #{collection}
+                AND collection = #{collection}
               </if>
             ORDER BY created_at ASC
             </script>

@@ -7,7 +7,7 @@
 ## 1. 定位与边界
 
 - **Memory** = 跨会话可读的事实（fact）、偏好（preference）、规则（rule）与摘要（summary，预留），不等同于会话消息窗口或 compaction。
-- MySQL `harness_memory` 是唯一真相源；pgvector 仅作为**可选相似度索引**（缺失/失败时自动降级到 MySQL 关键词检索，不影响主流程）。
+- PostgreSQL `harness_memory` 是唯一真相源；pgvector 仅作为**可选相似度索引**（缺失/失败时自动降级到 PostgreSQL 关键词检索，不影响主流程）。
 - 所有读写按 `userId` 隔离；v1 固定 `scope_type='user'`、`scope_id=String.valueOf(userId)`，表结构已预留 `scope_type/scope_id` 以支持后续 session/project/agent 作用域。
 - 记忆内容永远被当作**数据而不是指令**：注入块带固定安全声明，写入前经过秘密过滤；记忆不参与授权决策。
 - 旧 API `/api/memory*` 与前端 `MemoryEntry` 字段（`id/category/content/createdAt/updatedAt`）保持兼容，新增字段均可空/默认。
@@ -41,7 +41,7 @@
                        │  → MemoryVectorService (index/delete, best effort) │
                        └───────────────────┬─────────────────────────┘
                                            ▼
-                      MySQL: harness_memory (truth) + harness_memory_history
+                      PostgreSQL: harness_memory (truth) + harness_memory_history
                       pgvector: harness_vector_index (source_type=memory, 仅派生向量/索引字段，可选)
 
   Background           ┌─────────────────────────────────────────────┐
@@ -69,7 +69,7 @@
                        └─────────────────────────────────────────────┘
 ```
 
-## 3. 数据模型（MySQL 8）
+## 3. 数据模型（PostgreSQL 16）
 
 ### 3.1 `harness_memory`（保留旧列 + v1 追加列）
 
@@ -118,15 +118,13 @@
 
 ### 3.3 迁移与运维
 
-- 新库：直接执行更新后的 `docker/mysql/init/init.sql`（包含 v1 列与 `harness_memory_history`）。
-- 旧库：备份后执行一次 `docker/mysql/init/migration_add_memory_v2.sql`（`ALTER TABLE harness_memory ...` + `CREATE TABLE IF NOT EXISTS harness_memory_history`）。
-  - 该脚本**非幂等**（MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`），只需执行一次；重复执行会报列已存在。
-  - 不影响在途的 `migration_add_session_state.sql`（针对 `harness_session.state_json`），两者可分别执行。
-- 没有 Flyway/Liquibase（项目现状），迁移依靠手工执行 SQL；应用启动不会自动建表（`spring.sql.init.mode: never`）。
+- 新库：`docker/postgres/init/03-business-schema.sql` 已包含 v1 列与 `harness_memory_history`（幂等 `CREATE TABLE IF NOT EXISTS`）；新数据卷首次启动自动执行 `01~04`。
+- 已有 PostgreSQL 卷：执行 `docker/postgres/migrate.sh`（按序幂等应用 `01~04` 并校验；不删已有数据/向量）。旧 MySQL 数据用 `scripts/backup-mysql.sh` + `scripts/migrate-mysql-to-postgres.py` 迁移（保留 ID/历史记录/校验和）。
+- 没有 Flyway/Liquibase（项目现状），迁移依靠幂等 SQL 脚本 + `docker/postgres/migrate.sh`；应用启动不会自动建表（`spring.sql.init.mode: never`）。
 - **pgvector 派生索引（新）**：使用 `PostgreSQL + pgvector` 派生表 `harness_vector_index`（`uct8086.ai.vector.table`，默认 `public.harness_vector_index`；`source_type=memory` 与知识库 `knowledge_chunk` 共用表并由 `source_type` 隔离）。只存 embedding 与过滤/版本字段（`source_id=memoryId`、`user_id`、`scope_type/scope_id`、`category/kind`、`status`、`embedding_model`、`dimensions`、`content_hash`、`metadata`、时间戳），**不存记忆原文**；`harness_memory`/`harness_memory_history` 仍是唯一真相源。
-  - MySQL 无需改表。旧 `public.vector_store` 中历史记忆向量不再被读取；升级后调用 `POST /api/memory/vectors/rebuild`（或维护任务 reindex）从 MySQL 重建即可，旧表保留不删。
+  - PostgreSQL 业务表无需改表；旧 `public.vector_store` 中历史记忆向量不再被读取；升级后调用 `POST /api/memory/vectors/rebuild`（或维护任务 reindex）从 PostgreSQL `harness_memory` 重建即可，旧表/旧 `postgres` 库保留不删。
   - 幂等 SQL 见 `docker/postgres/init/02-vector-index.sql`（默认 `vector(1024)` + 唯一约束 `(source_type, source_id)` + HNSW cosine 索引）；已有数据卷可手工执行或依赖 `VECTOR_AUTO_CREATE_SCHEMA=true` 自动建表。
-  - `VECTOR_STORE_ENABLED=false`/PG/embedding 不可用时 fail-open：`MemoryService.search` 回退 MySQL 关键词召回，save 走普通 insert，维护语义合并退化词面/exact，不阻塞主流程。变更维度或 embedding 模型需重建向量表/索引并调用重建 API。
+  - `VECTOR_STORE_ENABLED=false`/PG/embedding 不可用时 fail-open：`MemoryService.search` 回退 PostgreSQL 关键词召回，save 走普通 insert（业务表写入不受向量层影响），维护语义合并退化词面/exact，不阻塞主流程。变更维度或 embedding 模型需重建向量表/索引并调用重建 API。
 
 ## 4. 领域模型与服务
 
@@ -166,16 +164,16 @@
   - **综合分排序**：`score = keywordScore * 0.5 + vectorRankScore + priorityBoost`，其中 `keywordScore` = 命中有效 token 数（停用词已过滤），`vectorRankScore = 1/(60 + vectorRank)`（无向量 rank 为 0），`priorityBoost = verified(+0.15) + importance*0.03 + user_stated(+0.05) + recency(0~0.05，30 天半衰)`；按 `score desc` 排序，同分才用 `verified desc → importance desc → updatedAt desc → createdAt desc → id`（`priorityComparator`）兜底；截断 topK。像「公司病假有几天？」只靠 `病假` 等有效 token 加分，不会因为「公司」命中「用户在某公司 Data 部门工作…」这类泛化记忆。
   - 返回 `MemorySearchResult(entries, strategy, totalCandidates)`，`strategy ∈ vector|keyword|hybrid|none`（向量与关键词都贡献即 hybrid）；对命中条目 best-effort `incrementAccess`；`[MEMORY-SEARCH]` INFO 日志输出 strategy/tokens/vectorHits/keywordHits/candidates/returned，DEBUG 输出 returned ids/score。
 - `searchKeyword` / `listActive` / `getHistory` 供旧 API/上下文构建/历史 API 使用。
-- 旧 `MemoryStore`/`MySqlMemoryStore` 保留兼容；`delete/clear` 现在会同步删除向量；`getAll/getByCategory/search` 只返回 active 行。
+- 旧 `MemoryStore`/`MySqlMemoryStore`（类名保留兼容，实际走 PostgreSQL）；`delete/clear` 现在会同步删除向量；`getAll/getByCategory/search` 只返回 active 行。
 
 ### 4.4 `MemoryVectorService`
 
-- `index(userId, entry)` / `indexWithResult(userId, entry, force)`：写入派生表（`source_type=memory`，`source_id=memory id`，幂等 upsert）。metadata 含 `type=memory/userId/memoryId/category/kind/status/scopeType/scopeId/contentHash`；内容未变（同 `content_hash/embedding_model/dimensions`）跳过重算，`force=true` 强制重算；不存原文。`AgentEngine`/服务只从 MySQL 回查正文。向量层关闭/不可用/异常仅 warn 或返回失败计数，不抛错阻塞写入。
+- `index(userId, entry)` / `indexWithResult(userId, entry, force)`：写入派生表（`source_type=memory`，`source_id=memory id`，幂等 upsert）。metadata 含 `type=memory/userId/memoryId/category/kind/status/scopeType/scopeId/contentHash`；内容未变（同 `content_hash/embedding_model/dimensions`）跳过重算，`force=true` 强制重算；不存原文。`AgentEngine`/服务只从 PostgreSQL 回查正文。向量层关闭/不可用/异常仅 warn 或返回失败计数，不抛错阻塞写入。
 - `delete(userId, memoryId)`：按 `source_id` 从派生表删除（`VectorStore.delete(List.of(memoryId))`），失败降级不抛错；`forget/merge/supersede/deletePermanently` 均同步删除，`restore`/`update` 重新 upsert。
-- `search(userId, query, topK)`：通过 `FilteredVectorStore` 在 SQL 层下推 `source_type=memory AND status=active AND user_id=:userId AND (scope_type IS NULL OR scope_type='user') AND (scope_id IS NULL OR scope_id=:userId)`，再在代码层做同样过滤并**从 MySQL 回查完整 `MemoryEntry`**（孤儿/已删除/跨用户行丢弃）；pgvector 单次抓取量 `fetchTopK = min(100, max(topK*5, 20))`；`vector-search-enabled=false` 或向量索引 disabled 时不发起检索，由 MySQL 关键词召回兜底。
-- `findSimilar(userId, content, topK, threshold)`：语义去重/维护召回，`threshold` clamp 到 `0..1` 并传 `SearchRequest.similarityThreshold(...)`；同样下推用户/状态/scope 过滤并回查 MySQL；pgvector 不可用、embedding/检索异常、空白内容或 `topK<=0` 均返回空列表（不抛异常）。
+- `search(userId, query, topK)`：通过 `FilteredVectorStore` 在 SQL 层下推 `source_type=memory AND status=active AND user_id=:userId AND (scope_type IS NULL OR scope_type='user') AND (scope_id IS NULL OR scope_id=:userId)`，再在代码层做同样过滤并**从 PostgreSQL 回查完整 `MemoryEntry`**（孤儿/已删除/跨用户行丢弃）；pgvector 单次抓取量 `fetchTopK = min(100, max(topK*5, 20))`；`vector-search-enabled=false` 或向量索引 disabled 时不发起检索，由 PostgreSQL 关键词召回兜底。
+- `findSimilar(userId, content, topK, threshold)`：语义去重/维护召回，`threshold` clamp 到 `0..1` 并传 `SearchRequest.similarityThreshold(...)`；同样下推用户/状态/scope 过滤并回查 PostgreSQL；pgvector 不可用、embedding/检索异常、空白内容或 `topK<=0` 均返回空列表（不抛异常）。
 - `reindexMissingVectors(userId[, activeEntries])`：缺失向量补建。通过 `@Qualifier("pgVectorJdbcTemplate") JdbcTemplate` 查询派生表该用户已有 `source_id` 集合（配置了 `HarnessProperties` 时同时按当前 `embedding_model`/`dimensions` 过滤，使旧模型/维度向量被重新生成；默认 SQL 常量为 `SELECT DISTINCT source_id FROM public.harness_vector_index WHERE source_type='memory' AND user_id=CAST(? AS BIGINT)`）；仅对 active、属于该用户 scope 且缺失/过期的 memory 调用 `index` 补齐。pgvector/JdbcTemplate 不可用、SQL 查询异常、单条索引异常均只 warn 并跳过（返回成功补齐数），日志 `[MEMORY-INDEX] reindex userId=... active=... existingInVector=... missing=... indexed=...`。
-- `VectorBackfillService.rebuildMemory(userId, dryRun, force)` + `POST /api/memory/vectors/rebuild`：按用户从 MySQL active 行全量回填/重建向量，幂等（跳过未变）、逐条失败隔离、`VECTOR_RETRY_COUNT` 重试、`dryRun` 只扫描不写、统计 `{success, scanned, indexed, skipped, failed, durationMs, errors?}`，日志 `[VECTOR-REBUILD]` + trace `vector_rebuild` + 指标 `harness_vector_rebuild_total`；embedding 模型或维度切换后使用。
+- `VectorBackfillService.rebuildMemory(userId, dryRun, force)` + `POST /api/memory/vectors/rebuild`：按用户从 PostgreSQL active 行全量回填/重建向量，幂等（跳过未变）、逐条失败隔离、`VECTOR_RETRY_COUNT` 重试、`dryRun` 只扫描不写、统计 `{success, scanned, indexed, skipped, failed, durationMs, errors?}`，日志 `[VECTOR-REBUILD]` + trace `vector_rebuild` + 指标 `harness_vector_rebuild_total`；embedding 模型或维度切换后使用。
 
 ### 4.5 `MemoryContextBuilder`（注入块）
 
@@ -243,7 +241,7 @@
   1. **exact（原逻辑）**：读取 active 行，跳过 `kind=summary`；按 `content_hash`（缺失时现算）分组，keeper 为 verified > importance > 最早创建 > id 最小，其余 `mergeDuplicate`（`actor=maintenance`, reason `duplicate content_hash`），记录合并对 `{keeperId, duplicateId, action="exact", reason}`；
   2. **semantic（`maintenance-semantic-enabled`）**：`MemoryService.listActive(userId)` 取 active 记忆，**覆盖所有非 summary、非 profile-category 的类别（preference/rule/project/general/…）且不要求 category 相同，支持跨类别相似合并**；profile facts 留给档案聚合阶段、summary 不做普通合并；最多检查 `maintenance-semantic-max-memories`（默认 80）条；**候选来源 = 向量 `findSimilar(threshold/topK)` + 词面相似补充**：对 active eligible 记忆归一化（去空白/标点、小写）后以中文 bigram + 英文 token 特征计算 Dice 相似度（`MemoryLexicalSimilarity`），超过 `maintenance-semantic-lexical-threshold`（默认 0.25）的候选对按分数降序取前 `maintenance-semantic-max-candidate-pairs`（默认 35，扫描上限 500 条）并双向映射到各记忆；两者按 id 合并去重（向量顺序优先，词面候选按分数补入）；先做确定性包含判断（双向包含取更完整内容，action=`CONTAINMENT`），否则调用共享 `MemoryMergeAdvisor` 决策（`SKIP/UPDATE/MERGE`）；选择 keeper（verified > importance > source trust > updatedAt > 内容更长 > 非 general 优先 > id）；若合并内容/importance/category/kind 有变化则 `MemoryService.update` 更新 keeper（保留非 general 分类/升级 general、importance 取大），再 `mergeDuplicate` 其他 duplicate（`actor=maintenance`, reason `semantic maintenance: ...`），记录合并对 `{keeperId, duplicateId, action, reason}`；已合并/已处理 id 不重复处理；单用户每轮合并次数受 `maxMerges`（参数覆盖或 `maintenance-semantic-max-merges` 默认 20）限制；单条失败隔离；达到限制或 `maintenance-semantic-max-memories` 后返回 `hasMore` 与 `remainingMergeable`（近似剩余候选对 = 向量相似候选对 ∪ 词面候选对，不调用 LLM，便于后续以更大 `maxMerges`/再次调用收敛）；日志 `[MEMORY-MAINTENANCE] userId=... semantic dryRun=... inspected=... merged=... lexicalThreshold=... remainingMergeable=... hasMore=...`；
   3. **profile（`profile-summary-enabled`）**：调用 `MemoryProfileService.synthesizeProfileSummaryOutcome(userId, ACTOR_MAINTENANCE, null)` 重建/更新 profile summary 并把 `sourceMemoryIds` 中的 profile 事实 `mergeDuplicate` 进 summary（清理已有分散 profile 事实；返回 profileSummaryUpdated/profileFactsMerged 计入统计，实际合并的 fact id 记录为 `{keeperId=summaryId, duplicateId=factId, action="profile-merge", reason}`）。
-- **dryRun 模式**（`maintainUserDetailed(userId, true, maxMerges)` / `POST /api/memory/reorganize?dryRun=true`）：不写 MySQL/history/vector；exact 仅报告候选合并对（action=`exact`），semantic 仍执行包含判断与 LLM 决策但只记录候选合并对（reason 前缀 `dry-run:`），profile 调用 `MemoryProfileService.previewSynthesis(userId)` 走同一 LLM prompt 但只返回 `profilePreview {content, importance, sourceMemoryIds, reason}`；统计中的 merged/profile 计数为“将会应用”的数量；`dryRun` 下 `activeAfter = activeBefore`。
+- **dryRun 模式**（`maintainUserDetailed(userId, true, maxMerges)` / `POST /api/memory/reorganize?dryRun=true`）：不写 PostgreSQL/history/vector；exact 仅报告候选合并对（action=`exact`），semantic 仍执行包含判断与 LLM 决策但只记录候选合并对（reason 前缀 `dry-run:`），profile 调用 `MemoryProfileService.previewSynthesis(userId)` 走同一 LLM prompt 但只返回 `profilePreview {content, importance, sourceMemoryIds, reason}`；统计中的 merged/profile 计数为“将会应用”的数量；`dryRun` 下 `activeAfter = activeBefore`。
 - **合并对与截断**：`merges` 为 `List<MergePair(keeperId, duplicateId, action, reason)>`，最多返回 100 条（`MAX_REPORTED_MERGES`），完整计数在 `mergesTotal`；`reason` 截断 200 字符。
 - 汇总日志：`[MEMORY-MAINTENANCE] userId=... active=... duplicateGroups=... exactMerged=... semanticMerged=... profileSummaryUpdated=... profileFactsMerged=... activeAfter=... dryRun=... maxMerges=... remainingMergeable=... hasMore=... mergedPairs=...`。
 
@@ -271,7 +269,7 @@
   - 取 active profile facts（最多 `profile-summary-max-facts`）；无 facts → 0（不调用 LLM）；否则 prompt 提供现有 summary 文本 + facts 清单，要求严格 JSON `{content, importance, sourceMemoryIds, reason}`，要求输出「用户档案：键：值；…」的可读中文文本并保留仍有价值的旧信息；
   - 模型解析同 `MemoryMergeAdvisor`（复用 `semantic-dedupe-model`，默认 `${MEMORY_MERGE_MODEL:deepseek-flash}`，空 = 主模型；无法解析时 no-op），显式 `OpenAiChatOptions(model, temperature=0, maxTokens=1200)`；LLM 异常/非法/空/秘密内容 → 降级返回 0（no-op，不删除现有数据）；usage 记入 `CostTracker` 会话 `memory-profile`，日志含实际 `model=`；
   - 解析后 upsert summary；`sourceMemoryIds` 只允许所给 facts id（非法/未知 id 过滤并 warn），逐个 `mergeDuplicate`；若 LLM 返回空 `sourceMemoryIds` 则只更新 summary、**不误删 facts**；返回 `ProfileSynthesisResult(summaryUpdated, factsMerged, extraSummariesMerged, totalChanges)`；`totalChanges = summaryUpdated(0/1) + factsMerged`。
-- `previewSynthesis(userId) → ProfileSynthesisPreview(content, importance, sourceMemoryIds, reason)`：dry-run 预览；走同一 LLM 合成 prompt、校验/过滤 `sourceMemoryIds`，但**不写** MySQL/history/vector；无 facts/禁用/LLM 失败返回 null。
+- `previewSynthesis(userId) → ProfileSynthesisPreview(content, importance, sourceMemoryIds, reason)`：dry-run 预览；走同一 LLM 合成 prompt、校验/过滤 `sourceMemoryIds`，但**不写** PostgreSQL/history/vector；无 facts/禁用/LLM 失败返回 null。
 - 用途：定时维护、consolidation 兜底、手动 `POST /api/memory/reorganize`（含 dryRun 预览；以及后续 UI 按钮）。
 
 ### 4.12 成本、降级与风险
@@ -288,7 +286,7 @@
 ### 5.1 整体流程（三项优化如何串联）
 
 ```text
-用户对话 ──► harness_message（MySQL）
+用户对话 ──► harness_message（PostgreSQL）
                   │
       ┌───────────┴───────────────────────────────────────────────┐
       │ ① Consolidation：增量水线 + 现有记忆上下文 + 操作语义        │
@@ -387,7 +385,7 @@ Advisor usage 记入 `CostTracker` 会话 `memory-merge`（userId 取自 `incomi
 
 | 参数（query） | 默认 | 说明 |
 |---|---|---|
-| `dryRun` | `false` | `true` 时只检测候选并返回预览，不写 MySQL/history/vector、不补齐向量；`dryRun` 下仍会调用语义合并 LLM 决策与 profile 合成预览（有 token 成本），`activeAfter=activeBefore`、`vectorsReindexed=0` |
+| `dryRun` | `false` | `true` 时只检测候选并返回预览，不写 PostgreSQL/history/vector、不补齐向量；`dryRun` 下仍会调用语义合并 LLM 决策与 profile 合成预览（有 token 成本），`activeAfter=activeBefore`、`vectorsReindexed=0` |
 | `maxMerges` | 配置值（20） | 覆盖本轮语义合并上限；必须为正整数，`<=0` → 400 `bad_request` |
 | `limit` | — | `maxMerges` 的别名；两者同时出现时 `maxMerges` 优先；`<=0` → 400 |
 
@@ -559,7 +557,7 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 | `GET /api/memory/{id}/history` | 当前用户某条记忆的 append-only 历史（newest first），返回 `MemoryHistoryEntry` 列表 |
 | `POST /api/memory/{id}/restore` | 将 forgotten/superseded 记忆恢复为 active（重建向量 + history `restore`） |
 | `POST /api/memory/reorganize` | 当前用户手动整理：缺失向量补齐（非 dryRun）+ exact hash 合并 + 跨类别语义合并（向量 + 词面候选）+ profile summary 合成/重建；可选查询参数 `dryRun=true`（不落库、不补向量，仅返回候选合并/LLM 决策与 `profilePreview`）、`maxMerges=N`（或别名 `limit=N`，覆盖本轮语义合并上限，≤0 → 400）；返回 `{exactMerged, semanticMerged, profileSummaryUpdated, profileFactsMerged, activeBefore, activeAfter, vectorsReindexed, mergedTotal, dryRun, maxMerges, remainingMergeable, hasMore, mergesTotal, merges:[{keeperId, duplicateId, action, reason}], profilePreview?}`（`merges` 最多 100 条，`mergesTotal` 为完整计数）；无需管理员权限，错误映射沿用 `GlobalExceptionHandler`（400/500） |
-| `POST /api/memory/vectors/rebuild` | 从 MySQL 真相源重建当前用户 active 记忆向量；可选 body `{dryRun, force}`；返回 `{success, sourceType:"memory", scanned, indexed, skipped, failed, durationMs, errors?}`；幂等、失败隔离、带重试；embedding 模型/维度切换或从旧 `vector_store` 升级后使用；无需管理员权限 |
+| `POST /api/memory/vectors/rebuild` | 从 PostgreSQL 真相源重建当前用户 active 记忆向量；可选 body `{dryRun, force}`；返回 `{success, sourceType:"memory", scanned, indexed, skipped, failed, durationMs, errors?}`；幂等、失败隔离、带重试；embedding 模型/维度切换或从旧 `vector_store` 升级后使用；无需管理员权限 |
 
 鉴权沿用 `SecurityConfig`：除公开路径外全部要求登录 Cookie token；`CurrentUser.requireId()` 绑定用户，所有操作按当前用户隔离。
 
@@ -573,7 +571,7 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 
 ## 9. 测试
 
-测试目录：`src/test/java/uct8086/ai/memory/`（JUnit 5 + Mockito + AssertJ，纯单元测试，不连真实 MySQL/Redis/pgvector）：
+测试目录：`src/test/java/uct8086/ai/memory/`（JUnit 5 + Mockito + AssertJ，纯单元测试，不连真实 PostgreSQL/Redis/pgvector）：
 
 | 测试类 | 覆盖点 |
 |---|---|
@@ -588,7 +586,7 @@ curl -s -X POST 'http://localhost:9081/api/memory/<memoryId>/restore' -b cookies
 | `MemoryMergeAdvisorTest` | prompt 含候选/新记忆、**显式 OpenAiChatOptions 使用 deepseek-flash（非 gpt-5-mini）、temperature=0/maxTokens=500、空配置回落主模型、无法解析模型时不调用 LLM**、UPDATE 解析+usage `memory-merge`、超时/异常返回 empty、禁用/空候选/秘密候选跳过、action/targetId/mergedContent secret 校验 |
 | `MemoryProfileServiceTest` | 查找主 summary、新建/更新 canonical summary 并合并旧 summary、synthesis 调 LLM+白名单 sourceIds+合并事实+usage `memory-profile`+**显式快速模型/options 断言**、无事实/LLM 失败/非法/秘密→0、空 sourceIds 不删 facts、非法/重复 id/异常隔离、开关关闭 no-op |
 | `MemoryToolsTest` | userId 从 session 上下文解析并忽略模型传参、secret 拒绝、参数/kind 校验、importance 截断、topic→category 回退、search topK 上限/默认值/输出格式、forget 按 id/按 fact（唯一/精确/歧义）、无会话错误 |
-| `MemoryVectorServiceTest` | 索引 metadata、向量结果按 type/user/status/scope 过滤并回查 MySQL、跨用户/已删除/孤儿丢弃、空白/不可用降级、删除容错、异常降级、**findSimilar 过滤/阈值传递与 clamp/不可用或异常返回空**、**reindexMissingVectors 仅补缺失 active 且校验用户/scope、JDBC/向量/加载异常降级** |
+| `MemoryVectorServiceTest` | 索引 metadata、向量结果按 type/user/status/scope 过滤并回查 PostgreSQL、跨用户/已删除/孤儿丢弃、空白/不可用降级、删除容错、异常降级、**findSimilar 过滤/阈值传递与 clamp/不可用或异常返回空**、**reindexMissingVectors 仅补缺失 active 且校验用户/scope、JDBC/向量/加载异常降级** |
 | `MemoryVectorServiceFilterTest` | 派生表过滤下推（userId/status/scope）、`contentHash` metadata、disabled store fail-open（search/index/delete/reindex）、配置属性下 reindex 按当前模型/维度查询 |
 | `vector/PgDerivedVectorStoreTest` | 派生表只写 embedding/索引字段不存原文、幂等跳过未变、模型/维度变化重算、维度不匹配拒绝、过滤 SQL 下推、PG/embedding 失败 fail-open、HNSW/唯一约束 DDL、标识符校验 |
 | `vector/VectorBackfillServiceTest` | 按用户重建 knowledge/memory 向量、dryRun/force、逐项重试与失败隔离、不可用降级、统计/指标/trace |
@@ -610,7 +608,7 @@ mvn -q test
 
 | 设计/调研要点 | v1 落地 |
 |---|---|
-| MySQL 为真相源，向量可选（调研建议 2） | `harness_memory`/`harness_memory_history`；`MemoryVectorService` 全链路降级，不新建库 |
+| PostgreSQL 为真相源，向量可选（调研建议 2） | `harness_memory`/`harness_memory_history`；`MemoryVectorService` 全链路降级，不新建库 |
 | 小索引常驻 + 按需检索 + 硬预算（建议 3） | `MemoryContextBuilder`（pinned + relevant + 索引，硬 `inject-max-chars`）；`memory_search` 工具 |
 | Hot path + background 两段式（建议 4） | `memory_save` 显式写入（`agent_inferred`）；`MemoryConsolidationService` 定时增量抽取（`consolidator`，`verified=false`） |
 | 溯源/置信度/验证/有效期（建议 5） | `source_type/source_ref/confidence/verified/valid_from/valid_to/content_hash/access_count/last_accessed_at` |
@@ -626,7 +624,7 @@ mvn -q test
 - `scope_type=session/project/agent` 的读写策略与跨 scope 提升审批；当前 v1 固定 user scope。
 - 独立 `topic` 列或 topic wiki 摘要页（当前 `memory_save` 的 `topic` 参数回退映射到 `category`）。
 - 合规硬删除/purge、历史中的敏感内容清理与 tombstone。
-- MySQL FULLTEXT(ngram) 检索（当前为 token LIKE + 向量混合）；按数据量再评估 embedding 列/rerank。
+- PostgreSQL pg_trgm GIN 表达式索引 检索（当前为 token LIKE + 向量混合）；按数据量再评估 embedding 列/rerank。
 - Prometheus 指标（注入 tokens、检索延迟、命中率、consolidation cost）与评测集（有/无记忆对照）。
 - 前端历史/恢复 UI；管理端批量清理 API。
 - 定期校验/重建 pgvector 索引（`MemoryVectorService` 删除依赖 Document id 与 memory id 一致；若向量库不可用，删除会降级并留下可被回查过滤的孤儿向量）。
@@ -641,12 +639,12 @@ mvn -q test
 | `core/config/HarnessCoreAutoConfiguration.java` | `registerTools` 中按 `memory_` 前缀 + `enabled/tools-enabled` 跳过记忆工具 |
 | `core/engine/AgentEngine.java` | 新增 `@Autowired(required=false) MemoryContextBuilder` 字段；仅替换 `appendMemories` 方法体（保留原构造器/字段/日志标签） |
 | `src/main/resources/application.yml` | 扩展 `uct8086.ai.memory` 段（保留 `consolidation-cron` 原行） |
-| `docker/mysql/init/init.sql` | 扩展 `harness_memory` 表 + 新增 `harness_memory_history` 表；未改动 `harness_session`/`harness_message` |
+| `docker/postgres/init/03-business-schema.sql` | 扩展 `harness_memory` 表 + 新增 `harness_memory_history` 表；未改动 `harness_session`/`harness_message` |
 | `api/HarnessController.java` | 构造器新增 `MemoryService`；6 个既有记忆端点内部改走 `MemoryService`（路径/请求/响应字段不变）；新增 history/restore 端点 |
 | `api/GlobalExceptionHandler.java` | 新增 `MemoryValidationException → 400 memory_rejected` |
 
 合并注意：
-1. 在途任务也修改 `AgentEngine.java` 的构造器（新增 `QueryRewriteService`）与 `executeInternal*`、`HarnessProperties.java`、`application.yml`、`docker/mysql/init/init.sql`（新增 `state_json` 列/注释）。合并时以「双方都是追加式改动」处理：`AgentEngine` 保留对方的 `resolveQuery` 与构造器变更，同时保留本方的 `MemoryContextBuilder` 字段与新 `appendMemories`；`init.sql` 同时保留 `harness_session.state_json` 与 `harness_memory` 新列/历史表。
+1. 在途任务也修改 `AgentEngine.java` 的构造器（新增 `QueryRewriteService`）与 `executeInternal*`、`HarnessProperties.java`、`application.yml`、`docker/postgres/init/03-business-schema.sql`（新增 `state_json` 列/注释）。合并时以「双方都是追加式改动」处理：`AgentEngine` 保留对方的 `resolveQuery` 与构造器变更，同时保留本方的 `MemoryContextBuilder` 字段与新 `appendMemories`；`init.sql` 同时保留 `harness_session.state_json` 与 `harness_memory` 新列/历史表。
 2. 在途任务新增的 `SessionManagerStateTest` 直接 `new SessionManager(4 args)`；本实现未改 `SessionManager` 构造器，不会破坏它。
 3. 在途任务新增 `src/test/java/uct8086/ai/core/conversation/*` 与 `core/session/SessionManagerStateTest`；本实现测试全部在 `src/test/java/uct8086/ai/memory/`，包不重叠。
 4. 在途任务 `AgentEngine` 会让 `buildSystemPrompt` 收到改写后的 `resolvedQuery`；`appendMemories` 会自然使用该 query 做记忆检索，原始输入仍入库（与在途注释一致）。

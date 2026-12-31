@@ -11,12 +11,12 @@ import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Content/BCrypt validation of the mofete seed SQL files (no database connection). */
+/** Content/BCrypt validation of the PostgreSQL mofete seed SQL files (no database connection). */
 class EvalSeedSqlTest {
 
-    private static final Path INIT_SQL = Path.of("docker/mysql/init/init.sql");
-    private static final Path EVAL_V2_SQL = Path.of("docker/mysql/init/migration_add_eval_v2.sql");
-    private static final Path MIGRATE_SH = Path.of("docker/mysql/migrate.sh");
+    private static final Path SCHEMA_SQL = Path.of("docker/postgres/init/03-business-schema.sql");
+    private static final Path SEED_SQL = Path.of("docker/postgres/init/04-seed.sql");
+    private static final Path MIGRATE_SH = Path.of("docker/postgres/migrate.sh");
 
     private static String mofeteHashFrom(String sql) {
         Matcher matcher = Pattern.compile(
@@ -27,40 +27,45 @@ class EvalSeedSqlTest {
     }
 
     @Test
-    void initSqlSeedsRoleEvalAndMofeteWithValidBcryptHash() throws Exception {
-        String sql = Files.readString(INIT_SQL, StandardCharsets.UTF_8);
+    void seedSqlSeedsRoleEvalAndMofeteWithValidBcryptHash() throws Exception {
+        String sql = Files.readString(SEED_SQL, StandardCharsets.UTF_8);
         assertThat(sql).contains("ROLE_EVAL")
-                .contains("评测专用用户")
-                .contains("评测专用账号")
-                .contains("ON DUPLICATE KEY UPDATE");
+                .contains("mofete")
+                .contains("ON CONFLICT (username) DO NOTHING")
+                .contains("ON CONFLICT (user_id, role_id) DO NOTHING")
+                .contains("setval(pg_get_serial_sequence('auth_user', 'id')");
         String hash = mofeteHashFrom(sql);
         assertThat(new BCryptPasswordEncoder().matches("mofete123", hash)).isTrue();
         assertThat(sql).containsPattern("WHERE u\\.username = 'mofete' AND r\\.name = 'ROLE_EVAL'");
     }
 
     @Test
-    void migrationAddEvalV2IsIdempotentSeedOnlyAndMatchesPassword() throws Exception {
-        String sql = Files.readString(EVAL_V2_SQL, StandardCharsets.UTF_8);
-        assertThat(sql).contains("migration_add_eval_v2.sql")
-                .contains("mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai")
-                .contains("ROLE_EVAL")
-                .contains("评测专用用户")
-                .contains("评测专用账号")
-                .contains("ON DUPLICATE KEY UPDATE");
-        assertThat(sql.toUpperCase()).doesNotContain("CREATE TABLE")
-                .doesNotContain("ALTER TABLE");
-        String hash = mofeteHashFrom(sql);
-        assertThat(new BCryptPasswordEncoder().matches("mofete123", hash)).isTrue();
-        assertThat(hash).isEqualTo(mofeteHashFrom(
-                Files.readString(INIT_SQL, StandardCharsets.UTF_8)));
+    void schemaAndSeedKeepAlignedUserAndRoleIds() throws Exception {
+        String schema = Files.readString(SCHEMA_SQL, StandardCharsets.UTF_8);
+        String seed = Files.readString(SEED_SQL, StandardCharsets.UTF_8);
+        assertThat(schema)
+                .contains("CREATE TABLE IF NOT EXISTS auth_user (")
+                .contains("id            BIGSERIAL    PRIMARY KEY")
+                .contains("enabled       BOOLEAN      NOT NULL DEFAULT TRUE")
+                .contains("CONSTRAINT uk_username UNIQUE (username)")
+                .contains("CREATE UNIQUE INDEX IF NOT EXISTS uk_username_lower ON auth_user (LOWER(username))");
+        assertThat(seed)
+                .contains("(1, 'ROLE_USER', '普通用户')")
+                .contains("(2, 'ROLE_ADMIN', '管理员')")
+                .contains("(3, 'ROLE_EVAL', '评测专用用户')")
+                .contains("VALUES (1, 'admin'")
+                .contains("VALUES (3, 'Cruise'")
+                .contains("VALUES (4, 'mofete'");
+        assertThat(seed.toUpperCase()).doesNotContain("CREATE TABLE").doesNotContain("ALTER TABLE")
+                .doesNotContain("ON DUPLICATE KEY");
     }
 
     @Test
-    void migrateShAppliesEvalV2SeedAndVerifiesUserRole() throws Exception {
+    void migrateShAppliesEvalSeedAndVerifiesUserRole() throws Exception {
         String sh = Files.readString(MIGRATE_SH, StandardCharsets.UTF_8);
-        assertThat(sh).contains("migration_add_eval_v2.sql")
-                .contains("eval_seed_exists")
+        assertThat(sh).contains("04-seed.sql")
                 .contains("ROLE_EVAL")
-                .contains("mofete");
+                .contains("mofete")
+                .contains("seed mofete/ROLE_EVAL is missing");
     }
 }

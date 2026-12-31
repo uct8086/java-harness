@@ -19,7 +19,7 @@
 > 设计严格参考 `agent-evaluation.md` 的七部分框架/四类证据/Verdict 与分母口径/pass@1、pass@k、pass^k/
 > Wilson CI/切片/门禁/离线重评，并借用 Inspect AI（Task/Sample/Solver/Scorer/epoch/三态分数/日志）与
 > DeepEval（LLM-as-Judge 指标/独立 judge 模型/校准）思想；后端全部用 Java + Spring Boot + MyBatis-Plus +
-> MySQL 原生实现，不引入 Python 运行时（门禁脚本为独立运维脚本：bash + curl + python3 或纯 PowerShell）。
+> PostgreSQL 原生实现，不引入 Python 运行时（门禁脚本为独立运维脚本：bash + curl + python3 或纯 PowerShell）。
 >
 > 阅读顺序：先看 §0（升级总览 + 快速开始 + 安全注意 + 文档导航）；实现口径见 §1–§14；REST/前端契约见 §15；
 > 配置/迁移/测试见 §16–§21。其他文档：[configuration.md](./configuration.md)（配置项与环境变量）、
@@ -35,55 +35,45 @@
 | ① Fixture 隔离（A2） | 评测依赖共享用户记忆/知识/MCP 导致用例互相污染、不可复现 | Suite/Case YAML 声明 `fixture.{memories,knowledge,mcp_servers,workspace_files}`；suite 默认 + case 追加/覆盖；trial 开始 seed 到评测用户 `mofete` 和独立 workspace，`finally` 只清理本 trial 创建的资源（dedupe 到 baseline 的不删）；`conversation-understanding` 已自带星巴克记忆 fixture；`GET /api/eval/trials/{id}` 可查 `evidence.fixture` | §2.2、§8.1、§8.2 | `uct8086.ai.eval.eval-username`（默认 `mofete`）、`eval-user-id` 兜底 | seed 失败 trial 记 `ERROR`（`fixture_seed_failed:`）；cleanup 失败只记录不改 verdict；业务 DB 不按 trial 整体重置 |
 | ② 生产失败回灌（B1） | 生产失败样本无法沉淀成可重复运行的回归用例 | `POST /api/eval/cases/draft {trialId?/traceId?/sessionId?}`（优先级 trial > trace > session）生成脱敏草稿 → 人工编辑 → `POST /api/eval/cases` 保存到 `eval_custom_case` → `SuiteRegistry` 动态合并进 `custom-cases` 或已有 suite；UI：顶部「＋ 回灌用例」、Trial 抽屉「生成评测用例草稿」、Trials 行「转用例」；套件抽屉自定义 case「编辑/删除」；`GET/POST/PUT/DELETE /api/eval/cases` | §3、§15 | `draft-max-turns=10`、`draft-max-turn-chars=4000`、`draft-max-total-chars=12000`；`allowed-usernames` | 脱敏为正则（8 类），需人工复核；不自动把 observed `finalOutput` 写入 `output_contains`；不自动发布/审批；编辑 UI 不重新脱敏，需人工复核 |
 | ③ Outcome / 沙箱 P1（A3） | 仅文本断言无法验证文件/数据库终态，且 trial 会污染工作目录 | 每 trial 独立 workspace；`assertions.outcome` 支持 `files_exist/files_not_exist/file_contains/file_equals/file_regex/file_sha256` 与只读 `db_queries`（单条 SELECT/WITH/SHOW/DESCRIBE/EXPLAIN；`scalar`/`row_count`，`expected` 必填）；`OutcomeGrader`（`outcome-v1`，required）仅在声明 `assertions.outcome` 时启用；trial 结束默认删除沙箱 | §2.3、§8.1、§9 | `workspace-root`（默认 `<working-directory>/.uct8086/eval-workspaces`）、`keep-workspace=false`、`outcome-max-file-bytes=524288`、`outcome-max-total-bytes=4194304`、`db-query-timeout-seconds=10`、`db-query-max-rows=1000` | 不支持业务写库副作用检测/回滚、完整业务 DB 重置、容器级隔离、写库断言；旧 `expected_outcome/forbidden_outcome/workspace_result/initial_state` 仍按 unsupported（trial UNSCORED + 门禁失败） |
-| ④ 定时 Canary + Webhook 告警（B2 + P1 分布式锁/超时取消 + P2 运行态共享） | 上线后回归无法被持续、自动地发现与告警 | `uct8086.ai.eval.canary.enabled=true` 启用 `@Scheduled`（默认 false，cron 默认每 6 小时）；手动 `POST /api/eval/canary/run` 不受开关限制；`GET /api/eval/canary/status`、`GET /api/eval/canary/events?limit=`；UI：指挥条 `CANARY · ON/OFF/—` → `EvalCanaryDialog`；Webhook（json/slack）+ 冷却；事件表 `eval_canary_event`；分布式锁 `harness:eval:canary:lock`；当前运行态 `harness:eval:canary:current`（Redis 共享 + owner/TTL）；超时调用幂等 `cancelRun` | §4.1、§15、§17 | `uct8086.ai.eval.canary.*` / `EVAL_CANARY_*`（enabled/cron/suite-id/epochs/name-prefix/poll-interval-ms/timeout-ms/alert-webhook-url/alert-format/alert-on-*/alert-cooldown-seconds/dashboard-url） | 进程内轮询（崩溃可能缺事件、无持久化调度/租约）；Redis 不可用时锁与运行态均降级内存（多副本互斥/共享失效）；真实执行产生 LLM 费用；默认关闭；需手工执行 v4/v5 迁移（bundled 自动） |
+| ④ 定时 Canary + Webhook 告警（B2 + P1 分布式锁/超时取消 + P2 运行态共享） | 上线后回归无法被持续、自动地发现与告警 | `uct8086.ai.eval.canary.enabled=true` 启用 `@Scheduled`（默认 false，cron 默认每 6 小时）；手动 `POST /api/eval/canary/run` 不受开关限制；`GET /api/eval/canary/status`、`GET /api/eval/canary/events?limit=`；UI：指挥条 `CANARY · ON/OFF/—` → `EvalCanaryDialog`；Webhook（json/slack）+ 冷却；事件表 `eval_canary_event`；分布式锁 `harness:eval:canary:lock`；当前运行态 `harness:eval:canary:current`（Redis 共享 + owner/TTL）；超时调用幂等 `cancelRun` | §4.1、§15、§17 | `uct8086.ai.eval.canary.*` / `EVAL_CANARY_*`（enabled/cron/suite-id/epochs/name-prefix/poll-interval-ms/timeout-ms/alert-webhook-url/alert-format/alert-on-*/alert-cooldown-seconds/dashboard-url） | 进程内轮询（崩溃可能缺事件、无持久化调度/租约）；Redis 不可用时锁与运行态均降级内存（多副本互斥/共享失效）；真实执行产生 LLM 费用；默认关闭；已有 PostgreSQL 卷执行 `docker/postgres/migrate.sh` 幂等升级 |
 | ⑤ CI / 发布门禁（B2） | 发布前缺少可阻断的回归门禁与可归档报告 | `scripts/eval-gate.sh`（bash+curl+python3）/ `scripts/eval-gate.ps1`（PowerShell，无 python/jq 依赖）：登录 mofete → 自动选 baseline → 起 run → 轮询 → 写 `eval-reports/<suite>-<时间>-<runId前8位>.json` → 退出码 0/1/2；`.github/workflows/eval-gate.yml`（dispatch/call + artifact）；`deploy.sh --eval-gate` / `deploy.ps1 -EvalGate`（默认关闭，健康检查后执行，失败阻断部署） | §4.2、§17、[deployment.md](./deployment.md) 6.5 | `EVAL_BASE_URL`、`EVAL_USERNAME`、`EVAL_PASSWORD`；脚本参数见 §4.2（`--suite/--epochs/--baseline-run-id/--ignore-regression/--timeout-seconds/--poll-seconds/--report-dir/--name`） | 需 runner/脚本能访问已部署后端；自动 baseline 只选同 suite COMPLETED 且非 `[CANARY]`/`[CI]` 的运行，找不到则不带 baseline；后端 `auto-baseline=true` 仍可能自动附带比较（需 `--ignore-regression` 或设 `auto-baseline=false`） |
-| ⑥ P2-A：版本指纹 / 单 run 覆盖 / A/B Experiments | 评测无法追踪 system prompt / tool schema 版本，也无法在不改服务配置的情况下对比模型/Prompt 变体 | `POST /api/eval/runs` 新增可选 `agentModel, judgeModel, temperature(0..2), systemPromptSuffix(≤2000), promptVariant(≤64), variantName(≤64)`；`RunManifest` 新增 `systemPromptHash, toolSchemasHash, promptVariant, systemPromptSuffix, systemPromptSuffixHash`；`POST /api/eval/experiments` 一次创建 1..8 个 variant run，`GET /api/eval/experiments/{experimentId}` / `GET /api/eval/experiments?suiteId=` 查询各 variant 指标与 baseline delta/regression | §4.3、§13、§15 | 无新增配置项；A/B 复用 `eval.max-epochs`、`gateOverrides`、`baselineRunId`；迁移 `migration_add_eval_v5.sql` | 覆盖仅作用于当前 run（不污染全局配置）；suffix 仅用于评测可控对比；A/B 不自动审批/发布；无自动显著性检验（仅现有 Wilson/bootstrap CI）；Redis 不可用时 Canary 运行态降级为单实例内存 |
-| ⑦ P2-B：LLM Judge 人工复核与校准统计 | 有 judge 结果但无人工标签/一致率统计，无法评估 judge 可靠性 | `POST/GET/DELETE /api/eval/trials/{trialId}/judge-review`（单 trial 单复核，后写覆盖并记录 reviewer 与 judge 快照）；`GET /api/eval/calibration?runId=&suiteId=` 返回 reviewedCount/coverage/混淆矩阵/agreementRate/Cohen's kappa/humanPassRate/judgePassRate/未复核与非可判定计数/category·risk 切片；UI：Trial 抽屉人工复核控件 + 运行详情「Judge 校准摘要」卡 | §18、§15 | 无新增配置项；迁移 `migration_add_eval_v6.sql`（新表 `eval_judge_review`） | 单人复核（无多评审/历史版本/仲裁）；校准基于 trial 当前 scores（rescore 后即时变化）；无 judge 的 SCORED trial 回退整体 verdict 并在 `judgeSource` 标明；kappa 在样本为 0/单类别退化时返回 null；小样本不稳定；无自动报警/阻断门禁 |
+| ⑥ P2-A：版本指纹 / 单 run 覆盖 / A/B Experiments | 评测无法追踪 system prompt / tool schema 版本，也无法在不改服务配置的情况下对比模型/Prompt 变体 | `POST /api/eval/runs` 新增可选 `agentModel, judgeModel, temperature(0..2), systemPromptSuffix(≤2000), promptVariant(≤64), variantName(≤64)`；`RunManifest` 新增 `systemPromptHash, toolSchemasHash, promptVariant, systemPromptSuffix, systemPromptSuffixHash`；`POST /api/eval/experiments` 一次创建 1..8 个 variant run，`GET /api/eval/experiments/{experimentId}` / `GET /api/eval/experiments?suiteId=` 查询各 variant 指标与 baseline delta/regression | §4.3、§13、§15 | 无新增配置项；A/B 复用 `eval.max-epochs`、`gateOverrides`、`baselineRunId`；schema 见 `docker/postgres/init/03-business-schema.sql` | 覆盖仅作用于当前 run（不污染全局配置）；suffix 仅用于评测可控对比；A/B 不自动审批/发布；无自动显著性检验（仅现有 Wilson/bootstrap CI）；Redis 不可用时 Canary 运行态降级为单实例内存 |
+| ⑦ P2-B：LLM Judge 人工复核与校准统计 | 有 judge 结果但无人工标签/一致率统计，无法评估 judge 可靠性 | `POST/GET/DELETE /api/eval/trials/{trialId}/judge-review`（单 trial 单复核，后写覆盖并记录 reviewer 与 judge 快照）；`GET /api/eval/calibration?runId=&suiteId=` 返回 reviewedCount/coverage/混淆矩阵/agreementRate/Cohen's kappa/humanPassRate/judgePassRate/未复核与非可判定计数/category·risk 切片；UI：Trial 抽屉人工复核控件 + 运行详情「Judge 校准摘要」卡 | §18、§15 | 无新增配置项；schema/seed 见 `docker/postgres/init/03-business-schema.sql` 与 `04-seed.sql`（`eval_judge_review`） | 单人复核（无多评审/历史版本/仲裁）；校准基于 trial 当前 scores（rescore 后即时变化）；无 judge 的 SCORED trial 回退整体 verdict 并在 `judgeSource` 标明；kappa 在样本为 0/单类别退化时返回 null；小样本不稳定；无自动报警/阻断门禁 |
 | ⑧ P2-B：发布审批 / 版本化 / 自动回滚 / `--rollback` | 发布缺少审批门、版本化状态与失败自动回退，门禁失败后容器可能已替换 | `deploy.sh` / `deploy.ps1` 新增 `--require-approval`/`--approved-by`（或 env `DEPLOY_APPROVAL_ID`/`RELEASE_APPROVAL_ID`）、`--no-auto-rollback`、`--dry-run`、`--rollback`；部署前 `docker tag` 备份旧镜像、成功后打 `:<git短sha>` 版本 tag、`.deploy-state/state.json` 记录 known-good/lastAttempt/审批/eval gate；失败默认回滚并再次健康检查 | [deployment.md](./deployment.md) 6.6 | 无新增 backend 配置；env `DEPLOY_APPROVAL_ID`/`RELEASE_APPROVAL_ID`、`DEPLOY_STATE_DIR`、`DEPLOY_FAKE`（测试钩子） | 仅单机 Compose 镜像级回滚；**不回滚 DB 数据/迁移/数据卷**；无蓝绿/K8s；状态为本地文件且无并发部署锁；首次部署或镜像被清理后无快照可回滚；详见 deployment 6.6 |
 | 权限隔离 + 前端可见性（A1 + C） | 防止普通用户误用评测 API 或看到评测数据 | `mofete`（`ROLE_EVAL`，初始密码 `mofete123`，**生产务必修改**）；`uct8086.ai.eval.allowed-usernames` 默认 `["mofete"]`（`EVAL_ALLOWED_USERS`，**不按 ROLE_ADMIN 放行**）；`/api/eval/**` 由 `EvalAccessInterceptor` 保护（未登录 401 / 非名单 403 JSON）；`/api/auth/me` 与 `/api/auth/login` 返回 `canEvaluate`；前端仅 mofete 可见「评测」菜单，`/eval` 路由 `evalOnly` 守卫重定向 `/`，`EvaluationView` 403 回退 `/` | §2.1、§15 | `allowed-usernames` / `EVAL_ALLOWED_USERS`、`eval-username` / `EVAL_USERNAME` | 仅用户名 allow-list，不是通用 RBAC/多租户权限；`mofete` 为受信评测管理员，可按 sessionId/traceId 跨用户读取生产会话（有审计日志、只记 id/计数不打印原文） |
 
 ### 0.2 快速开始
 
-#### 0.2.1 迁移 SQL（新库 / 老库 / bundled）
+#### 0.2.1 迁移 SQL（PostgreSQL 单一真相源）
 
-- **新库**：直接执行完整 schema（已含 `eval_run`/`eval_trial`、`eval_custom_case`、`eval_canary_event`、`harness_mcp_server` 与 `mofete`/`ROLE_EVAL` seed）：
+- 权威、幂等的 PostgreSQL 初始化脚本（`docker/postgres/init/`）已包含全部评测表（`eval_run`/`eval_trial`、`eval_custom_case`、`eval_canary_event`、`eval_judge_review`）、`harness_mcp_server` 与 `mofete`/`ROLE_EVAL` seed：
+  - `01-extensions.sql`（`vector`/`pg_trgm` 等扩展）
+  - `02-vector-index.sql`（`public.harness_vector_index`）
+  - `03-business-schema.sql`（全部业务表/索引/唯一约束，含 A/B 实验列与 `idx_eval_run_experiment`）
+  - `04-seed.sql`（`ROLE_EVAL` + `mofete / mofete123` 等幂等 seed）
+- **新数据卷**：`docker compose up -d --build` 首次启动自动执行 `01~04`，无需手工 SQL。
+- **已有 PostgreSQL 数据卷**：执行幂等脚本（不删已有数据/向量）：
   ```bash
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/init.sql
+  POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=5433 POSTGRES_USER=postgres POSTGRES_PASSWORD=*** POSTGRES_DB=uct8086_ai \
+    INIT_DIR=docker/postgres/init bash docker/postgres/migrate.sh
   ```
-- **已有宿主机/外部 MySQL**：确认目标实例后（推荐显式 `-h 127.0.0.1 -P 3306` 与库名 `uct8086_ai`，避免误连 bundled 的 `3307`）按需手工执行一次（均可重复执行）：
-  ```bash
-  # 尚无评测 V1 表时先执行
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v1.sql
-  # 评测专用账号 mofete / ROLE_EVAL seed
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v2.sql
-  # 生产失败回灌：eval_custom_case
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v3.sql
-  # Canary 事件表：eval_canary_event
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v4.sql
-  # A/B 实验列：eval_run.experiment_id / experiment_name / variant_name + idx_eval_run_experiment
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v5.sql
-  # P2-B LLM Judge 人工复核表：eval_judge_review
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v6.sql
-  # MCP 配置持久化：harness_mcp_server（fixture.mcp_servers 依赖）
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_mcp_v1.sql
-  ```
-  验证（应存在 `eval_%` 表、`harness_mcp_server` 表与 `mofete -> ROLE_EVAL`）：
+  或手工按序执行 `psql ... -f docker/postgres/init/01~04`（均幂等）；验证（PostgreSQL）：
   ```sql
-  SHOW TABLES LIKE 'eval_%';
-  SHOW TABLES LIKE 'harness_mcp_server';
+  \dt eval_*
+  \dt harness_mcp_server
   SELECT u.username, r.name FROM auth_user u
     JOIN auth_user_role ur ON ur.user_id = u.id
     JOIN auth_role r ON r.id = ur.role_id
    WHERE u.username = 'mofete';
   ```
-- **Docker bundled MySQL**：`mysql-migrate` 在 `mysql` 健康后自动检测并执行上述缺失迁移与校验（`docker/mysql/migrate.sh`），无需手工执行；日志见 `docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs mysql-migrate`。完整步骤与注意事项见 §17 与 [deployment.md](./deployment.md) 第 6 节。
+- **旧 MySQL 数据迁移**：`scripts/backup-mysql.sh`（只读备份）+ `scripts/migrate-mysql-to-postgres.py --copy-vector-from-db postgres`（保留原 ID/逐表校验/可重跑；旧 MySQL 数据不删除）；详见 [deployment.md](./deployment.md) §6.3。
 
 #### 0.2.2 `.env` 关键变量
 
 ```dotenv
 # 评测访问（/api/eval/** 用户名允许名单；逗号分隔；不按角色放行）
 EVAL_ALLOWED_USERS=mofete
-# 评测专用账号（fixture seed / trial 执行用户；mofete 由 migration_add_eval_v2.sql seed）
+# 评测专用账号（fixture seed / trial 执行用户；mofete 由 docker/postgres/init/04-seed.sql seed）
 EVAL_USERNAME=mofete
 # 评测专用账号密码（CI/发布门禁脚本登录用；初始 mofete123，生产务必修改并同步更新此处/CI secret）
 EVAL_PASSWORD=mofete123
@@ -267,11 +257,11 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
 - **账号与 seed**：
   - 角色 `ROLE_EVAL`（描述「评测专用用户」）；用户 `mofete`（`display_name=评测专用账号`），
     初始密码 `mofete123`，`password_hash` 为 BCrypt（单测用 `BCryptPasswordEncoder.matches("mofete123", hash)` 校验）。
-  - 写入 `docker/mysql/init/init.sql`（幂等 INSERT ... ON DUPLICATE KEY UPDATE）与
-    `docker/mysql/init/migration_add_eval_v2.sql`（仅 user/role seed，可重复执行）；`docker/mysql/migrate.sh`
-    在 bundled 模式下检测 `mofete` + `ROLE_EVAL` 缺失时执行该迁移并校验关联存在。
-  - 宿主机/外部 MySQL 需手工执行一次 `migration_add_eval_v2.sql`（见 §17 与 [deployment.md](./deployment.md) 第 6 节）。
-  - 已存在 `mofete` 时 seed 不覆盖密码/显示名（`ON DUPLICATE KEY UPDATE username=username`）；生产请修改初始密码。
+  - 角色/用户表由 `docker/postgres/init/03-business-schema.sql` 幂等建表，账号由
+    `docker/postgres/init/04-seed.sql`（`ON CONFLICT` 幂等 user/role seed，可重复执行）写入；`docker/postgres/migrate.sh`
+    校验 `mofete` + `ROLE_EVAL` 关联存在。
+  - 已有 PostgreSQL 卷执行 `docker/postgres/migrate.sh`（幂等；见 §17 与 [deployment.md](./deployment.md) 第 6 节）。
+  - 已存在 `mofete` 时 seed 不覆盖密码/显示名（`ON CONFLICT (username) DO NOTHING`）；生产请修改初始密码。
 - **权限模型**：
   - 配置 `uct8086.ai.eval.allowed-usernames`（默认 `["mofete"]`，`EVAL_ALLOWED_USERS` 逗号分隔）；
     `EvalAccessService.canEvaluate(username)` 对用户名 trim + 大小写不敏感匹配，`requireAccess()` 用于服务层守卫。
@@ -354,7 +344,7 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
 ## 3. B1 生产失败回灌（脱敏草稿 + 自定义 Case 持久化 + Suite 合并）
 
 > 流程：生产失败 **trial / trace / session** → `POST /api/eval/cases/draft` 生成脱敏 `EvalCaseDraft`
-> → 人工在前端/请求体编辑（改 id/断言/rubric/fixture）→ `POST /api/eval/cases` 保存到 MySQL
+> → 人工在前端/请求体编辑（改 id/断言/rubric/fixture）→ `POST /api/eval/cases` 保存到 PostgreSQL
 > `eval_custom_case` → `SuiteRegistry` 每次读取即时合并进 `custom-cases`（或指定 suite）→
 > `/api/eval/suites` 可见、`POST /api/eval/runs` 可运行/选 caseIds、`rescore` 使用 trial evidence 快照。
 > 后端 B1 实现；前端 C 阶段已接入（操作流程见 §15.3）。不自动发布/不自动回灌、应用不执行 DDL（迁移见 §17）、
@@ -441,7 +431,7 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
 
 ### 3.3 自定义 Case 持久化与 Suite 合并
 
-- **表**：`eval_custom_case`（`migration_add_eval_v3.sql` / `init.sql` 末尾；`migrate.sh` 自动检测），主键
+- **表**：`eval_custom_case`（`docker/postgres/init/03-business-schema.sql`；新卷自动执行、已有卷 `docker/postgres/migrate.sh`），主键
   `(suite_id, case_id)`，`case_json` 存完整 `EvalCase` JSON 快照（含 `fixture`/`assertions.outcome`/
   `qualityRubric` 等），`created_by` 为当前 `mofete` id，`source_trace_id/source_session_id/source_trial_id`
   记录来源，`enabled` 默认 1。不新增 suite 表。
@@ -545,7 +535,7 @@ EVAL_PASSWORD='change-me' bash deploy.sh --eval-gate \
   （`save/listRecent/latest/findCooldownAnchor`，limit 1..100）实现。
 - **指标与报表**：Micrometer 指标 `uct8086.eval.canary.runs`（tags: `outcome=passed|failed|error|timeout|locked`；
   `locked` 含本地运行中/分布式锁占用/定时 tick 跳过）；PromQL 与 `eval_run`/`eval_trial`/`eval_canary_event`
-  MySQL 报表（含 pass@1 重算口径）见 [observability.md](./observability.md)。
+  PostgreSQL 报表（含 pass@1 重算口径）见 [observability.md](./observability.md)。
 - **Webhook notifier**：`EvalAlertNotifier.send(CanaryAlertPayload) -> AlertSendResult(status, error)`；
   `WebhookEvalAlertNotifier`（`@Component`）使用 JDK `HttpClient` POST，连接/请求超时 5s，
   `Content-Type: application/json`，**永不向调度器抛异常**：
@@ -619,9 +609,9 @@ webhookError, passAt1, gatePassed, createdAt}`；`alertReasons` 为事件表 `al
 - 真实执行会调用 LLM 产生**真实费用与耗时**（默认 `smoke-compliance`、epochs=1 以控制成本），需在
   生产/宿主按预算开启 `enabled`。
 - 手动触发只记录 `triggeredBy=MANUAL`（+ 日志 operator），事件表无操作人列。
-- Canary 使用 `mofete` 评测账号执行（`eval-username`，需 `migration_add_eval_v2.sql` seed）；
+- Canary 使用 `mofete` 评测账号执行（`eval-username`，由 `docker/postgres/init/04-seed.sql` 幂等 seed）；
   缺少账号时触发直接 400。
-- `eval_canary_event` 不会自动建表：宿主机需手工执行 `migration_add_eval_v4.sql`；bundled `mysql-migrate`
+- `eval_canary_event` 由 `docker/postgres/init/03-business-schema.sql` 幂等建表；已有 PostgreSQL 卷执行 `docker/postgres/migrate.sh`
   会自动检测/建表。
 - `listRuns(200, 0)` 取最近 200 条做 baseline 选择；极老基线不可见。
 
@@ -826,11 +816,10 @@ manifest 的 `agentModel/temperature/judgeModel` 记录**实际生效值**（覆
 
 #### 4.3.5 迁移
 
-`docker/mysql/init/migration_add_eval_v5.sql` 为 `eval_run` 增加可空列
+`docker/postgres/init/03-business-schema.sql` 已包含 `eval_run` 的可空列
 `experiment_id VARCHAR(36)`、`experiment_name VARCHAR(200)`、`variant_name VARCHAR(64)` 与索引
-`idx_eval_run_experiment(experiment_id)`；MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，脚本使用
-`information_schema` + 动态 `PREPARE/EXECUTE` 逐列检测，可安全重复执行。`init.sql` 已同步，
-`migrate.sh` 检测缺列/缺索引时自动执行并校验；宿主机/外部 MySQL 需手工执行一次（见 §17）。
+`idx_eval_run_experiment(experiment_id)`（PostgreSQL 幂等 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`）。
+新数据卷自动执行；已有 PostgreSQL 卷执行 `docker/postgres/migrate.sh`（幂等校验；见 §17）。
 
 ## 5. 七部分框架映射
 
@@ -1647,88 +1636,45 @@ totalCoverage、agreementRate、Cohen's kappa（null 显示 `—`）、human/jud
 `CONVERSATION_LLM_MODEL`（`${CONVERSATION_LLM_MODEL:deepseek-flash}`）与 `RAG_RERANK_MODEL`
 （`${RAG_RERANK_MODEL:deepseek-flash}`），容器部署同样需要环境变量透传（见 [configuration.md](./configuration.md)）。
 
-## 17. 数据库与迁移（V1 + v2/v3/v4/v5/v6 + MCP v1）
+## 17. 数据库与迁移（PostgreSQL 单一真相源）
 
-- 新表：`eval_run`（运行清单/状态/计数/`metrics_json`/`slices_json`/`gate_json`/`manifest_json`/baseline/
-  `experiment_id`/`experiment_name`/`variant_name`/创建者，索引含 `idx_eval_run_experiment(experiment_id)`）
-  与 `eval_trial`（每 trial 不可变 `evidence_json`/`scores_json`，唯一键 `uk_eval_trial_run_case_epoch
-(run_id, case_id, epoch)`，索引 `run_id`/`verdict`/`case_id`）。
-- 迁移文件：`docker/mysql/init/migration_add_eval_v1.sql`（`CREATE TABLE IF NOT EXISTS`，幂等）；`init.sql`
-  末尾已追加同样 DDL；`docker/mysql/migrate.sh` 增加 `eval_run`/`eval_trial` 表检测分支（存在则 skip，缺失则
-  执行迁移并校验）。
-- A 阶段新增 `docker/mysql/init/migration_add_eval_v2.sql`：仅幂等 seed `ROLE_EVAL` + `mofete` 用户
-  （BCrypt 初始密码 `mofete123`）+ `mofete -> ROLE_EVAL` 关联；`init.sql` 已包含相同 seed；
-  `migrate.sh` 在 bundled 模式下检测 `mofete`+`ROLE_EVAL` 缺失时执行并校验关联存在。
-- **B1 新增** `docker/mysql/init/migration_add_eval_v3.sql`：`CREATE TABLE IF NOT EXISTS eval_custom_case`
-  （幂等，主键 `(suite_id, case_id)`，索引 `idx_eval_custom_case_updated`）；`init.sql` 末尾已追加同样 DDL；
-  `docker/mysql/migrate.sh` 增加 `eval_custom_case` 表检测分支并校验（缺失时自动执行，`sh -n` 可校验语法）。
-- **B2 新增** `docker/mysql/init/migration_add_eval_v4.sql`：`CREATE TABLE IF NOT EXISTS eval_canary_event`
-  （`id` 自增主键，`run_id/suite_id/triggered_by/alert_triggered/alert_reasons_json/webhook_status/
-  webhook_error/pass_at1/gate_passed/created_at`，索引 `idx_eval_canary_event_time(created_at)` 与
-  `idx_eval_canary_event_run(run_id)`；幂等）；`init.sql` 末尾已追加同样 DDL（第 21 节）；
-  `docker/mysql/migrate.sh` 增加 `eval_canary_event` 表检测分支并校验（存在 skip，缺失自动执行）。
-- **P2-A 新增** `docker/mysql/init/migration_add_eval_v5.sql`：为已有 `eval_run` 增量添加可空列
-  `experiment_id VARCHAR(36)`、`experiment_name VARCHAR(200)`、`variant_name VARCHAR(64)` 与索引
-  `idx_eval_run_experiment(experiment_id)`。MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，脚本通过
-  `information_schema.COLUMNS/STATISTICS` + 动态 `PREPARE/EXECUTE` 逐项检测，幂等可重复执行；
-  `init.sql` 已同步同样列/索引，`migrate.sh` 检测缺列/缺索引时自动执行并校验（存在 skip，缺失自动执行）。
-- **P2-B 新增** `docker/mysql/init/migration_add_eval_v6.sql`：`CREATE TABLE IF NOT EXISTS eval_judge_review`
-  （幂等，主键 `id` UUID；`trial_id` 唯一键 `uk_eval_judge_review_trial`，单 trial 单复核后写覆盖；
-  冗余 `run_id`/`suite_id` 便于校准按 run/suite 过滤并建索引 `idx_eval_judge_review_run`、
-  `idx_eval_judge_review_suite`；字段 `case_id/epoch/reviewer_user_id/reviewer_username/human_pass/human_score
-  (DECIMAL(5,4))/note(≤1000)/judge_verdict/judge_pass/judge_source/created_at/updated_at`）；`init.sql` 已追加
-  同结构（第 23 节），`migrate.sh` 检测 `eval_judge_review` 缺表时自动执行并最终校验（存在 skip，缺失自动执行）。
-- **MCP 配置持久化** `docker/mysql/init/migration_add_mcp_v1.sql`：`CREATE TABLE IF NOT EXISTS harness_mcp_server`
-  （`id` 主键、`user_id` 隔离、`name/type/command/args_json/url/enabled/created_at/updated_at`，索引
-  `idx_mcp_server_user` 与 `idx_mcp_server_user_name`；幂等）；`init.sql` 已包含同表；`migrate.sh` 检测缺表时
-  自动执行并校验；`fixture.mcp_servers` 依赖该表持久化（评测 MCP fixture 由 `McpConfigManager` 写入/删除）。
-- **宿主机/外部 MySQL 需手工执行一次**（应用不执行 DDL；迁移在部署/升级窗口手工完成，无需重启容器）：
+- 评测相关表全部位于单一 PostgreSQL 业务库（默认 `uct8086_ai`，与 `public.harness_vector_index` 同库）：
+  - `eval_run`（运行清单/状态/计数/`metrics_json`/`slices_json`/`gate_json`/`manifest_json`/baseline/
+    `experiment_id`/`experiment_name`/`variant_name`/创建者，索引 `idx_eval_run_experiment(experiment_id)` 等）；
+  - `eval_trial`（不可变 `evidence_json`/`scores_json`，唯一约束 `uk_eval_trial_run_case_epoch (run_id, case_id, epoch)`，索引 `run_id`/`verdict`/`case_id`）；
+  - `eval_custom_case`（B1：主键 `(suite_id, case_id)`，`enabled BOOLEAN`，索引 `idx_eval_custom_case_updated`）；
+  - `eval_canary_event`（B2：`id BIGSERIAL`、`alert_triggered/gate_passed BOOLEAN`，索引 `idx_eval_canary_event_time(created_at)`、`idx_eval_canary_event_run(run_id)`）；
+  - `eval_judge_review`（P2-B：`id` 主键，`trial_id` 唯一 `uk_eval_judge_review_trial`，`human_pass BOOLEAN`、`human_score NUMERIC(5,4)` 等，索引 `idx_eval_judge_review_run/suite`）；
+  - `harness_mcp_server`（MCP 配置持久化，按 `user_id` 隔离）。
+- 权威幂等 SQL：`docker/postgres/init/03-business-schema.sql`（全部表/列/索引/唯一约束）与 `04-seed.sql`（`ROLE_EVAL` + `mofete / mofete123` + `admin`/`Cruise` 等幂等 seed）。新数据卷首次启动自动执行 `01~04`。
+- 已有 PostgreSQL 数据卷升级（应用不执行 DDL；应用 `spring.sql.init.mode=never`）：
   ```bash
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v1.sql
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v2.sql
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v3.sql
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v4.sql
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v5.sql
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_eval_v6.sql
-  mysql -h 127.0.0.1 -P 3306 -u root -p uct8086_ai < docker/mysql/init/migration_add_mcp_v1.sql
-  # 或全新库直接执行 init.sql（已包含以上全部表与 mofete/ROLE_EVAL seed）
+  # 推荐：幂等脚本（按序应用 01~04 并校验表/seed/扩展，不删已有数据/向量）
+  POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=5433 POSTGRES_USER=postgres POSTGRES_PASSWORD=*** POSTGRES_DB=uct8086_ai \
+    INIT_DIR=docker/postgres/init bash docker/postgres/migrate.sh
+  # 或逐脚本执行（均可重复执行）
+  psql -h 127.0.0.1 -p 5433 -U postgres -d uct8086_ai -v ON_ERROR_STOP=1 -f docker/postgres/init/03-business-schema.sql
+  psql -h 127.0.0.1 -p 5433 -U postgres -d uct8086_ai -v ON_ERROR_STOP=1 -f docker/postgres/init/04-seed.sql
   ```
-  执行前建议备份并确认目标实例（显式 `-h 127.0.0.1 -P 3306` 与 `uct8086_ai`，可用 `SELECT DATABASE();` /
-  `SHOW VARIABLES LIKE 'port';` 确认，避免误连 bundled 的 `127.0.0.1:3307`）。
-- **验证 SQL**：
+- **PostgreSQL 验证 SQL**：
   ```sql
-  SHOW TABLES LIKE 'eval_%';              -- eval_run / eval_trial / eval_custom_case / eval_canary_event / eval_judge_review
-  SHOW COLUMNS FROM eval_run LIKE 'experiment_%';
-  SHOW COLUMNS FROM eval_run LIKE 'variant_name';
-  SHOW INDEX FROM eval_run WHERE Key_name = 'idx_eval_run_experiment';
-  SHOW INDEX FROM eval_judge_review;      -- 期望 uk_eval_judge_review_trial / idx_eval_judge_review_run / idx_eval_judge_review_suite
-  SHOW TABLES LIKE 'harness_mcp_server';
+  SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'eval_%' ORDER BY 1;
+  SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='eval_run' AND column_name LIKE 'experiment_%';
+  SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename='eval_run' AND indexname='idx_eval_run_experiment';
+  SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename='eval_judge_review';
   SELECT u.username, r.name FROM auth_user u
     JOIN auth_user_role ur ON ur.user_id = u.id
     JOIN auth_role r ON r.id = ur.role_id
    WHERE u.username = 'mofete';           -- 期望 mofete / ROLE_EVAL
   ```
-- **bundled MySQL（Docker Compose 可选模式）**：`mysql-migrate` 容器在 `mysql` 健康后执行 `docker/mysql/migrate.sh`，
-  按顺序检测并自动执行缺失的 `migration_add_eval_v1.sql` → `migration_add_mcp_v1.sql` → `migration_add_eval_v2.sql`
-  → `migration_add_eval_v3.sql` → `migration_add_eval_v4.sql` → `migration_add_eval_v5.sql` → `migration_add_eval_v6.sql`
-  （以及既有 session/knowledge/trace 迁移），
-  全部存在则 `skip`；最后校验 `eval_run`/`eval_trial`、`harness_mcp_server`、`eval_custom_case`、
-  `eval_canary_event`、`eval_judge_review`、`eval_run` 的 A/B 实验列/索引与 `mofete`/`ROLE_EVAL` 关联存在，否则以非 0 退出阻断后端启动。日志查看：
-  ```bash
-  docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml logs mysql-migrate
-  ```
-- 表持久化由 MyBatis-Plus Entity/Mapper（`EvalRunEntity`/`EvalTrialEntity`/`EvalRunMapper`/`EvalTrialMapper`，
-  B1 新增 `EvalCustomCaseEntity`/`EvalCustomCaseMapper`，B2 新增 `EvalCanaryEventEntity`/`EvalCanaryEventMapper`，
-  P2-B 新增 `EvalJudgeReviewEntity`/`EvalJudgeReviewMapper`）与 `MyBatisEvalStore`/`EvalCustomCaseService`/
-  `EvalCanaryEventService`/`EvalJudgeReviewService` 实现；`EvalTrialMapper` 增加 `findBySuiteId`（按 suite 校准聚合），
-  `EvalStore` 增加 `listTrialsBySuiteId`；
-  JSON 序列化使用注入的 `ObjectMapper`（自定义 case 快照存 `eval_custom_case.case_json`）。
+- **旧 MySQL 数据迁移**：使用 `scripts/backup-mysql.sh` 只读备份 + `scripts/migrate-mysql-to-postgres.py`（保留 ID、逐表行数/校验和、重置序列、可重跑；旧 MySQL 库/卷不删除）；完整 runbook/回滚见 [deployment.md](./deployment.md) §6.3。旧 `docker/mysql/init/migration_add_*.sql` 仅作历史参考。
+- 表持久化由 MyBatis-Plus Entity/Mapper（`EvalRunEntity`/`EvalTrialEntity`/`EvalRunMapper`/`EvalTrialMapper`、`EvalCustomCaseEntity/Mapper`、`EvalCanaryEventEntity/Mapper`、`EvalJudgeReviewEntity/Mapper`）与 `MyBatisEvalStore`/`EvalCustomCaseService`/`EvalCanaryEventService`/`EvalJudgeReviewService` 实现；PG 布尔列使用 `BOOLEAN`（`enabled = TRUE`/`alert_triggered = TRUE`），`COALESCE`/`LIMIT ... OFFSET` 等已改为 PostgreSQL 兼容方言。
 
 ## 18. LLM Judge 人工复核与校准（含成本）
 
 ### 18.1 人工复核数据模型（`eval_judge_review`）
 
-- **表**：`eval_judge_review`（`migration_add_eval_v6.sql` / `init.sql` 第 23 节；`migrate.sh` 自动检测），
+- **表**：`eval_judge_review`（`docker/postgres/init/03-business-schema.sql`；新卷自动执行、已有卷 `docker/postgres/migrate.sh`），
   字段：`id`(UUID PK)、`trial_id`(唯一键 `uk_eval_judge_review_trial`)、`run_id`、`suite_id`、`case_id`、`epoch`、
   `reviewer_user_id`、`reviewer_username`、`human_pass`(NOT NULL)、`human_score`(DECIMAL(5,4) NULL)、
   `note`(VARCHAR(1000) NULL)、`judge_verdict`/`judge_pass`/`judge_source`（复核时 judge 判定快照，可空）、
@@ -1897,7 +1843,7 @@ kappa = (po - pe) / (1 - pe)
 | 覆盖率矩阵 / 防污染 / held-out | 当前默认 3 个套件（`conversation-understanding`、`smoke-compliance`、`context-compression`）；无覆盖率矩阵、无 held-out/防污染隔离集、无业务任务成功率评测；长对话压缩未提供真实模型基准数据 | 定义能力/风险覆盖矩阵与 held-out 集；评测用例与生产反馈分层管理；防污染（用例/提示泄露）机制；沉淀长对话压缩真实模型基准（tokens/cost/P95/事实保留率） |
 | 并发与异步多实例 | `eval.concurrency` 预留（单 run 内顺序执行）；运行任务在单实例内存执行（无分布式队列/租约）；进程崩溃后 run 可能停在 RUNNING，P1 阶段 A 启动时只读扫描并 WARN `stale-run-warn-seconds` 超时的 PENDING/RUNNING run（不自动修改），需人工 `cancel`/`resume`；Canary 已用分布式锁 + 幂等超时 cancel | 并发调度需同步 run 计数/取消/续跑并保持单写；引入持久化任务队列、租约/心跳与自动恢复 |
 | 前端测试与体验 | 已通过 `npm run build`、静态检查与人工点验清单；Trial 抽屉已接入人工复核控件、运行详情已展示校准摘要卡；**未做**真实浏览器 E2E/视觉回归；Canary 弹窗只拉最近 20 条事件、不自动轮询；校准卡仅当前 run（无 suite 选择器/轮询/导出）；`SuiteDetail`/`RunSummary`/`SliceMetrics` 部分前端期望字段不在 DTO 中（适配说明见 §15.3） | 补 Playwright/Cypress E2E 与视觉回归；按需扩展 DTO 与 suite 级校准视图；明确 Canary 弹窗刷新策略 |
-| CI 平台与容器环境变量 | GitHub Actions workflow 可直接用；未内置 Gitee Go/Jenkins 配置；`docker-compose.yml` 已透传常用 `EVAL_*` 与模型覆盖变量到 backend（`EVAL_WORKSPACE_ROOT`/`EVAL_SUITE_DIR`/`EVAL_USER_ID` 等注释占位符需 `-D`/取消注释）；宿主机 MySQL 迁移需手工执行（bundled 自动） | 提供 Gitee Go/Jenkins 示例；考虑统一迁移工具/版本化迁移 |
+| CI 平台与容器环境变量 | GitHub Actions workflow 可直接用；未内置 Gitee Go/Jenkins 配置；`docker-compose.yml` 已透传常用 `EVAL_*` 与模型覆盖变量到 backend（`EVAL_WORKSPACE_ROOT`/`EVAL_SUITE_DIR`/`EVAL_USER_ID` 等注释占位符需 `-D`/取消注释）；已有 PostgreSQL 卷执行 `docker/postgres/migrate.sh` 幂等升级（新卷自动） | 提供 Gitee Go/Jenkins 示例；考虑统一迁移工具/版本化迁移 |
 
 ## 20. 与 Inspect AI / DeepEval 概念映射
 
@@ -1925,17 +1871,13 @@ kappa = (po - pe) / (1 - pe)
 - 前端 `npm run build` 成功（Vite production build，含 Trial 抽屉人工复核 + 运行详情校准摘要卡）；
 - 门禁脚本通过 `EvalGateScriptsTest` 静态契约校验（`eval-gate.sh`/`.ps1` 参数、workflow、deploy 集成、
   `.gitignore`/`.env.example`）与本地 mock/HTTP 验证（含 `WebhookEvalAlertNotifierTest` 的本地 `HttpServer`）；
-- 发布安全脚本：`bash -n deploy.sh`、`sh -n docker/mysql/migrate.sh`、`bash scripts/test-deploy-safety.sh`
+- 发布安全脚本：`bash -n deploy.sh`、`sh -n docker/postgres/migrate.sh`、`bash scripts/test-deploy-safety.sh`
   （fake docker + 临时工作区 + 临时 `.deploy-state`，**140 项断言全通过**，不重启真实容器/不触碰真实 Docker daemon）；
   PowerShell `deploy.ps1` 通过 Windows PowerShell 5.1 语法解析（`Parser::ParseFile`）与 `DEPLOY_FAKE=1 -DryRun`
   验证（默认/审批缺失/审批 env/无状态 `-Rollback`/`-Rollback -EvalGate` 互斥），另以 fake docker 验证了成功部署、
   健康失败自动回滚与手动回滚状态切换（临时目录，不修改仓库 `.deploy-state`）；`DeploySafetyScriptsTest`
   对脚本/测试/文档/.gitignore 做静态契约校验；
-- 宿主机 MySQL 此前已执行 `migration_add_eval_v2.sql`（mofete/ROLE_EVAL）、`migration_add_eval_v3.sql`
-  （`eval_custom_case`）、`migration_add_eval_v4.sql`（`eval_canary_event`）与 `migration_add_mcp_v1.sql`
-  （`harness_mcp_server`）；**P2-A 新增 `migration_add_eval_v5.sql`（`eval_run` A/B 实验列/索引）与
-  P2-B 新增 `migration_add_eval_v6.sql`（`eval_judge_review` 人工复核表）需应用**
-  （本轮未直接修改宿主机 DB，操作步骤与验证 SQL 见 §0.2.1/§17）；bundled 模式由 `migrate.sh` 自动检测执行；
+- 全部评测表/schema/seed 统一由 `docker/postgres/init/01~04` 幂等创建（新数据卷自动执行；已有 PostgreSQL 卷执行 `docker/postgres/migrate.sh` 并校验；旧 MySQL 数据用 `scripts/migrate-mysql-to-postgres.py` 迁移，详见 [deployment.md](./deployment.md) §6）；
 - 未做真实浏览器 E2E 点击冒烟（需连接后端、登录态与真实 LLM 运行）；人工点验清单见 §15.3。
 
 评测后端单测不连接真实 LLM/DB（solver/grader/judge/client 均可 mock，服务测试使用内存 `EvalStore`）：
@@ -1983,7 +1925,7 @@ kappa = (po - pe) / (1 - pe)
   `EvalExperimentControllerTest`（experiments 201/200/404/400 与 interceptor 403/401、单 run 覆盖字段解析）、
   `CanaryRuntimeStoreTest`（内存回退、owner 条件清除、Redis mock set/read/clear、Redis 故障回退）、
   `EvalCanarySharedRuntimeTest`（跨实例共享 status、手动并发 409 保留、超时取消后清除共享状态）、
-  `EvalExperimentSqlTest`（v5 迁移/init/migrate.sh 内容与 MySQL 8 兼容动态 SQL 检查）。
+  `EvalExperimentSqlTest`（v5 迁移/init/migrate.sh 内容与 PostgreSQL 16 兼容动态 SQL 检查）。
 - P2-B 人工复核/校准与发布安全：`JudgeCalibrationCalculatorTest`（6：Cohen's kappa 标准例/平衡随机/完美一致/空样本/
   单类别退化 null/单评审判定常量+混合 kappa 0；judge 标签提取单 judge/无 judge 回退/ERROR·SKIP 回退/多 judge 聚合/
   冲突回退/非 PASS·FAIL 排除；混淆矩阵/agreement/human·judge pass rate/coverage/judgeSourceCounts/切片/空群体）、

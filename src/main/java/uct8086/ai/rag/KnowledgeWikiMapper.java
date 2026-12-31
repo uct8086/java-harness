@@ -36,7 +36,7 @@ public interface KnowledgeWikiMapper extends BaseMapper<KnowledgeWikiEntity> {
                 AND status &lt;&gt; 'archived'
               </if>
               <if test="collection != null and collection != ''">
-                AND `collection` = #{collection}
+                AND collection = #{collection}
               </if>
               <if test="topic != null and topic != ''">
                 AND LOWER(COALESCE(topic, '')) LIKE CONCAT('%', LOWER(#{topic}), '%')
@@ -61,13 +61,30 @@ public interface KnowledgeWikiMapper extends BaseMapper<KnowledgeWikiEntity> {
 
     @Select("""
             SELECT w.*,
-                   MATCH(w.title, w.topic, w.summary, w.content)
-                       AGAINST (#{query} IN NATURAL LANGUAGE MODE) AS score
+                   GREATEST(
+                       CASE WHEN LOWER(COALESCE(w.title, '')) LIKE CONCAT('%', LOWER(#{query}), '%') THEN 1.0 ELSE 0.0 END,
+                       CASE WHEN LOWER(COALESCE(w.topic, '')) LIKE CONCAT('%', LOWER(#{query}), '%') THEN 0.95 ELSE 0.0 END,
+                       CASE WHEN LOWER(COALESCE(w.summary, '')) LIKE CONCAT('%', LOWER(#{query}), '%') THEN 0.9 ELSE 0.0 END,
+                       CASE WHEN LOWER(COALESCE(w.content, '')) LIKE CONCAT('%', LOWER(#{query}), '%') THEN 0.85 ELSE 0.0 END,
+                       word_similarity(
+                           LOWER(#{query}),
+                           LOWER(COALESCE(w.title, '') || ' ' || COALESCE(w.topic, '') || ' '
+                               || COALESCE(w.summary, '') || ' ' || COALESCE(w.content, ''))
+                       )
+                   ) AS score
             FROM harness_knowledge_wiki w
             WHERE w.status = 'active'
               AND (w.visibility = 'shared' OR w.owner_user_id = #{userId})
-              AND MATCH(w.title, w.topic, w.summary, w.content)
-                  AGAINST (#{query} IN NATURAL LANGUAGE MODE)
+              AND (
+                LOWER(COALESCE(w.title, '') || ' ' || COALESCE(w.topic, '') || ' '
+                    || COALESCE(w.summary, '') || ' ' || COALESCE(w.content, ''))
+                    LIKE CONCAT('%', LOWER(#{query}), '%')
+                OR word_similarity(
+                    LOWER(#{query}),
+                    LOWER(COALESCE(w.title, '') || ' ' || COALESCE(w.topic, '') || ' '
+                        || COALESCE(w.summary, '') || ' ' || COALESCE(w.content, ''))
+                ) >= 0.35
+              )
             ORDER BY score DESC, w.updated_at DESC
             LIMIT #{limit}
             """)

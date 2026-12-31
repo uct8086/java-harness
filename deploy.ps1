@@ -17,10 +17,6 @@ Skip `docker compose build` and reuse existing images.
 .PARAMETER TimeoutSeconds
 Timeout (seconds) for waiting until all services are healthy. Default: 300.
 
-.PARAMETER BundledMysql
-Use the optional bundled MySQL container (mysql + mysql-migrate) via
-docker-compose.bundled-mysql.yml instead of a host MySQL at host.docker.internal:3306.
-
 .PARAMETER EvalGate
 After all health checks pass, run scripts/eval-gate.ps1 (default off). A failed or
 timed-out gate fails the deploy with exit code 1 (and triggers auto-rollback by default).
@@ -69,7 +65,6 @@ image-level only, database data/migrations are not rolled back.
 param(
     [switch]$NoBuild,
     [int]$TimeoutSeconds = 300,
-    [switch]$BundledMysql,
     [switch]$EvalGate,
     [string]$EvalSuite = 'conversation-understanding',
     [int]$EvalEpochs = 3,
@@ -464,12 +459,15 @@ $backendPort = Get-EnvValue $envText 'BACKEND_PORT'
 if ([string]::IsNullOrWhiteSpace($backendPort)) { $backendPort = '9081' }
 if (-not [string]::IsNullOrWhiteSpace($env:BACKEND_PORT)) { $backendPort = $env:BACKEND_PORT }
 
-$mysqlHost = Get-EnvValue $envText 'MYSQL_HOST'
-if ([string]::IsNullOrWhiteSpace($mysqlHost)) { $mysqlHost = 'host.docker.internal' }
-if (-not [string]::IsNullOrWhiteSpace($env:MYSQL_HOST)) { $mysqlHost = $env:MYSQL_HOST }
-$mysqlPort = Get-EnvValue $envText 'MYSQL_PORT'
-if ([string]::IsNullOrWhiteSpace($mysqlPort)) { $mysqlPort = '3306' }
-if (-not [string]::IsNullOrWhiteSpace($env:MYSQL_PORT)) { $mysqlPort = $env:MYSQL_PORT }
+$postgresDb = Get-EnvValue $envText 'POSTGRES_DB'
+if ([string]::IsNullOrWhiteSpace($postgresDb)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:POSTGRES_DB)) { $postgresDb = $env:POSTGRES_DB } else { $postgresDb = 'uct8086_ai' }
+}
+$env:POSTGRES_DB = $postgresDb
+$postgresUser = Get-EnvValue $envText 'POSTGRES_USER'
+if (-not [string]::IsNullOrWhiteSpace($postgresUser)) { $env:POSTGRES_USER = $postgresUser }
+$postgresPassword = Get-EnvValue $envText 'POSTGRES_PASSWORD'
+if (-not [string]::IsNullOrWhiteSpace($postgresPassword)) { $env:POSTGRES_PASSWORD = $postgresPassword }
 
 $logHostDir = Get-EnvValue $envText 'LOG_HOST_DIR'
 if ([string]::IsNullOrWhiteSpace($logHostDir)) { $logHostDir = './logs' }
@@ -510,16 +508,7 @@ Write-Info "Host log directory: $logPath"
 
 # ---------- 3. Compose files + mode ----------
 $composeArgs = @('compose', '-f', 'docker-compose.yml')
-if ($BundledMysql) {
-    $bundledComposeFile = 'docker-compose.bundled-mysql.yml'
-    if (-not (Test-Path -LiteralPath (Join-Path $Root $bundledComposeFile))) {
-        Fail "$bundledComposeFile not found in $Root"
-    }
-    $composeArgs += @('-f', $bundledComposeFile)
-    Write-Info "MySQL mode: bundled container (mysql:3306; host port 127.0.0.1:3307)"
-} else {
-    Write-Info "MySQL mode: host MySQL at ${mysqlHost}:${mysqlPort}"
-}
+Write-Info "Database: PostgreSQL service postgres:5432 db=${postgresDb} (business truth tables + pgvector derived index)"
 
 # ---------- 4. Validate compose config ----------
 Write-Info "Validating docker compose configuration..."
@@ -666,31 +655,11 @@ function Wait-ForHealth([int]$TimeoutSeconds) {
         @{ Display = 'backend';  Name = 'java-harness-backend' },
         @{ Display = 'frontend'; Name = 'java-harness-frontend' }
     )
-    if ($BundledMysql) {
-        $services = @(@{ Display = 'mysql'; Name = 'java-harness-mysql' }) + $services
-    }
     $pollSeconds = 3
     if ($DeployFake) { $pollSeconds = 0 }
     while ($true) {
         $allOk = $true
         $statusParts = @()
-        if ($BundledMysql) {
-            $migrateState = Get-DockerText @('inspect', '-f', '{{.State.Status}} {{.State.ExitCode}}', 'java-harness-mysql-migrate')
-            if ([string]::IsNullOrWhiteSpace($migrateState)) {
-                $allOk = $false
-                $statusParts += 'mysql-migrate=missing'
-            } elseif ($migrateState -eq 'exited 0') {
-                $statusParts += 'mysql-migrate=ok'
-            } elseif ($migrateState -like 'exited *') {
-                $script:HealthFailureReason = "mysql-migrate failed (state: $migrateState)"
-                Write-Host "[deploy] ERROR: $($script:HealthFailureReason)" -ForegroundColor Red
-                & docker @composeArgs logs --tail=80 mysql-migrate 2>&1 | Out-Host
-                return $false
-            } else {
-                $allOk = $false
-                $statusParts += "mysql-migrate=$migrateState"
-            }
-        }
         foreach ($svc in $services) {
             $health = Get-DockerText @('inspect', '-f', '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}', $svc.Name)
             if ([string]::IsNullOrWhiteSpace($health)) { $health = 'missing' } else { $health = $health.Trim() }
@@ -1164,9 +1133,6 @@ Write-State
 
 # ---------- 10. Summary ----------
 $composeCmd = 'docker compose'
-if ($BundledMysql) {
-    $composeCmd = 'docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml'
-}
 Write-Host ""
 Write-Host "Deployment completed successfully." -ForegroundColor Green
 Write-Host "  Frontend (UI):   http://localhost:$frontendPort"
@@ -1175,11 +1141,7 @@ Write-Host "  Default login:   admin / admin123 (change it after first login)"
 Write-Host ("  Logs (host):     " + (Join-Path $logPath 'uct8086-ai.log'))
 Write-Host "  Logs (docker):   $composeCmd logs -f backend"
 Write-Host "  Stop:            $composeCmd down"
-if ($BundledMysql) {
-    Write-Host "  Reset data:      $composeCmd down -v   (deletes bundled MySQL/PostgreSQL/Redis volumes)"
-} else {
-    Write-Host "  Reset data:      $composeCmd down -v   (deletes PostgreSQL/Redis volumes; host MySQL untouched)"
-}
+Write-Host "  Reset data:      $composeCmd down -v   (deletes PostgreSQL/Redis volumes; source MySQL backup untouched)"
 Write-Host "  Deploy state:    $StateFile"
 if (-not [string]::IsNullOrWhiteSpace($newBackendVersionTag) -or -not [string]::IsNullOrWhiteSpace($newFrontendVersionTag)) {
     $bt = if ([string]::IsNullOrWhiteSpace($newBackendVersionTag)) { '-' } else { $newBackendVersionTag }

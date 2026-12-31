@@ -186,7 +186,6 @@ make_workspace() {
     mkdir -p "$WS_DIR/scripts" "$WS_DIR/bin"
     cp "$REPO_DIR/deploy.sh" "$WS_DIR/deploy.sh"
     cp "$REPO_DIR/docker-compose.yml" "$WS_DIR/docker-compose.yml"
-    cp "$REPO_DIR/docker-compose.bundled-mysql.yml" "$WS_DIR/docker-compose.bundled-mysql.yml"
     cp "$FAKE_DOCKER" "$WS_DIR/bin/docker"
     chmod +x "$WS_DIR/bin/docker" "$WS_DIR/deploy.sh"
     cat > "$WS_DIR/scripts/eval-gate.sh" <<'GATE'

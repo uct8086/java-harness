@@ -29,20 +29,24 @@ spring:
     exclude:
       - org.springframework.ai.vectorstore.pgvector.autoconfigure.PgVectorStoreAutoConfiguration
 
-  # Datasource (MySQL — 本地默认 127.0.0.1；容器部署通过 MYSQL_HOST/PORT/DATABASE/USER/PASSWORD 注入)
+  # Datasource (PostgreSQL — 单一业务真相源 + pgvector 派生索引；
+  # 本地默认 127.0.0.1:5432/uct8086_ai；容器部署通过
+  # SPRING_DATASOURCE_* 或 POSTGRES_HOST/PORT/DB/USER/PASSWORD 注入)
   datasource:
-    url: "jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:uct8086_ai}?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=${TZ:Asia/Shanghai}&allowPublicKeyRetrieval=true"
-    username: ${MYSQL_USER:root}
-    password: ${MYSQL_PASSWORD:root.2026}
-    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:uct8086_ai}}
+    username: ${SPRING_DATASOURCE_USERNAME:${POSTGRES_USER:postgres}}
+    password: ${SPRING_DATASOURCE_PASSWORD:${POSTGRES_PASSWORD:}}
+    driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: 20
       minimum-idle: 5
       connection-timeout: 30000
       idle-timeout: 600000
       max-lifetime: 1800000
+      pool-name: harness-pg-primary
 
-  # SQL initialization disabled — schema is applied manually via docker/init.sql
+  # SQL initialization disabled — schema is applied by docker/postgres/init/*.sql
+  # (fresh volume) or docker/postgres/migrate.sh (existing volume / idempotent bootstrap)
   sql:
     init:
       mode: never
@@ -98,15 +102,6 @@ mybatis-plus:
     db-config:
       id-type: auto
 
-# Legacy pgvector placeholders (compatibility): runtime reads uct8086.ai.vector.* below.
-# Kept so existing *_FILE secret alias (PGVECTOR_PASSWORD_FILE) and older overrides keep working.
-pgvector:
-  datasource:
-    url: jdbc:postgresql://${PGVECTOR_HOST:localhost}:${PGVECTOR_PORT:5432}/${PGVECTOR_DB:postgres}
-    username: ${PGVECTOR_USER:postgres}
-    password: ${PGVECTOR_PASSWORD:321432}
-    driver-class-name: org.postgresql.Driver
-
 # UCT8086-AI Harness Configuration
 uct8086:
   ai:
@@ -121,17 +116,21 @@ uct8086:
     command-allowlist-enabled: true
     command-allowlist: ls,cat,grep,head,tail,find,echo,pwd,which,python,python3,node,npm,git,mvn,java,curl,wget
 
-    # ========== Derived vector index (PostgreSQL + pgvector) ==========
-    # MySQL is the single source of truth (knowledge documents/chunks, memory facts/history,
-    # permissions/status). PostgreSQL stores ONLY derived embeddings + index/filter fields
-    # (source_type=knowledge_chunk|memory, source_id, user_id, visibility, collection,
-    # status, scope, embedding_model, dimensions, content_hash, version, metadata, dates).
-    # Never stores original content text. Disabled/unavailable -> fail-open lexical retrieval.
+    # ========== Derived vector index (PostgreSQL + pgvector, same DB as truth tables) ==========
+    # PostgreSQL is the single source of truth (business tables: sessions/messages/users/roles/
+    # memory/skills/knowledge/trace/eval/approval/idempotency/summaries) AND hosts the derived
+    # pgvector index table harness_vector_index. The vector table stores ONLY derived embeddings
+    # + index/filter fields (source_type=knowledge_chunk|memory, source_id, user_id, visibility,
+    # collection, status, scope, embedding_model, dimensions, content_hash, version, metadata,
+    # dates). It never stores original content text; hits are hydrated from the business tables.
+    # Disabled/unavailable -> fail-open lexical retrieval (pg_trgm/LIKE).
     vector:
       enabled: ${VECTOR_STORE_ENABLED:true}
-      url: ${VECTOR_URL:jdbc:postgresql://${PGVECTOR_HOST:localhost}:${PGVECTOR_PORT:5432}/${PGVECTOR_DB:postgres}}
-      username: ${VECTOR_USER:${PGVECTOR_USER:postgres}}
-      password: ${VECTOR_PASSWORD:${PGVECTOR_PASSWORD:321432}}
+      # Defaults to the same PostgreSQL datasource URL/user/password.
+      # Legacy PGVECTOR_* envs remain accepted as lowest-precedence fallbacks for compatibility.
+      url: ${VECTOR_URL:${SPRING_DATASOURCE_URL:jdbc:postgresql://${POSTGRES_HOST:${PGVECTOR_HOST:localhost}}:${POSTGRES_PORT:${PGVECTOR_PORT:5432}}/${POSTGRES_DB:${PGVECTOR_DB:uct8086_ai}}}}
+      username: ${VECTOR_USER:${SPRING_DATASOURCE_USERNAME:${POSTGRES_USER:${PGVECTOR_USER:postgres}}}}
+      password: ${VECTOR_PASSWORD:${SPRING_DATASOURCE_PASSWORD:${POSTGRES_PASSWORD:${PGVECTOR_PASSWORD:}}}}
       schema: ${VECTOR_SCHEMA:public}
       table: ${VECTOR_TABLE:harness_vector_index}
       dimensions: ${VECTOR_DIMENSIONS:1024}
@@ -141,6 +140,7 @@ uct8086:
       default-top-k: ${VECTOR_DEFAULT_TOP_K:20}
       similarity-threshold: ${VECTOR_SIMILARITY_THRESHOLD:0.0}
       auto-create-schema: ${VECTOR_AUTO_CREATE_SCHEMA:true}
+      # Kept for backward-compatible binding; vector operations reuse the primary Hikari pool.
       max-pool-size: ${VECTOR_MAX_POOL_SIZE:5}
       connection-timeout-ms: ${VECTOR_CONNECTION_TIMEOUT_MS:3000}
       retry-count: ${VECTOR_RETRY_COUNT:1}
@@ -543,7 +543,7 @@ uct8086:
     observability:
       # Master switch for harness_trace_event recording.
       enabled: true
-      # Persist trace events to MySQL (false = trace context/MDC only).
+      # Persist trace events to PostgreSQL (false = trace context/MDC only).
       db-enabled: true
       # Capture query/answer previews in trace attributes (truncated).
       capture-content: true

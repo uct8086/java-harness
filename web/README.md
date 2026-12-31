@@ -2,6 +2,8 @@
 
 UCT8086-AI Agent Harness 的 Web 界面（Vue 3 + Vite），对接 `java-harness` 后端的 `HarnessController` REST API（`/api`）。
 
+> 数据存储：后端使用单一 PostgreSQL 数据源（业务真相表 + pgvector 派生向量索引 `public.harness_vector_index`）；前端只通过 `/api` 访问后端，不直接连接数据库，运行时不再依赖 MySQL。
+
 界面采用统一的 **Archive / Signal Console** editorial-tech 设计系统（深墨侧栏 + 暖纸主画布、深青/琥珀强调色、衬线标题 + 等宽元数据、纯 CSS 纹理；本地字体栈，无外链字体/图片/脚本）。公共组件与浮层可访问性行为位于 `src/components/ui/` 与 `src/composables/`，详见 `docs/web-frontend.md`。
 
 全站提示条统一为悬浮 Toast（`useToast` + `ToastHost`，默认 2.5s 平滑关闭，支持“重试” action、悬停暂停、去重与最多 4 条）；删除/取消等确认统一为右下角悬浮 `ConfirmDialog`（保留原有 props/emits，不锁滚动）；评测页所有指标/门禁/表单字段及 B1/B2 新功能（回灌草稿、脱敏类别、自定义用例、Canary）通过共享 `AppTooltip` + `TooltipHost` 提供 hover/focus 解释（文案集中在 `src/utils/evalGlossary.js`）。

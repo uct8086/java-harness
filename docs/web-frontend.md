@@ -78,7 +78,7 @@
 | `/memory` | `GET/POST/PUT/DELETE /api/memory`, `GET /api/memory/search`, `POST /api/memory/consolidate` | 记忆查看 / 搜索 / 全部重置；新增与编辑统一走 `AppModal`（category/content），删除走 `ConfirmDialog`；保留手动 consolidate（Toast 文案「总结完成：共 N 条记忆变更」），成功/失败结果统一以 Toast 展示（加载/搜索失败带“重试” action）；卡片（`components/memory/MemoryCard.vue`）固定高度、正文超出裁剪渐隐 + 「显示全部」打开 `AppModal` 详情窗（完整正文、元数据、复制 ID、编辑入口）；卡片顶部只显示分类等标签 +「复制ID」按钮（不展示 ID 文本，点击复制完整 ID）；底部固定水平放置编辑/删除按钮；**未提供 reorganize / dryRun 预览 / 合并对展示 / history / restore / 批量人工合并 UI** |
 | `/tasks` | `GET/DELETE /api/tasks` | 后台任务监控（后端接口，当前侧栏未暴露独立路由） |
 | `/knowledge` | 知识库 v2 API（文档/检索/Wiki/迁移，见下表） | 「知识档案馆」工作台：紧凑页头 + 统计 chips、sticky tabs、四工作区均采用全高独立滚动布局 |
-| `/mcp` | MCP API | MCP 管理：`servers/tools` 共享 `AppTabs`；新增/编辑 server 走 `AppModal`（name/type/url 校验保留），删除走 `ConfirmDialog`，保留重新连接 / toggle / 工具列表；加载/校验/保存/删除/重连结果与错误统一以 Toast 展示（加载失败带“重试” action）；单个服务器连接错误 `s.error` 作为卡片内联持久状态保留（非 `.notice`），错误文案已带底层根因（如 Connection refused，token/Authorization 已脱敏）；服务器配置持久化在 MySQL `harness_mcp_server`（旧 `.uct8086/mcp-servers/*.json` 后端启动时自动导入），刷新/重建容器后配置仍在 |
+| `/mcp` | MCP API | MCP 管理：`servers/tools` 共享 `AppTabs`；新增/编辑 server 走 `AppModal`（name/type/url 校验保留），删除走 `ConfirmDialog`，保留重新连接 / toggle / 工具列表；加载/校验/保存/删除/重连结果与错误统一以 Toast 展示（加载失败带“重试” action）；单个服务器连接错误 `s.error` 作为卡片内联持久状态保留（非 `.notice`），错误文案已带底层根因（如 Connection refused，token/Authorization 已脱敏）；服务器配置持久化在 PostgreSQL `harness_mcp_server`（旧 `.uct8086/mcp-servers/*.json` 后端启动时自动导入），刷新/重建容器后配置仍在 |
 | `/eval` | 评测 API（`/api/eval/*`，含 B1 草稿/自定义用例、B2 Canary 与 P2-A 自定义用例编辑，见「评测工作台」小节）；仅 `canEvaluate=true`（mofete）可见，非名单用户在导航隐藏且直达 `/eval` 被重定向 `/`，API 403 亦回退 `/` | 「评测」测量台账工作台：紧凑评测指挥条 + 列表优先布局；套件档案 + Case 详情抽屉（自定义 badge/编辑/删除）、运行台账（sticky 表头/加载更多/自动轮询/CANARY 标记）、运行详情（紧凑指标/门禁/折叠切片/基线/Manifest/Trials/转用例）、Trial 详情抽屉（生成评测用例草稿）、发起评测弹窗（套件/epochs/caseIds/baseline/gateOverrides）、生产失败回灌草稿弹窗（Trial/Trace/Session → 脱敏草稿 → 编辑 → 保存自定义 case；同一弹窗 edit 模式编辑已有 case）、Canary 弹窗（状态/最近事件/手动触发）；全页指标/门禁/字段/新功能带 hover/focus 解释（`evalGlossary.js`） |
 | `/settings` | `GET/PUT /api/permission/mode`, `GET /api/cost/total` | 权限模式与费用统计：四模式单选卡片（可访问 radio + `fieldset/legend`）、保存/禁用/loading/当前值；累计费用使用统一 stat 卡片 |
 
@@ -206,7 +206,7 @@
   outcome/可选 error_type）、`uct8086.tool.duration`、`uct8086.tool.retries`、`uct8086.tool.approvals`、
   `uct8086.tool.error_types`，以及 Agent 限额 `uct8086.agent.limits`、模型重试 `uct8086.agent.model_retries`、
   子代理 `uct8086.subagent.events`、Canary `uct8086.eval.canary.runs`、僵死清理
-  `uct8086.tool.invocation.stale_cleaned`（P0 的 `harness.tool.*` 保留兼容）；指标清单/PromQL/MySQL SQL 报表与
+  `uct8086.tool.invocation.stale_cleaned`（P0 的 `harness.tool.*` 保留兼容）；指标清单/PromQL/PostgreSQL SQL 报表与
   Trace 排障见 [observability.md](./observability.md)。前端目前无 journal 查询页面（可留待后续管理台/审计 UI）。
 
 ### P1 阶段 B 对前端的影响（无代码改动）
@@ -215,7 +215,7 @@
   审批状态为后端单实例内存，前端按 `approvalId` 幂等清理，失败/超时/取消仍以 Toast 提示。
 - **错误类型展示不变**：`ToolResult.error_type` 与适配器错误文本 `Error: [errorType=..., retryable=...]` 只进入
   模型上下文/后端日志/trace/journal，不改变 SSE 协议或前端 `tool` 事件；工具级别的自动重试仅对免审批只读工具生效。
-- **新指标不新增前端页面**：P1 指标通过 `/actuator/prometheus` 与 MySQL 报表消费，本文档与
+- **新指标不新增前端页面**：P1 指标通过 `/actuator/prometheus` 与 PostgreSQL 报表消费，本文档与
   [observability.md](./observability.md) 记录指标口径；`ChatView` 的 `limit` 事件展示仍为后续项（当前忽略未知事件，
   保留部分文本并正常结束流）。
 

@@ -3,7 +3,7 @@
 技能（Skill）是可按需加载的 Markdown 知识资产，分为两类：
 
 - **系统技能**：`<workingDirectory>/.uct8086/skills/*.md`，启动时加载，全用户共享；
-- **用户技能**：MySQL `harness_skill` 表，按用户隔离，通过 `POST /api/skills` 写入。
+- **用户技能**：PostgreSQL `harness_skill` 表，按用户隔离，通过 `POST /api/skills` 写入。
 
 Skills 体系的目标是在技能数量增长时保持命中率与 Prompt 预算可控：
 
@@ -263,8 +263,8 @@ ALTER TABLE `harness_skill`
     ADD COLUMN `subcategory`     VARCHAR(128) NULL AFTER `category`;
 ```
 
-- 新库：直接执行 `docker/mysql/init/init.sql`（已包含 v2 列）。
-- 旧库：执行一次 `docker/mysql/init/migration_add_skills_v2.sql`（**非幂等**，执行前备份；参见 [docs/deployment.md](./deployment.md)）。
+- 新库：直接执行 `docker/postgres/init/03-business-schema.sql`（已包含 v2 列，幂等）。
+- 已有 PostgreSQL 卷：执行 `docker/postgres/migrate.sh`（幂等应用 01~04 并校验；不删已有数据）；旧 MySQL 数据用 `scripts/migrate-mysql-to-postgres.py` 迁移。
 - 读取回退：`SkillRegistry` 读取旧行时，若新列为 NULL，会从 `metadata_json` 中的 `when_to_use` / `whenToUse` / `triggers`、`when_not_to_use` / `whenNotToUse`、`category`、`subcategory` / `sub_category` 回退；再无则 `whenToUse → description`、分类 →「未分类」。
 - `SkillMapper` 使用 `SELECT *` 自定义查询，旧库未迁移前仍可读取（写入需先执行迁移）。
 - `SkillRegistry.getAllContents()` 仅为旧调用方保留，`AgentEngine` 已不再使用（不再注入全文）。

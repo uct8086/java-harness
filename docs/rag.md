@@ -2,7 +2,7 @@
 
 本文档描述 java-harness 的「LLM Wiki + Agentic RAG」实现：
 
-- **阶段 A**：MySQL 真相源 + 独立 pgvector 知识库向量表 + 混合检索（向量 + MySQL FULLTEXT/LIKE 稀疏召回 + RRF 融合）+ 可选 LLM 重排 + Small-to-Big 父块扩展 + 统一上下文注入 + `knowledge_search` / `knowledge_read` 工具。
+- **阶段 A**：PostgreSQL 真相源 + 独立 pgvector 知识库向量表 + 混合检索（向量 + PostgreSQL pg_trgm/LIKE 稀疏召回 + RRF 融合）+ 可选 LLM 重排 + Small-to-Big 父块扩展 + 统一上下文注入 + `knowledge_search` / `knowledge_read` 工具。
 - **阶段 B**：LLM Wiki 预编译（`harness_knowledge_wiki` + `WikiBuildService`）、`wiki-first` 路由（`RagContextBuilder`）、`wiki_search` / `wiki_read` 工具、Wiki API、文档变更自动置 `stale` 与重建、可选定时刷新；全流程 Trace 事件（含 `wiki_*`）见第 10 节。
 
 ---
@@ -23,7 +23,7 @@
         ├─ TextChunker：Markdown 标题章节 + 递归按空行/段落/句子切分 + overlap
         │    → 子块（level=child，chunkSize=800 / overlap=120）
         │    → 父块（level=parent，parentChunkSize=2000，Small-to-Big；不向量化）
-        ├─ MySQL 真相源：harness_knowledge_document + harness_knowledge_chunk
+        ├─ PostgreSQL 真相源：harness_knowledge_document + harness_knowledge_chunk
         └─ 向量索引：KnowledgeVectorService.index（仅 child 块，source_id = chunk UUID）
                → PostgreSQL 派生表 harness_vector_index（source_type=knowledge_chunk）
                  仅存 embedding + 必要过滤/版本字段（不存原文；content_hash/model/dims 相同则跳过）
@@ -33,11 +33,11 @@
   KnowledgeService.search(userId, query, options)
         ├─ 权限/状态过滤：visibility='shared' OR owner_user_id=userId；status=active；collection/documentId 过滤
         ├─ 向量召回：KnowledgeVectorService.searchByQuery（下推 owner/visibility/collection/document
-        │            + source_type/status 过滤；topK=recall-top-k, threshold）→ 回查 MySQL 子块
-        ├─ 稀疏召回：MySQL FULLTEXT(title, content) WITH PARSER ngram（MATCH...AGAINST）
+        │            + source_type/status 过滤；topK=recall-top-k, threshold）→ 回查 PostgreSQL 子块
+        ├─ 稀疏召回：PostgreSQL pg_trgm/LIKE(title, content) WITH PARSER ngram（MATCH...AGAINST）
         │            失败或为空 → LIKE + 分词关键词回退（英文词 + 中文 bigram）
         ├─ RRF 融合（hybrid-enabled，rrf-k=60）→ chunkId 去重 → 按分数排序
-        ├─ 回查 MySQL 文档真相源（二次权限/状态防御过滤）
+        ├─ 回查 PostgreSQL 文档真相源（二次权限/状态防御过滤）
         ├─ 可选 LLM 精排 RagReranker（rerank-top-n、超时、候选 id 严格校验）
         │    ├─ 有效选择 → 按 LLM 顺序重排
         │    ├─ 有效空结果 {"selected":[]} → no_relevant，返回空（不回落 fused）
@@ -69,7 +69,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 日志标签：`[RAG-ROUTE]`、`[RAG-SEARCH]`、`[RAG-RERANK]`、`[RAG-MIGRATE-LEGACY]`、
 `[KNOWLEDGE-INGEST]`、`[KNOWLEDGE-INDEX]`、`[KNOWLEDGE-SEARCH]`、`[KNOWLEDGE-DELETE]`、
 `[KNOWLEDGE-REINDEX]`、`[KNOWLEDGE-TOOL]`。日志 pattern 在原有格式中增加 `[%X{traceId:-}]`
-（请求 traceId，未设置时为 `-`），并同时写入 MySQL `harness_trace_event`（见第 10 节「可观测与 Trace」）。
+（请求 traceId，未设置时为 `-`），并同时写入 PostgreSQL `harness_trace_event`（见第 10 节「可观测与 Trace」）。
 
 ### 1.1 Rerank 空结果语义（有效空 vs 降级）
 
@@ -93,7 +93,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 ---
 
-## 2. 数据模型（MySQL 8）
+## 2. 数据模型（PostgreSQL 16）
 
 ### 2.1 `harness_knowledge_document`（文档真相源）
 
@@ -126,7 +126,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `metadata_json` | 白名单客户端元数据 JSON（`source/author/tags/category/url/language/page/section/keywords/...`） |
 | `embedding_model` / `embedding_version` | 可选嵌入元数据（默认 `bge-m3` / `1`） |
 | `status` | `active` / `deleted` |
-| `FULLTEXT ft_kchunk_content (title, content) WITH PARSER ngram` | 稀疏召回索引（ngram 支持中文） |
+| `pg_trgm ft_kchunk_content (title, content) WITH PARSER ngram` | 稀疏召回索引（ngram 支持中文） |
 
 ### 2.3 `harness_knowledge_wiki`（LLM Wiki 派生层）
 
@@ -142,11 +142,11 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `status` | `active`（可自动注入/搜索）/ `stale`（源文档变更，自动注入与搜索排除，可 rebuild）/ `archived`（默认隐藏） |
 | `version` | 版本号（首次构建=1，重建/更新 +1） |
 | `last_built_at` / `created_at` / `updated_at` | 构建与时间戳 |
-| `FULLTEXT ft_kwiki (title, topic, summary, content) WITH PARSER ngram` | wiki 搜索（active + 可见性过滤；失败/为空回退 LIKE） |
+| `pg_trgm ft_kwiki (title, topic, summary, content) WITH PARSER ngram` | wiki 搜索（active + 可见性过滤；失败/为空回退 LIKE） |
 
 ### 2.4 权限约定（v1）
 
-- 读：`visibility='shared' OR owner_user_id=:userId`，且 `status='active'`、未软删；列表/搜索/详情/read/工具全部走该过滤（SQL 下推 + MySQL 回查）。
+- 读：`visibility='shared' OR owner_user_id=:userId`，且 `status='active'`、未软删；列表/搜索/详情/read/工具全部走该过滤（SQL 下推 + PostgreSQL 回查）。
 - 写/删/重建：要求 owner 匹配；`owner_user_id IS NULL` 的旧共享文档允许登录用户管理。
 - 客户端 metadata 不作为权限依据（保留字段如 `userId`/`visibility`/`documentId`/`status` 一律被白名单丢弃）。
 - 旧 `ingest` 默认 `visibility=uct8086.ai.rag.default-visibility`（默认 `shared`）。
@@ -154,9 +154,9 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 ### 2.5 向量表与 metadata 白名单
 
-- **真相源 vs 派生索引**：知识文档/分块正文、版本、状态、权限**仍以 MySQL 为唯一真相源**
+- **真相源 vs 派生索引**：知识文档/分块正文、版本、状态、权限**仍以 PostgreSQL 为唯一真相源**
   （`harness_knowledge_document` / `harness_knowledge_chunk`）；PostgreSQL/pgvector 只存**派生向量 +
-  必要索引字段**，**不保存原文**（命中后一律回 MySQL 读取/校验）。
+  必要索引字段**，**不保存原文**（命中后一律回 PostgreSQL 读取/校验）。
 - 表：`uct8086.ai.vector.table`（默认 `harness_vector_index`，schema 默认 `public`；配置标识符会校验，
   非法回退默认值）。知识（`source_type=knowledge_chunk`）与 Memory（`source_type=memory`）共用该表，
   由 `source_type` 隔离；旧 `public.vector_store` / `knowledge_chunk_vec` 不再用于新读写。
@@ -173,17 +173,17 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 - **写入同步**：ingest/reindex/删除文档分别执行幂等 upsert/按旧 chunk id 删除；内容未变（同
   content_hash/model/dims）跳过重算，`force` 或模型/维度变化时重新生成并覆盖。
 - **检索过滤与隔离**：向量 SQL 下推 `source_type=knowledge_chunk AND status=active AND
-  (visibility='shared' OR user_id=:userId)` + 可选 `collection/document_id`；命中后再回 MySQL
+  (visibility='shared' OR user_id=:userId)` + 可选 `collection/document_id`；命中后再回 PostgreSQL
   `findVisibleChunksByIds`/`findVisibleDocumentsByIds` 二次校验权限/状态，孤儿/越权向量直接丢弃。
 - **建表与迁移**：默认首次使用自动幂等建表/建索引（`VECTOR_AUTO_CREATE_SCHEMA=true`），
   首次启动/部署也提供幂等 SQL `docker/postgres/init/02-vector-index.sql`（含 `CREATE EXTENSION
   IF NOT EXISTS vector`、表、唯一约束、过滤索引、HNSW cosine 索引；默认维度 1024）。
   已有数据卷不会自动重跑 init 脚本，可手工执行该 SQL 或依赖应用自动建表（见 deployment.md）。
-- **重建/回填**：`POST /api/knowledge/vectors/rebuild`（可按 `collection`，`dryRun`/`force`）从 MySQL
+- **重建/回填**：`POST /api/knowledge/vectors/rebuild`（可按 `collection`，`dryRun`/`force`）从 PostgreSQL
   重新扫描当前用户自有 + 历史无 owner 共享文档的子块并幂等补齐/重建；idempotent、逐文档失败隔离、
   `VECTOR_RETRY_COUNT` 重试；脚本/API 均可重复执行。旧知识向量迁移见 4.5。
 - **降级/边界**：`VECTOR_STORE_ENABLED=false`、embedding provider 缺失/Ollama 不可用、PG 不可用/表缺失/
-  维度不匹配时一律 fail-open：检索回退 MySQL FULLTEXT/LIKE 稀疏召回（不阻塞聊天/知识库），
+  维度不匹配时一律 fail-open：检索回退 PostgreSQL pg_trgm/LIKE 稀疏召回（不阻塞聊天/知识库），
   ingest 期间向量失败仍按既有语义标记 `status=failed` 可 reindex；日志 `[VECTOR-INDEX]` +
   trace `vector_index`/`vector_rebuild` + Micrometer 指标（见 10.4），不打印原文/secret/embedding。
 - **Embedding 前置条件与可插拔性**：向量层通过 Spring AI `EmbeddingModel` 接口注入（默认 Ollama `bge-m3`，
@@ -289,7 +289,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 ```
 
 - 空白/超长内容、非法 visibility → 400。
-- 向量索引失败：文档与分块仍落 MySQL，`status=failed`，返回 `success=false` + `error`；恢复后调用 reindex。
+- 向量索引失败：文档与分块仍落 PostgreSQL，`status=failed`，返回 `success=false` + `error`；恢复后调用 reindex。
 - 同用户同内容重复提交：返回已有文档（`deduplicated=true`），不重复切块/索引。
 - 旧版无 `type=knowledge` 的 `vector_store` 历史知识向量不自动迁移，可调用
   `POST /api/knowledge/migrate-legacy` 批量迁移（见 4.5），或重新 ingest。
@@ -322,9 +322,9 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 }]
 ```
 
-- 只返回 MySQL 知识库真相源中当前用户可见、active 的文档分块；不再读取共享 `vector_store`，修复历史 memory 泄露。
+- 只返回 PostgreSQL 知识库真相源中当前用户可见、active 的文档分块；不再读取共享 `vector_store`，修复历史 memory 泄露。
 - 向量召回在 SQL 层下推当前用户可见性（`visibility='shared' OR owner_user_id=userId`）、
-  `collection`/`documentId` 与 `source_type=knowledge_chunk/status=active` 过滤，结果仍回 MySQL 二次校验。
+  `collection`/`documentId` 与 `source_type=knowledge_chunk/status=active` 过滤，结果仍回 PostgreSQL 二次校验。
 - 空白 `q` / `topK<1` → 400；检索异常降级为空数组（不 500 裸抛）。
 
 ### 4.3 新增管理端点
@@ -335,7 +335,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 | `GET /api/knowledge/documents/{id}` | 文档详情：`{document, chunks}`（含分块内容与元数据）；不存在/不可见 → 404 |
 | `DELETE /api/knowledge/documents/{id}` | 软删文档 + 清除分块 + 删除向量 + 触发 wiki stale 钩子；成功返回 `{"deleted":true,"documentId":"..."}`；不存在/无权 → 404 |
 | `POST /api/knowledge/documents/{id}/reindex` | 删除旧分块/向量后重建，`version+1`，触发 wiki stale 钩子；返回同 ingest 结果字段 |
-| `POST /api/knowledge/vectors/rebuild` | 从 MySQL 重建当前用户知识向量（自有 + 历史无 owner 共享文档；可选 `{collection, dryRun, force}`，`dryRun=true` 只扫描不写）；返回 `{success, sourceType, scanned, indexed, skipped, failed, durationMs, errors?}`；幂等、逐文档失败隔离、带重试/日志/指标/trace |
+| `POST /api/knowledge/vectors/rebuild` | 从 PostgreSQL 重建当前用户知识向量（自有 + 历史无 owner 共享文档；可选 `{collection, dryRun, force}`，`dryRun=true` 只扫描不写）；返回 `{success, sourceType, scanned, indexed, skipped, failed, durationMs, errors?}`；幂等、逐文档失败隔离、带重试/日志/指标/trace |
 
 前端原有 `KnowledgeView.vue` 继续使用 ingest/search 旧契约即可工作，无需改动。
 
@@ -355,7 +355,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 
 ### 4.5 新增：`POST /api/knowledge/migrate-legacy`（历史知识迁移）
 
-将旧 `public.vector_store` 中历史上未标记 `type=knowledge` 的知识向量（排除 `type=memory` 与已标记 `type=knowledge` 的行）同步迁移到 MySQL 真相源 + 派生向量索引表（`uct8086.ai.vector.table`，默认 `harness_vector_index`）。需登录（`CurrentUser.requireId()`），同步执行。
+将旧 `public.vector_store` 中历史上未标记 `type=knowledge` 的知识向量（排除 `type=memory` 与已标记 `type=knowledge` 的行）同步迁移到 PostgreSQL 真相源 + 派生向量索引表（`uct8086.ai.vector.table`，默认 `harness_vector_index`）。需登录（`CurrentUser.requireId()`），同步执行。
 
 请求（body 可空，字段均可选）：
 
@@ -364,7 +364,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 ```
 
 - `limit`：可选，默认 `uct8086.ai.rag.legacy-migration-batch-size`（100）；`<1` → 400 `{"error":"knowledge_rejected","message":"..."}`；大于 500 自动 clamp 到 500。
-- `dryRun`：可选，默认 `false`；为 `true` 时只统计 `would migrate`，不写 MySQL、不删旧向量。
+- `dryRun`：可选，默认 `false`；为 `true` 时只统计 `would migrate`，不写 PostgreSQL、不删旧向量。
 
 响应（HTTP 200 JSON；失败也返回 HTTP 200 JSON）：
 
@@ -382,7 +382,7 @@ Agentic 工具（按 rag.enabled && rag.tools-enabled 注册 knowledge_ 前缀�
 }
 ```
 
-- `scanned`：本批扫描到的旧行数；`migrated`：成功迁移（dryRun 下为将迁移）的行数；`duplicate`：MySQL 已存在相同 `content_hash` 的 active 文档（任意 owner/visibility）而跳过入库的行数；`skippedEmpty`：正文为空/空白而跳过的行数；`failed`：ingest 失败/异常的行数；`deletedLegacy`：成功从旧 `vector_store` 删除的旧行数（迁移成功、重复跳过、空行清理的删除均计入）；`errors` 最多保留前 20 条。
+- `scanned`：本批扫描到的旧行数；`migrated`：成功迁移（dryRun 下为将迁移）的行数；`duplicate`：PostgreSQL 已存在相同 `content_hash` 的 active 文档（任意 owner/visibility）而跳过入库的行数；`skippedEmpty`：正文为空/空白而跳过的行数；`failed`：ingest 失败/异常的行数；`deletedLegacy`：成功从旧 `vector_store` 删除的旧行数（迁移成功、重复跳过、空行清理的删除均计入）；`errors` 最多保留前 20 条。
 - 旧行逐行处理：metadata JSON 解析失败按空 map 处理；标题依次取 metadata `title`/`name`/`filename`/`subject`/`topic` 首个非空字符串，否则 `历史知识文档 <id 前 8 位>`；collection 取 `collection`/`kb`/`collection_name` 首个非空字符串；`source_ref` 取 `source`/`url`（≤512）；metadata 透传但经 ingest 白名单过滤（不污染权限）；迁移文档固定 `owner_user_id=NULL`、`visibility=shared`、`source_type=legacy`。
 - 迁移成功（`result.success()`）后调用旧 `pgVectorStore.delete(List.of(oldId))` 删除旧行；删除失败只记 error、不回滚迁移；ingest 失败/异常保留旧行便于重试；空内容行跳过并尽量清理旧行以避免阻塞后续批次；重复内容跳过入库并清理旧行（dryRun 不写不删）。
 - 迁移服务不可用/查询旧表失败返回 `{"ok": false, "error": "..."}`（HTTP 200）。
@@ -450,7 +450,7 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
 |---|---|---|
 | `knowledge_search` | `query`（必填）、`topK`（默认 5，上限 `tool-search-max-top-k=20`）、`collection`（可选） | 调 `KnowledgeService.search`；userId 只从 session 解析（忽略模型传参）；返回 `[n] chunkId=... documentId=... title=... sectionPath=... collection=... score=...` + 内容 + 安全提示；可选 Redis `harness:knowledge:consumed:{sessionId}` 去重（TTL/上限，Redis 失败静默降级） |
 | `knowledge_read` | `chunkId` 或 `documentId` | 权限校验后返回来源（title/documentId/chunkId/section/collection）+ 正文（优先附父块上下文）；总正文按 `read-max-chars=12000` 截断并标记 |
-| `wiki_search` | `query`（必填）、`topK`（默认 3，上限 10） | 调 `KnowledgeWikiService.search`（仅 active + 可见 wiki；FULLTEXT/LIKE 回退）；userId 只从 session 解析；返回 `[n] wikiId/title/topic/collection/score/sources` + summary + 安全/引用/不编造提示 |
+| `wiki_search` | `query`（必填）、`topK`（默认 3，上限 10） | 调 `KnowledgeWikiService.search`（仅 active + 可见 wiki；pg_trgm/LIKE 回退）；userId 只从 session 解析；返回 `[n] wikiId/title/topic/collection/score/sources` + summary + 安全/引用/不编造提示 |
 | `wiki_read` | `wikiId` 或 `title` | 权限校验后返回 `wikiId/title/topic/status/version/summary/content/sourceRefs` + 安全提示；内容按 `read-max-chars` 截断并标记（active/stale 可读，archived 不可见） |
 
 提示注入：
@@ -462,20 +462,17 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
 
 ## 6. 数据库迁移
 
-- **新库**：直接执行 `docker/mysql/init/init.sql`，已包含 `harness_knowledge_document`、
-  `harness_knowledge_chunk`、`harness_knowledge_wiki` 及索引（含 ngram FULLTEXT）。
-- **旧库（外部 MySQL 手工）**：
+- **新库**：直接执行 `docker/postgres/init/03-business-schema.sql`（或完整初始化 `01~04`），已包含 `harness_knowledge_document`、`harness_knowledge_chunk`、`harness_knowledge_wiki` 及索引（含 `pg_trgm` GIN 表达式索引 `ft_kchunk_content`/`ft_kwiki`）。
+- **已有 PostgreSQL 数据卷**：全量脚本幂等，可重复执行；推荐执行 `docker/postgres/migrate.sh`（按序应用 01~04 并校验表/seed/扩展，不删已有数据与 `harness_vector_index`）：
 
   ```bash
-  mysql -u root -p uct8086_ai < docker/mysql/init/migration_add_knowledge_v2.sql
-  mysql -u root -p uct8086_ai < docker/mysql/init/migration_add_trace_v1.sql
+  POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=5433 POSTGRES_USER=postgres POSTGRES_PASSWORD=*** POSTGRES_DB=uct8086_ai \
+    INIT_DIR=docker/postgres/init bash docker/postgres/migrate.sh
   ```
 
-  两个脚本均仅包含 `CREATE TABLE IF NOT EXISTS`，可重复执行（幂等）；仍建议先备份。只需执行一次。
-- **Docker Compose（可选内置 MySQL 模式）**：使用 `docker-compose.bundled-mysql.yml`（`deploy.ps1 -BundledMysql` / `deploy.sh --bundled-mysql`）时，`mysql-migrate` 每次启动执行 `docker/mysql/migrate.sh`，除原有列检查外，
-  会通过 `table_exists` 检查三张知识库表与 `harness_trace_event`，缺表时自动执行
-  `migration_add_knowledge_v2.sql` / `migration_add_trace_v1.sql`，执行后再次校验缺表则报错退出。
-  默认模式直连宿主机 MySQL，不运行 `mysql-migrate`，需手动执行上述脚本。
+  也可手工按序执行 `psql ... -f docker/postgres/init/03-business-schema.sql`（幂等 `CREATE TABLE/INDEX IF NOT EXISTS`）；仍建议先备份。
+- **旧 MySQL 数据迁移**：使用 `scripts/backup-mysql.sh`（只读备份）+ `scripts/migrate-mysql-to-postgres.py`（保留原 ID/校验和/可重跑；`--copy-vector-from-db postgres` 复制已有 `harness_vector_index` 23+38 向量）；详见 [deployment.md](./deployment.md) §6.3。
+- **Docker Compose**：新数据卷首次启动自动执行 `docker/postgres/init/01-extensions.sql`→`02-vector-index.sql`→`03-business-schema.sql`→`04-seed.sql`；已有卷执行 `docker/postgres/migrate.sh`。运行时不再有 MySQL/bundled MySQL 模式。
 - **PostgreSQL 派生向量索引**：
   - 幂等 SQL：`docker/postgres/init/02-vector-index.sql`（`CREATE EXTENSION IF NOT EXISTS vector` +
     `CREATE TABLE IF NOT EXISTS public.harness_vector_index` + 唯一约束 `(source_type, source_id)` +
@@ -483,24 +480,24 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
   - 新数据卷首次启动自动执行 `docker/postgres/init/*.sql`；已有数据卷不会重跑，可手工执行：
 
     ```bash
-    docker exec -i java-harness-postgres psql -U postgres -d postgres \
+    docker exec -i java-harness-postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
       < docker/postgres/init/02-vector-index.sql
     ```
 
     或保持 `VECTOR_AUTO_CREATE_SCHEMA=true`（默认）由应用在首次向量操作时自动幂等建表。
-  - `uct8086.ai.vector.enabled=false` 时不创建 PG 连接池/不写向量，仅保留 MySQL 词面检索。
+  - `uct8086.ai.vector.enabled=false` 时不写向量，仅保留 PostgreSQL pg_trgm/LIKE 词面检索（向量层与业务表共用同一主 Hikari 连接池/同库）。
   - **变更维度/模型**：`vector(N)` 列不可原地变更；修改 `VECTOR_DIMENSIONS`（并同步 embedding 模型）
     后需新建表/索引（例如 `DROP TABLE public.harness_vector_index;` 后由应用或 SQL 重建）并调用
-    `POST /api/knowledge/vectors/rebuild` + `POST /api/memory/vectors/rebuild` 从 MySQL 重新生成。
+    `POST /api/knowledge/vectors/rebuild` + `POST /api/memory/vectors/rebuild` 从 PostgreSQL 重新生成。
   - **回滚**：先 `VECTOR_STORE_ENABLED=false` 即可停止语义检索、保留词面检索；确认后可选
-    `DROP TABLE public.harness_vector_index;`（不影响 MySQL 真相源）。旧 `public.vector_store` /
+    `DROP TABLE public.harness_vector_index;`（不影响 PostgreSQL 真相源）。旧 `public.vector_store` /
     `knowledge_chunk_vec` 不会被自动修改/删除，可作为历史备份。
 - **历史数据兼容**：
   - 旧 `public.vector_store` 中无 `type=knowledge` 的知识向量不自动迁移；可调用
     `POST /api/knowledge/migrate-legacy` 批量迁移（见 4.5，支持 `dryRun` 与 `limit` 分批）或重新 ingest。
-  - MySQL 已有文档/分块可直接调用 `POST /api/knowledge/vectors/rebuild` 从 MySQL 重建向量（不依赖旧表）。
+  - PostgreSQL 已有文档/分块可直接调用 `POST /api/knowledge/vectors/rebuild` 从 PostgreSQL 重建向量（不依赖旧表）。
   - 旧 `public.vector_store` 中的记忆向量不再被读取；调用 `POST /api/memory/vectors/rebuild`（或维护任务
-    reindex）从 MySQL `harness_memory` 重建即可；旧表保留不删。
+    reindex）从 PostgreSQL `harness_memory` 重建即可；旧表保留不删。
 
 ---
 
@@ -508,16 +505,16 @@ Web 前端：`ChatView.vue` 解析同步响应与 SSE `done.citations` 并挂到
 
 | 现象 | 排查/处理 |
 |---|---|
-| ingest 返回 `success=false, status=failed`，error 提示向量索引失败 | MySQL 文档/分块已保存；检查 pgvector/Ollama 可用性后调用 `POST /api/knowledge/documents/{id}/reindex` |
-| 搜索无结果 | 检查 `status=active`、`visibility`/owner、`collection` 过滤；查看日志 `[KNOWLEDGE-SEARCH]` 的 vectorHits/sparseHits；若 FULLTEXT 报错会看到 `[KNOWLEDGE-SEARCH] FULLTEXT recall failed, falling back to LIKE` |
-| 向量检索不可用 | `VECTOR_STORE_ENABLED=false`、无 embedding provider 或 PG 不可用/表缺失：向量召回 fail-open 返回空并降级稀疏召回（FULLTEXT/LIKE），日志 `[VECTOR-INDEX]` + 指标 `harness_vector_fallback_total`；ingest 会标记 failed（可 reindex），应用启动不被 PG 阻断（PG 连接池懒初始化、短连接超时） |
+| ingest 返回 `success=false, status=failed`，error 提示向量索引失败 | PostgreSQL 文档/分块已保存；检查 pgvector/Ollama 可用性后调用 `POST /api/knowledge/documents/{id}/reindex` |
+| 搜索无结果 | 检查 `status=active`、`visibility`/owner、`collection` 过滤；查看日志 `[KNOWLEDGE-SEARCH]` 的 vectorHits/sparseHits；若 pg_trgm 报错会看到 `[KNOWLEDGE-SEARCH] pg_trgm recall failed, falling back to LIKE` |
+| 向量检索不可用 | `VECTOR_STORE_ENABLED=false`、无 embedding provider 或 PG 不可用/表缺失：向量召回 fail-open 返回空并降级稀疏召回（PostgreSQL pg_trgm/LIKE），日志 `[VECTOR-INDEX]` + 指标 `harness_vector_fallback_total`；ingest 会标记 failed（可 reindex），应用启动不被 PG 阻断（PG 连接池懒初始化、短连接超时） |
 | 精排很慢/失败 | 查看 `[RAG-RERANK]` 日志（已带 `model=`）；超时/异常/非法 JSON/所有 chunkId 无效均自动降级为 RRF 融合顺序（trace `rerank` outcome=`rerank_degraded`），可通过 `rerank-enabled=false` 或 `rerank-timeout-ms` 调整；默认 `rerank-model=deepseek-flash`（快速模型），若 provider 不支持该模型（或出现 `400 ... passed gpt-5-mini` 说明未解析到模型），请覆盖 `RAG_RERANK_MODEL` 或设空回退主模型 |
 | 精排后无结果（不注入） | `{"selected":[]}` 是**有效空**（outcome=`no_relevant`，日志 `no_relevant after rerank`）：表示候选均不相关，`KnowledgeService` 返回空、`RagContextBuilder` route=none 不注入，属于预期行为而非故障；若希望更宽松可调整提示词或关闭精排（`rerank-enabled=false` 走融合顺序） |
 | 注入内容太长/太短 | 调整 `inject-max-chars`（默认 4000）与 `inject-top-k`（默认 4）；日志 `[RAG-ROUTE]` 输出 route/strategy/injected/chars/tokens |
 | 工具没出现 | 确认 `uct8086.ai.rag.enabled=true` 且 `uct8086.ai.rag.tools-enabled=true`；启动日志 `knowledgeTools: true` |
 | consumed 去重异常 | Redis 不可用时工具仍正常返回（`[KNOWLEDGE-TOOL]` debug 日志），可通过 `consumed-dedup-enabled=false` 关闭 |
 | 向量维度不匹配 | 确认 `uct8086.ai.vector.dimensions` 与 embedding 模型一致（bge-m3=1024）；写入/检索遇到维度不一致会记 `dimension_mismatch` 并跳过；变更维度需重建 `harness_vector_index` 表/索引并调用 `POST /api/knowledge/vectors/rebuild` 与 `POST /api/memory/vectors/rebuild` |
-| 库表缺少 knowledge 表 | 新库执行 `init.sql`；旧库执行 `migration_add_knowledge_v2.sql`（默认宿主机 MySQL 手动执行；可选内置 MySQL 模式也可重启 Compose 的 `mysql-migrate`） |
+| 库表缺少 knowledge 表 | 新库执行 `docker/postgres/init/03-business-schema.sql`（新卷自动）；已有卷执行 `docker/postgres/migrate.sh`（幂等） |
 
 ---
 
@@ -553,11 +550,11 @@ mvn -q test
 
 ### 9.1 持久化与服务
 
-- `KnowledgeWikiEntity` / `KnowledgeWikiMapper`：读写 `harness_knowledge_wiki`；SQL 下推可见性（`visibility='shared' OR owner_user_id=:userId`）、`status`、`collection`、`topic`（LIKE）、FULLTEXT(ngram) 搜索、stale/archived 状态更新。
+- `KnowledgeWikiEntity` / `KnowledgeWikiMapper`：读写 `harness_knowledge_wiki`；SQL 下推可见性（`visibility='shared' OR owner_user_id=:userId`）、`status`、`collection`、`topic`（LIKE）、pg_trgm GIN 搜索、stale/archived 状态更新。
 - `WikiSourceRef`（`citationIndex, chunkId, documentId, contentHash, title, sectionPath, collection`）序列化到 `source_refs_json`；解析失败降级为空列表。
 - `KnowledgeWikiService`：
   - `list(userId, status?, collection?, topic?)`（默认隐藏 `archived`，显式 `status=archived` 可查）；`get/read(userId, wikiId)`（active/stale，可见性过滤）；`findByTitle(userId, title)`（优先 active）。
-  - `search(userId, query, topK)`：`MATCH(title, topic, summary, content) AGAINST(... IN NATURAL LANGUAGE MODE)`，仅 `status='active'` + 可见性；失败或为空回退 LIKE 分词关键词；返回 `WikiSearchHit(wiki, sourceRefs, score)`（FULLTEXT score 或 rank 兜底）。
+  - `search(userId, query, topK)`：`GREATEST(LIKE 命中权重, word_similarity(query, corpus))`（PostgreSQL pg_trgm GIN 表达式索引），仅 `status='active'` + 可见性；失败或为空回退 LIKE 分词关键词；返回 `WikiSearchHit(wiki, sourceRefs, score)`（pg_trgm score 或 rank 兜底）。
   - `archive/delete(userId, wikiId)`：owner 校验（`owner_user_id IS NULL` 的共享旧页允许登录用户管理）；`status='archived'`。
   - `saveBuilt(...)`：新建（UUID、owner=userId、visibility 取请求或 `default-visibility`、status=active、version=1、last_built_at/created_at/updated_at）或更新（owner 校验、version+1、重置 active、保留 created_at、更新 last_built_at/updated_at）。
   - `markStaleByDocumentIds(Collection<String>)`（实现 `KnowledgeStaleHook`）：扫描所有 active wiki 的 `source_refs_json`，任一 `documentId` 或 `chunkId` 命中受影响 id → `markStale`（`status='stale'` + updated_at），返回 stale wiki ids；解析/DB 异常降级不影响主流程；日志 `[RAG-WIKI-STALE]`，trace `wiki_stale`。
@@ -628,12 +625,12 @@ mvn -q test
 
 ### 9.5 迁移、排障与评测
 
-- 迁移：`harness_knowledge_wiki` 已在 `init.sql` 与 `migration_add_knowledge_v2.sql` 中创建（见第 6 节），新/旧库无需额外表；FULLTEXT 索引 `ft_kwiki` 随建表创建。
+- 迁移：`harness_knowledge_wiki` 已在 `init.sql` 与 `migration_add_knowledge_v2.sql` 中创建（见第 6 节），新/旧库无需额外表；pg_trgm 索引 `ft_kwiki` 随建表创建。
 - 排障：
   - `POST /api/knowledge/wiki/build` 返回 400：看 `error/message` 与日志 `[RAG-WIKI-BUILD]`（无来源/LLM 超时/非法 JSON/编造 chunkId/所有权）。失败不会写入或覆盖旧页。
   - wiki 未被自动注入：确认 query 命中 `wiki-first-keywords`、页 `status=active`、可见性允许；查看 `[RAG-ROUTE] route=wiki|classic|none` 与 trace `rag_route.reason`（`not_synthesis`/`no_wiki_hit`/`wiki_error`）。
   - 页突然不参与注入：源文档被 ingest/delete/reindex 后 `status=stale`；查看 trace `wiki_stale` 与 `[RAG-WIKI-STALE]` 日志，调用 `POST /api/knowledge/wiki/{id}/rebuild` 或开启定时刷新重建。
-  - wiki 搜索退回 LIKE：日志 `[RAG-WIKI] FULLTEXT search failed, falling back to LIKE`（检查 ngram FULLTEXT 索引/查询长度）。
+  - wiki 搜索退回 LIKE：日志 `[RAG-WIKI] pg_trgm search failed, falling back to LIKE`（检查 pg_trgm GIN 表达式索引 索引/查询长度）。
 - 评测建议：结合 trace `rag_route`/`rag_retrieve`（route=wiki/classic）与 `wiki_build`/`wiki_stale` 统计 wiki 命中率、stale 率、重建耗时与成本。
 
 ---
@@ -641,7 +638,7 @@ mvn -q test
 ## 10. 可观测与 Trace（阶段 A 同步实现）
 
 每次 HTTP/Agent 请求生成一个 `trace_id`（优先读取请求头 `X-Trace-Id`，否则 UUID），响应头回写
-`X-Trace-Id`；事件 append-only 写入 MySQL `harness_trace_event`（best-effort：DB/序列化失败只
+`X-Trace-Id`；事件 append-only 写入 PostgreSQL `harness_trace_event`（best-effort：DB/序列化失败只
 warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]`。
 
 **Trace 上下文与字段保证：**
@@ -701,7 +698,7 @@ warn，不阻断业务），同时通过 SLF4J MDC 让所有日志带 `[traceId]
 | `rag_route` | `RagContextBuilder` 路由决策 | `route`（`wiki`/`classic`/`none`）、`reason`（`wiki_hit`/`not_synthesis`/`no_wiki_hit`/`wiki_error`/`no_hits`/`disabled` 等）、`wikiFirst`、`wikiIds`（wiki 时）、`query` |
 | `rag_retrieve` | 检索/融合/rerank/context 完成或失败降级 | `route`、`strategy`（`vector`/`keyword`/`hybrid`/`none`/`wiki`）、`vectorCandidates`、`sparseCandidates`、`fusedCount`、`rerankSelected`、`reranked`、`injectedChunkIds`、`citations`（经典：`citationIndex/chunkId/documentId/title/sectionPath/collection/score`；wiki：`citationIndex/wikiId/title/collection/score/sourceRefs`）、`wikiIds`/`injectedIds`（wiki 时）、`parentExpanded`、`chars`、`estimatedTokens`、`degradedReason`、`query`、`durationMs` |
 | `vector_recall` | `KnowledgeService` 向量召回 | `topK`、`threshold`、`vectorHits`、`candidateIds`、`durationMs`、`reason`/`error` |
-| `sparse_recall` | `KnowledgeService` 稀疏召回（FULLTEXT/LIKE） | `topK`、`sparseHits`、`candidateIds`、`source`（`fulltext`/`like`/`none`/`skipped`）、`durationMs`、`error` |
+| `sparse_recall` | `KnowledgeService` 稀疏召回（PostgreSQL pg_trgm/LIKE） | `topK`、`sparseHits`、`candidateIds`、`source`（`fulltext`/`like`/`none`/`skipped`）、`durationMs`、`error` |
 | `fusion` | RRF 融合排序 | `vectorHits`、`sparseHits`、`fusedCount`、`rrfK`、`hybridEnabled`、`strategy`、`candidateIds`、`durationMs` |
 | `rerank` | LLM 精排尝试 | `candidateCount`、`selectedIds`、`reranked`、`outcome`（`selected`/`no_relevant`/`rerank_degraded`）、`noRelevant`、`degraded`、`durationMs`、`error` |
 | `context_build` | 注入块构建 | `citationCount`、`injectedChunkIds`、`chars`、`estimatedTokens`、`durationMs` |

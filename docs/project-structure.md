@@ -17,7 +17,7 @@
 
 认证与授权（Spring Security）：
 
-- `UserEntity` / `RoleEntity` — 用户、角色实体（MySQL `auth_user`/`auth_role`）
+- `UserEntity` / `RoleEntity` — 用户、角色实体（PostgreSQL `auth_user`/`auth_role`）
 - `UserMapper` / `RoleMapper` — MyBatis-Plus Mapper
 - `AuthService` / `AuthTokenService` / `AuthController` — 登录、Token 签发
 - `AuthTokenFilter` — Cookie Token 认证过滤器
@@ -46,7 +46,7 @@
 - **prompt** — `PromptAssembler`（系统提示组装）
 - **session** — `SessionManager`（会话管理 + 消息历史，Redis ZSET + meta 缓存，消息缓存限 100 条）
 - **context**（`uct8086.ai.core.context`，会话上下文压缩 / 工具结果前置层 / 滚动摘要）— `TokenEstimator`（确定性近似 token 估算：CJK ~1.5 字/token、其他 ~4 字/token、消息 +4 开销）、`ContextRedactor`（PII/secret 脱敏，保留业务数字）、`ContextKeyFact`/`ContextKeyFactExtractor`（数字+单位/日期/权限/约束/ID/路径/slots 抽取与关键事实保留校验）、`ContextSummary`/`ContextSummaryParser`/`ContextSummaryFormatException`（固定 schema 严格 JSON 解析/上限校验）、`ContextSummaryRenderer`（摘要正文与 Prompt 区块渲染）、`SessionSummary`（摘要领域 record）、`SessionSummaryService`（安全读写 + 乐观版本/唯一键冲突）、`ContextToolResultPreprocessor`（确定性无损/低损前置层：较早 `role=TOOL` 结果清理占位/大结果折叠，保留关键事实与 `harness_message #id`/工具名/`tool_call_id` 回查指针，不改原始实体）、`ContextCompressionService`（前置层 fail-open 集成、token 预算触发、最老段归档、滚动合并、脱敏、LLM 调用/超时/CostTracker 伪会话、关键事实校验、Redis 锁/本地降级、版本写入、重建、fallback、trace/metrics/日志）
-- **cost** — `CostTracker`（Token 用量与成本追踪，MySQL 明细 + 按用户配额熔断）
+- **cost** — `CostTracker`（Token 用量与成本追踪，PostgreSQL 明细 + 按用户配额熔断）
 - **command** — `CommandRegistry`、`HarnessCommand` 接口（Slash 命令系统）
 - **config** — `HarnessProperties`（`uct8086.ai.*` 配置）、`HarnessCoreAutoConfiguration`（自动注册工具）
 - **lock** — `RedisLockService`（通用分布式锁：`SET NX PX` + owner token、Lua 安全释放/续租；Redis 不可用
@@ -59,7 +59,7 @@
 
 - `Skill` — 技能 record（name, description, content, sourcePath, metadata）（包：`uct8086.ai.skills`）
 - `SkillLoader` — 从文件系统加载 Markdown 技能，解析 YAML frontmatter
-- `SkillRegistry` — 技能注册表：系统技能（项目目录）+ 用户技能（MySQL `harness_skill` 表）
+- `SkillRegistry` — 技能注册表：系统技能（项目目录）+ 用户技能（PostgreSQL `harness_skill` 表）
 - `SkillEntity` / `SkillMapper` — 用户技能持久化
 
 ## memory
@@ -67,7 +67,7 @@
 持久化记忆存储 + 向量检索 + 语义去重 + 增量整理 + 用户档案 + 维护重建（详见 [memory.md](./memory.md)）：
 
 - `MemoryEntry` / `MemoryHistoryEntry` / `MemoryKind` / `MemoryStatus` / `MemorySourceType` — 记忆领域模型与枚举（包：`uct8086.ai.memory`）
-- `MemoryStore` / `MySqlMemoryStore` / `FileMemoryStore` — 存储接口/MySQL 实现（`harness_memory` 真相源）/旧文件实现（弃用，不再注册 Bean）
+- `MemoryStore` / `MySqlMemoryStore` / `FileMemoryStore` — 存储接口/PostgreSQL 实现（`harness_memory` 真相源；`MySqlMemoryStore` 为兼容类名）/旧文件实现（弃用，不再注册 Bean）
 - `MemoryEntity` / `MemoryMapper`、`MemoryHistoryEntity` / `MemoryHistoryMapper` — `harness_memory` 与 `harness_memory_history`（append-only 审计）持久化
 - `MemoryService` — 编排门面：sanitize/hash、exact hash 去重、语义去重（`findSimilar` + `MemoryTextMatcher` 包含合并 + `MemoryMergeAdvisor`）、history/向量同步、`forget`/`restore`/`supersede`/`mergeDuplicate`、相关性优先混合检索
 - `MemorySanitizer`、`MemoryTextMatcher`、`MemoryLexicalSimilarity`、`MemoryLlmJson`、`MemoryProfileRules`、`MergeDecision` — 安全检查/包含判断/词面 Dice/LLM JSON 解析/档案规则/合并决策模型
@@ -81,13 +81,13 @@
 
 ## vector
 
-派生向量索引层（PostgreSQL + pgvector；MySQL 为业务真相源，PG 只存 embedding + 索引字段，不存原文）：
+派生向量索引层（PostgreSQL + pgvector；PostgreSQL 为业务真相源，PG 只存 embedding + 索引字段，不存原文）：
 
 - `PgDerivedVectorStore` — 统一派生向量表 `harness_vector_index`（`source_type=knowledge_chunk|memory`）的 VectorStore/FilteredVectorStore/VectorStoreControl 实现：幂等 upsert（`content_hash+embedding_model+dimensions` 未变跳过、force 强制）、按 source_id 删除、SQL 下推 source_type/status/user/visibility/collection/scope 过滤与 cosine 相似度检索、懒初始化幂等建表（extension/表/唯一约束/过滤索引/HNSW）、PG/embedding 故障 fail-open、日志/trace/指标（不打印原文/secret/embedding）
 - `VectorQueryFilter` / `FilteredVectorStore` / `VectorStoreControl` / `VectorUpsertResult` / `VectorRebuildResult` — 过滤条件、可选能力接口、结果模型
 - `VectorIndexSettings` — `uct8086.ai.vector.*` 有效值解析与标识符校验（schema/table/维度/模型/池/重试/默认阈值）
 - `VectorIndexMetrics` — `harness.vector.index/search/delete/fallback/rebuild` 计数与耗时（`VectorIndexMetrics`）
-- `VectorBackfillService` — 按用户/collection 从 MySQL 回填/重建知识或记忆向量（幂等、dryRun/force、逐项重试与失败隔离、统计/日志/trace/指标）；API：`POST /api/knowledge/vectors/rebuild`、`POST /api/memory/vectors/rebuild`
+- `VectorBackfillService` — 按用户/collection 从 PostgreSQL 回填/重建知识或记忆向量（幂等、dryRun/force、逐项重试与失败隔离、统计/日志/trace/指标）；API：`POST /api/knowledge/vectors/rebuild`、`POST /api/memory/vectors/rebuild`
 - `LegacyPublicVectorStore` — 旧 `public.vector_store` 删除适配器（仅供 `LegacyKnowledgeMigrator` 迁移后删除旧行，不创建/读取旧表）
 
 ## tasks
@@ -122,7 +122,7 @@ MCP（Model Context Protocol）客户端集成：
 
 - `McpClientService` — 连接 MCP 服务器、列出工具、调用工具、读取资源
 - `McpConnectionManager` — MCP 连接管理（懒加载自动连接）
-- `McpConfigManager` — MCP 服务器配置管理（MySQL `harness_mcp_server` 表，按 `user_id` 隔离，无内存缓存；启动时把旧 `.uct8086/mcp-servers/{userId}.json` 只读导入 DB，DB 已有配置则跳过）
+- `McpConfigManager` — MCP 服务器配置管理（PostgreSQL `harness_mcp_server` 表，按 `user_id` 隔离，无内存缓存；启动时把旧 `.uct8086/mcp-servers/{userId}.json` 只读导入 DB，DB 已有配置则跳过）
 - `McpServerEntity` / `McpServerMapper` — MCP 配置表实体与 MyBatis-Plus Mapper（`args_json` ↔ `List<String>`）
 - `SyncMcpToolCallback` — Spring AI ToolCallback 适配
 
@@ -176,7 +176,7 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 - **api** — `EvalApiModels`（前端 REST DTO 契约）、`EvalCanaryModels`（B2 Canary DTO）、`EvalAccessInterceptor` +
   `EvalWebMvcConfig`（A1 `/api/eval/**` 401/403 JSON 守卫）
 - **资源 / 迁移 / 脚本** — `src/main/resources/eval/suites/conversation-understanding.yaml`（suite 级星巴克记忆
-  fixture）、`smoke-compliance.yaml`；迁移 `docker/mysql/init/migration_add_eval_v1.sql`、`v2`（mofete/ROLE_EVAL）、
+  fixture）、`smoke-compliance.yaml`；PostgreSQL schema/seed 见 `docker/postgres/init/03-business-schema.sql` 与 `04-seed.sql`（含 mofete/ROLE_EVAL）、
   `v3`（`eval_custom_case`）、`v4`（`eval_canary_event`）、`v5`（`eval_run` A/B 实验列+索引）与
   `migration_add_mcp_v1.sql`（`harness_mcp_server`，
   fixture MCP 持久化依赖）；CI/发布门禁 `scripts/eval-gate.sh`、`scripts/eval-gate.ps1`、
@@ -198,14 +198,14 @@ Agent 评测体系 V1 + 生产化升级 A/B/C（`uct8086.ai.eval.*`，详见 [ev
 ## 资源 / 迁移（上下文压缩）
 
 - `src/main/resources/eval/suites/context-compression.yaml` — 长对话上下文压缩评测套件（早期数字/日期/权限口径 + 多轮填充 + 追问；断言关键事实与 `context_compress` trace；说明前置层仅作用于 `role=TOOL` 历史、由单测覆盖）；
-- `docker/mysql/init/migration_add_context_summary_v1.sql` — `harness_session_summary` 建表（幂等），同步 `init.sql` 与 `migrate.sh` 缺表检测；
+- `docker/postgres/init/03-business-schema.sql` — `harness_session_summary` 等全部业务表幂等建表，`04-seed.sql` 幂等 seed，`docker/postgres/migrate.sh` 幂等应用/校验；
 - 文档 `docs/context-compression.md`（五层治理对照、前置层设计/配置/格式/指标/边界、摘要设计与公式/schema/校验降级/API/评测/边界）。
-- 派生向量索引迁移：`docker/postgres/init/02-vector-index.sql`（幂等建 extension/表/唯一约束/过滤索引/HNSW，默认 `public.harness_vector_index`）；MySQL 业务表结构不变，向量可随时从 MySQL 重建（见 deployment.md §6.1.1）。
+- 派生向量索引迁移：`docker/postgres/init/02-vector-index.sql`（幂等建 extension/表/唯一约束/过滤索引/HNSW，默认 `public.harness_vector_index`）；PostgreSQL 业务表结构不变，向量可随时从 PostgreSQL 重建（见 deployment.md §6.1.1）。
 
 ## sandbox / 配置
 
 - `uct8086.ai.sandbox` — Bash 沙箱可插拔执行器（见 core.sandbox）
-- `uct8086.ai.config.SecretFileEnvironmentPostProcessor` — 通用 `*_FILE` Secret 文件读取（Spring Boot 4 `org.springframework.boot.EnvironmentPostProcessor`，`META-INF/spring.factories` 注册；`SPRING_DATASOURCE_PASSWORD_FILE` 等映射、显式 env > 文件 > `application.yml`、内容不入日志）；`RedisConfig`、`MySqlJdbcConfig`（@Primary MySQL JdbcTemplate，避免与向量 JdbcTemplate 混淆）、`PgVectorConfig`（独立 PostgreSQL 连接池/`pgVectorJdbcTemplate`/`harnessVectorStore`/`pgVectorStore` 旧表删除适配器）等
+- `uct8086.ai.config.SecretFileEnvironmentPostProcessor` — 通用 `*_FILE` Secret 文件读取（Spring Boot 4 `org.springframework.boot.EnvironmentPostProcessor`，`META-INF/spring.factories` 注册；`SPRING_DATASOURCE_PASSWORD_FILE` 等映射、显式 env > 文件 > `application.yml`、内容不入日志）；`RedisConfig`、`PostgresJdbcConfig`（@Primary PostgreSQL JdbcTemplate/Hikari 主数据源）、`PgVectorConfig`（复用主 `JdbcTemplate` 的 `pgVectorJdbcTemplate`/`harnessVectorStore`/`pgVectorStore` 旧表删除适配器）等
 
 ## app
 

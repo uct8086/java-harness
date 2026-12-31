@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Example:
  * {@code PGVECTOR_IT_URL=jdbc:postgresql://localhost:5433/postgres PGVECTOR_IT_USER=postgres
- * PGVECTOR_IT_PASSWORD=321432 mvn -Dtest=PgVectorIntegrationTest test}
+ * PGVECTOR_IT_PASSWORD=*** mvn -Dtest=PgVectorIntegrationTest test}
  */
 @EnabledIfEnvironmentVariable(named = "PGVECTOR_IT_URL", matches = ".+")
 class PgVectorIntegrationTest {

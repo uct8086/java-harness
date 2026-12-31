@@ -26,7 +26,7 @@
 
 ### 2.1 `harness_session_summary`
 
-迁移文件：`docker/mysql/init/migration_add_context_summary_v1.sql`（幂等 `CREATE TABLE IF NOT EXISTS`，已同步到 `docker/mysql/init/init.sql` 与 `docker/mysql/migrate.sh` 自动检测）。**已有宿主机 MySQL 需手工执行一次迁移脚本**；新库执行 `init.sql` 即可；bundled compose 的 `mysql-migrate` 会自动检测缺表并执行。
+建表脚本：`docker/postgres/init/03-business-schema.sql`（幂等 `CREATE TABLE IF NOT EXISTS`，与 `04-seed.sql`、`docker/postgres/migrate.sh` 同步）。新数据卷首次启动自动执行；**已有 PostgreSQL 数据卷执行 `docker/postgres/migrate.sh`**（幂等校验，不删已有数据/向量）。
 
 | 字段 | 说明 |
 |---|---|

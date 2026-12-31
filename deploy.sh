@@ -11,7 +11,6 @@ cd "$(dirname "$0")"
 SCRIPT_VERSION="deploy-v2"
 NO_BUILD=0
 TIMEOUT_SECONDS=300
-BUNDLED_MYSQL=0
 EVAL_GATE=0
 EVAL_SUITE="conversation-understanding"
 EVAL_EPOCHS=3
@@ -42,8 +41,6 @@ usage() {
     cat <<'EOF'
 Usage: bash deploy.sh [options]
   --no-build                     Use existing images (skip building)
-  --bundled-mysql                Start bundled MySQL + mysql-migrate containers
-                                 (docker-compose.bundled-mysql.yml) instead of host MySQL
   --timeout SECONDS              Timeout for health wait (default: 300)
   --eval-gate                    After health checks pass, run scripts/eval-gate.sh
                                  (default off; on failure deploy fails and auto-rolls back)
@@ -82,7 +79,6 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-build) NO_BUILD=1; shift ;;
-        --bundled-mysql) BUNDLED_MYSQL=1; shift ;;
         --timeout)
             [ $# -ge 2 ] || { echo "[deploy] ERROR: --timeout requires a value" >&2; exit 1; }
             TIMEOUT_SECONDS="$2"
@@ -424,10 +420,18 @@ frontend_port="${FRONTEND_PORT:-$(trim "$(get_env_value FRONTEND_PORT)")}"
 backend_port="${BACKEND_PORT:-$(trim "$(get_env_value BACKEND_PORT)")}"
 [ -n "$backend_port" ] || backend_port=9081
 
-mysql_host="${MYSQL_HOST:-$(trim "$(get_env_value MYSQL_HOST)")}"
-[ -n "$mysql_host" ] || mysql_host="host.docker.internal"
-mysql_port="${MYSQL_PORT:-$(trim "$(get_env_value MYSQL_PORT)")}"
-[ -n "$mysql_port" ] || mysql_port=3306
+# Prefer the project .env for PostgreSQL identity so an ambient POSTGRES_DB/POSTGRES_USER
+# from another local project cannot accidentally point this stack at the wrong database.
+postgres_db="$(trim "$(get_env_value POSTGRES_DB)")"
+[ -n "$postgres_db" ] || postgres_db="${POSTGRES_DB:-uct8086_ai}"
+export POSTGRES_DB="$postgres_db"
+postgres_user="$(trim "$(get_env_value POSTGRES_USER)")"
+[ -n "$postgres_user" ] || postgres_user="${POSTGRES_USER:-postgres}"
+export POSTGRES_USER="$postgres_user"
+postgres_password="$(trim "$(get_env_value POSTGRES_PASSWORD)")"
+if [ -n "$postgres_password" ]; then
+    export POSTGRES_PASSWORD="$postgres_password"
+fi
 
 log_host_dir="${LOG_HOST_DIR:-$(trim "$(get_env_value LOG_HOST_DIR)")}"
 [ -n "$log_host_dir" ] || log_host_dir="./logs"
@@ -463,13 +467,7 @@ log "Host log directory: $log_path"
 
 # ---------- 3. Compose files + mode ----------
 compose=(compose -f docker-compose.yml)
-if [ "$BUNDLED_MYSQL" -eq 1 ]; then
-    [ -f docker-compose.bundled-mysql.yml ] || fail "docker-compose.bundled-mysql.yml not found in $(pwd)"
-    compose+=(-f docker-compose.bundled-mysql.yml)
-    log "MySQL mode: bundled container (mysql:3306; host port 127.0.0.1:3307)"
-else
-    log "MySQL mode: host MySQL at ${mysql_host}:${mysql_port}"
-fi
+log "Database: PostgreSQL service postgres:5432 db=${postgres_db} (business truth tables + pgvector derived index)"
 
 # ---------- 4. Validate compose config ----------
 log "Validating docker compose configuration..."
@@ -568,9 +566,6 @@ wait_for_health() {
         "backend:java-harness-backend"
         "frontend:java-harness-frontend"
     )
-    if [ "$BUNDLED_MYSQL" -eq 1 ]; then
-        pairs=("mysql:java-harness-mysql" "${pairs[@]}")
-    fi
     poll_seconds=3
     if [ "$DEPLOY_FAKE" = "1" ]; then
         poll_seconds=0
@@ -579,26 +574,6 @@ wait_for_health() {
     while :; do
         all_ok=1
         status=""
-
-        if [ "$BUNDLED_MYSQL" -eq 1 ]; then
-            migrate_state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' java-harness-mysql-migrate 2>/dev/null || true)"
-            case "$migrate_state" in
-                "exited 0")
-                    status="${status}mysql-migrate=ok "
-                    ;;
-                "exited "*)
-                    HEALTH_FAILURE_REASON="mysql-migrate failed (state: $migrate_state)"
-                    echo "[deploy] ERROR: ${HEALTH_FAILURE_REASON}" >&2
-                    docker "${compose[@]}" logs --tail=80 mysql-migrate || true
-                    return 1
-                    ;;
-                *)
-                    [ -n "$migrate_state" ] || migrate_state="missing"
-                    all_ok=0
-                    status="${status}mysql-migrate=${migrate_state} "
-                    ;;
-            esac
-        fi
 
         for pair in "${pairs[@]}"; do
             svc="${pair%%:*}"
@@ -1100,9 +1075,6 @@ write_state
 
 # ---------- 10. Summary ----------
 compose_cmd="docker compose"
-if [ "$BUNDLED_MYSQL" -eq 1 ]; then
-    compose_cmd="docker compose -f docker-compose.yml -f docker-compose.bundled-mysql.yml"
-fi
 printf '\n%s\n' "Deployment completed successfully."
 printf '  Frontend (UI):   http://localhost:%s\n' "$frontend_port"
 printf '  Backend health:  http://127.0.0.1:%s/actuator/health\n' "$backend_port"
@@ -1110,11 +1082,7 @@ printf '  Default login:   admin / admin123 (change it after first login)\n'
 printf '  Logs (host):     %s/uct8086-ai.log\n' "$log_path"
 printf '  Logs (docker):   %s logs -f backend\n' "$compose_cmd"
 printf '  Stop:            %s down\n' "$compose_cmd"
-if [ "$BUNDLED_MYSQL" -eq 1 ]; then
-    printf '  Reset data:      %s down -v   (deletes bundled MySQL/PostgreSQL/Redis volumes)\n' "$compose_cmd"
-else
-    printf '  Reset data:      %s down -v   (deletes PostgreSQL/Redis volumes; host MySQL untouched)\n' "$compose_cmd"
-fi
+printf '  Reset data:      %s down -v   (deletes PostgreSQL/Redis volumes; source MySQL backup untouched)\n' "$compose_cmd"
 printf '  Deploy state:    %s\n' "$STATE_FILE"
 if [ -n "$KG_BACKEND_VERSION_TAG" ] || [ -n "$KG_FRONTEND_VERSION_TAG" ]; then
     printf '  Image tags:      %s / %s\n' "${KG_BACKEND_VERSION_TAG:--}" "${KG_FRONTEND_VERSION_TAG:--}"

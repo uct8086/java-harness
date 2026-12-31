@@ -6,12 +6,12 @@
 > **文档状态与当前状态注记（P1 阶段 B 更新）**：本文是 **2026-08-13 的阶段性评估快照**，保留原始问题清单、
 > 严重度与修复记录作为演进档案；文中「一～七章」的部分「现状/待办」描述已落后于当前代码。截至 P1 阶段 B：
 >
-> - **认证/授权/多租户**已落地（Spring Security + Cookie Token + RBAC、全链路 `userId` 隔离）；问题 1/2/3/5/6/7/8/9/10/11/12 已在 2026-08-13 修复；状态外置（MySQL `cost_usage`/`harness_memory`、Redis Stream 任务）已落地。
+> - **认证/授权/多租户**已落地（Spring Security + Cookie Token + RBAC、全链路 `userId` 隔离）；问题 1/2/3/5/6/7/8/9/10/11/12 已在 2026-08-13 修复；状态外置（PostgreSQL `cost_usage`/`harness_memory`、Redis Stream 任务）已落地。
 > - **安全执行**：DEFAULT 模式交互式审批（`ToolApprovalService` + SSE `approval_required`/`approval_resolved` + `POST /api/chat/approvals/{id}`，拒绝/超时/取消均不执行，同步接口默认拒绝）已落地；Bash 可插拔沙箱默认 `process` 加固、可选 `docker` 容器隔离（显式启用并需挂载 docker socket，默认 fail-closed）；文件工具 `WorkspacePathGuard`；工具错误分类/只读工具重试/Schema 校验/`harness_tool_invocation` 幂等日志/原子写已落地。**默认仍不是容器隔离**，黑名单仍非 AST 级解析。
 > - **Agent Loop 与多 Agent**：`max-turns`/`max-tool-calls`/请求 token 与费用预算、模型 API 重试、请求级预算已落地；编排三原语 + 分布式 `SubagentRegistry`（Redis/内存回退）+ 深度上限 + 协作式跨实例取消已落地（跨实例取消是协作式，不是即时强杀）。
-> - **可观测**：Actuator + Prometheus（`/actuator/prometheus`，受登录保护）+ P1 指标 `uct8086.tool.*`/`uct8086.agent.*`/`uct8086.subagent.events`/`uct8086.eval.canary.runs`/`uct8086.tool.invocation.stale_cleaned` + 全流程 Trace（`harness_trace_event`）+ 滚动日志 + `docs/observability.md`（指标/PromQL/MySQL 报表/Trace 排障）已落地；**仍无 OpenTelemetry、Grafana 看板/Alertmanager 规则、K8s 清单**。
+> - **可观测**：Actuator + Prometheus（`/actuator/prometheus`，受登录保护）+ P1 指标 `uct8086.tool.*`/`uct8086.agent.*`/`uct8086.subagent.events`/`uct8086.eval.canary.runs`/`uct8086.tool.invocation.stale_cleaned` + 全流程 Trace（`harness_trace_event`）+ 滚动日志 + `docs/observability.md`（指标/PromQL/PostgreSQL 报表/Trace 排障）已落地；**仍无 OpenTelemetry、Grafana 看板/Alertmanager 规则、K8s 清单**。
 > - **Secret 管理**：新增通用 `*_FILE` 文件注入（`SPRING_DATASOURCE_PASSWORD_FILE` 等，显式 env > 文件 > `application.yml`，不打印 secret 值）与 Docker/K8s Secret 用法文档；**仍未集成 Vault/KMS**，默认仍为 env 注入。
-> - **迁移**：仍为手工 SQL（`init.sql` + `migration_add_*.sql`）+ bundled `migrate.sh` 缺列/缺表检测与校验；经评估**本批次不引入 Flyway**（既有库无 baseline、历史迁移含非幂等 `ALTER`，风险高），规范/顺序/后续建议见 [deployment.md](./deployment.md) 第 6.1 节。
+> - **迁移**：仍为 PostgreSQL 手工幂等 SQL（`docker/postgres/init/01~04` + `docker/postgres/migrate.sh` 幂等校验）；经评估**本批次不引入 Flyway**（既有库无 baseline、历史迁移含非幂等 `ALTER`，风险高），规范/顺序/后续建议见 [deployment.md](./deployment.md) 第 6.1 节。
 > - **仍存在的限制/未做项**：审批状态单实例内存（多副本不共享）；Canary `currentRunId` 单实例、Redis 不可用时锁降级内存（多副本互斥失效）；无自动回滚/完整 checkpoint 补偿；黑名单非 AST 级、无 seccomp/gVisor；真实 LLM 费用需预算约束等。
 
 ---
@@ -148,7 +148,7 @@
 ## 三、安全红线（P0）
 
 > 注（P1 阶段 B 现状）：下表「现状/必做」为 2026-08-13 时点记录；认证/授权（Spring Security + RBAC）、
-> 租户隔离（全链路 userId）、成本熔断（MySQL `cost_usage` + Redis breaker）、DEFAULT 交互审批与可插拔沙箱
+> 租户隔离（全链路 userId）、成本熔断（PostgreSQL `cost_usage` + Redis breaker）、DEFAULT 交互审批与可插拔沙箱
 > （默认 process 加固、docker 需显式启用）已落地；剩余演化项为 AST 级命令解析、seccomp/gVisor、默认容器隔离等。
 
 | 项 | 现状 | 必做 |
@@ -162,7 +162,7 @@
 
 ## 四、性能与可扩展性
 
-> 注（P1 阶段 B 现状）：SSE 流式输出、状态外置（MySQL 成本/记忆/评估、Redis Stream 任务、Redis 子代理注册表）
+> 注（P1 阶段 B 现状）：SSE 流式输出、状态外置（PostgreSQL 成本/记忆/评估、Redis Stream 任务、Redis 子代理注册表）
 > 已落地；下述缓存/DB 细节优化与多副本容量规划仍需按实际负载继续演进。
 
 1. **同步阻塞**：`.call()` 长占 HTTP 线程，大并发耗尽线程池 → 改异步/流式（SSE）+ 独立线程池 + 限流背压。
@@ -180,7 +180,7 @@
 > Alertmanager 规则、K8s 清单与 Vault/KMS 集成（Canary Webhook 告警已具备）。
 
 1. 无 Micrometer/Prometheus 指标、无 OpenTelemetry 追踪、无 `/actuator/health`。
-2. 敏感信息明文（MySQL 密码、pgvector 密码）→ Secret 管理（Vault/K8s Secret）。
+2. 敏感信息明文（PostgreSQL 密码、pgvector 密码）→ Secret 管理（Vault/K8s Secret）。
 3. 无 profile 区分（dev/prod）、无应用 Dockerfile、无 K8s 清单。
 
 ---
@@ -259,7 +259,7 @@
 
 - **原问题**：`persist()` 直接 `Files.writeString` 覆盖写，无锁、非原子。多线程同时保存记忆会写交错/损坏，写一半进程崩溃会读到半截内容。
 - **修复后**：加 `synchronized`（串行化写）+ 原子写（临时文件 `.tmp` + `ATOMIC_MOVE`，文件系统不支持时回退 `REPLACE_EXISTING`）。
-- **架构提醒**：项目的「记忆」用本地文件（`FileMemoryStore`），而「会话/消息」已用 MySQL（`SessionManager` + `SessionRepository`）。文件式记忆在大规模部署时无法水平扩展，是需迁移到 Redis/DB 的点。
+- **架构提醒**：项目的「记忆」用本地文件（`FileMemoryStore`），而「会话/消息」已用 PostgreSQL（`SessionManager` + `SessionRepository`）。文件式记忆在大规模部署时无法水平扩展，是需迁移到 Redis/DB 的点。
 
 **`McpClientService`（改动意义）**：`callTool` 原本每次调用都 `new ObjectMapper()`。
 
@@ -331,19 +331,19 @@
 
 | 组件 | 改造前 | 改造后 |
 |------|--------|--------|
-| `CostTracker` | 内存 `ConcurrentHashMap` + `LongAdder`/`DoubleAdder`（重启清零、多实例不共享） | MySQL `cost_usage` 明细表，`record()` 插明细、`getSessionUsage`/`getTotalUsage` 用 SQL `SUM` 聚合 |
-| `FileMemoryStore` | 本地文件 `.uct8086/memory/{userId}/MEMORY.md`（多实例不共享） | MySQL `harness_memory` 表（`MySqlMemoryStore` 实现 `MemoryStore` 接口），按用户/分类/关键字查询 |
+| `CostTracker` | 内存 `ConcurrentHashMap` + `LongAdder`/`DoubleAdder`（重启清零、多实例不共享） | PostgreSQL `cost_usage` 明细表，`record()` 插明细、`getSessionUsage`/`getTotalUsage` 用 SQL `SUM` 聚合 |
+| `FileMemoryStore` | 本地文件 `.uct8086/memory/{userId}/MEMORY.md`（多实例不共享） | PostgreSQL `harness_memory` 表（`MySqlMemoryStore` 实现 `MemoryStore` 接口），按用户/分类/关键字查询 |
 | `TaskManager` | 内存 `ConcurrentHashMap`（重启丢任务、多实例不共享） | Redis Stream + 消费组（`harness:task:stream` / `harness-task-consumers`），任务状态存 Redis Hash `harness:task:{userId}`，任务体改可序列化 `TaskDefinition` + 注册式 `TaskHandler` |
 
 ### 关键设计决策
 
-1. **CostTracker / FileMemoryStore 放 MySQL**：成本与记忆都是「长期持久化 + 跨实例共享 + 可查询追溯」的业务数据，与会话/消息同套路，迁移到 MySQL 最自然。
-2. **TaskManager 放 Redis Stream（MQ）而非 MySQL**：任务执行体是 JVM `Callable`，无法序列化进 DB。改为「任务描述（type + payload）」入队，消费者按 `taskType` 分发到注册的 `TaskHandler` 执行，实现 at-least-once 跨实例分发。任务状态存 Redis Hash，重启可恢复、多实例可见。
+1. **CostTracker / FileMemoryStore 放 PostgreSQL**：成本与记忆都是「长期持久化 + 跨实例共享 + 可查询追溯」的业务数据，与会话/消息同套路，迁移到 PostgreSQL 最自然。
+2. **TaskManager 放 Redis Stream（MQ）而非业务数据库**：任务执行体是 JVM `Callable`，无法序列化进 DB。改为「任务描述（type + payload）」入队，消费者按 `taskType` 分发到注册的 `TaskHandler` 执行，实现 at-least-once 跨实例分发。任务状态存 Redis Hash，重启可恢复、多实例可见。
 3. **`FileMemoryStore` 保留但不再注册为 Bean**：移除 `@Component`，避免与 `MySqlMemoryStore` 双实现注入冲突，留作历史参考/本地回退。
 
 ### 需要手动执行的 SQL（`spring.sql.init.mode: never`）
 
-新增两张表（已追加到 `docker/mysql/init/init.sql` 第 11、12 节）：
+新增两张表（已包含在 `docker/postgres/init/03-business-schema.sql`）：
 
 ```sql
 -- 记忆表

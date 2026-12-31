@@ -40,8 +40,12 @@ public class AuthService {
         if (username == null || password == null) {
             return Optional.empty();
         }
+        // PostgreSQL default comparison is case-sensitive; keep the historical
+        // MySQL utf8mb4_unicode_ci case-insensitive username login semantics.
         UserEntity user = userMapper.selectOne(
-                Wrappers.<UserEntity>lambdaQuery().eq(UserEntity::getUsername, username));
+                Wrappers.<UserEntity>lambdaQuery()
+                        .apply("LOWER(username) = LOWER({0})", username)
+                        .last("LIMIT 1"));
         if (user == null) {
             return Optional.empty();
         }

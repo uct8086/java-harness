@@ -51,3 +51,10 @@ eval-reports/
 
 # Deploy state/snapshots/failure logs (local, no secrets; never commit)
 .deploy-state/
+
+# Local database backups/exports (never commit)
+backups/
+
+# Python bytecode caches
+__pycache__/
+*.pyc

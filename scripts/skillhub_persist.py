@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-skillhub_persist.py — 将 SkillHub 安装的技能持久化到项目 OAH 的 MySQL。
+skillhub_persist.py — 将 SkillHub 安装的技能持久化到项目 OAH 的 PostgreSQL。
 
 背景：
   SkillHub 默认只把技能装到本地 ~/.claude/skills/，项目 OAH(UCT8086-AI) 感知不到。
-  项目 OAH 有自己的技能系统：用户技能存 MySQL `harness_skill` 表，经 `POST /api/skills`
+  项目 OAH 有自己的技能系统：用户技能存 PostgreSQL `harness_skill` 表，经 `POST /api/skills`
   接口写入，并在对话时注入 system prompt（"Your Skills"）。
 
 本脚本的作用：
@@ -122,7 +122,7 @@ def persist_skill(base_url: str, cookies, name: str, description: str, content: 
 def main() -> None:
     _configure_utf8_stdout()
 
-    ap = argparse.ArgumentParser(description="将 SkillHub 安装的技能持久化到项目 OAH 的 MySQL")
+    ap = argparse.ArgumentParser(description="将 SkillHub 安装的技能持久化到项目 OAH 的 PostgreSQL")
     ap.add_argument("--skill-dir", help="本地 skill 目录（含 SKILL.md）")
     ap.add_argument("--slug", help="SkillHub slug，配合 --skills-root 自动定位目录")
     ap.add_argument("--skills-root", help="skills 根目录，默认 ~/.claude/skills")

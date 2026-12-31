@@ -33,7 +33,7 @@ public interface EvalCustomCaseMapper {
 
     @Select("""
             SELECT * FROM eval_custom_case
-            WHERE enabled = 1
+            WHERE enabled = TRUE
             ORDER BY suite_id ASC, created_at ASC, case_id ASC
             """)
     List<EvalCustomCaseEntity> findEnabled();

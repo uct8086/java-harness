@@ -129,7 +129,7 @@ class DeploySafetyScriptsTest {
                 .contains("previousKnownGood")
                 .contains("rollbackSnapshot")
                 .contains("不回滚数据库数据变更")
-                .contains("migration_add_eval_v6.sql")
+                .contains("docker/postgres/init/03-business-schema.sql")
                 .contains("scripts/test-deploy-safety.sh")
                 .contains("蓝绿");
 
@@ -140,7 +140,7 @@ class DeploySafetyScriptsTest {
                 .contains("GET /api/eval/calibration")
                 .contains("Cohen's kappa")
                 .contains("cohenKappa")
-                .contains("migration_add_eval_v6.sql")
+                .contains("docker/postgres/init/03-business-schema.sql")
                 .contains("trial-verdict-fallback")
                 .contains("非 PASS/FAIL")
                 .contains("单类别退化");
@@ -155,14 +155,14 @@ class DeploySafetyScriptsTest {
 
         String readme = read("README.md");
         assertThat(readme).contains("eval_judge_review")
-                .contains("migration_add_eval_v6.sql")
+                .contains("docker/postgres/init/03-business-schema.sql")
                 .contains("--require-approval")
                 .contains("--rollback")
                 .contains("仅镜像级回滚");
 
         String summary = read("docs/总结.md");
         assertThat(summary).contains("eval_judge_review")
-                .contains("migration_add_eval_v6.sql")
+                .contains("docker/postgres/init/03-business-schema.sql")
                 .contains("--require-approval")
                 .contains("仅镜像级回滚");
     }

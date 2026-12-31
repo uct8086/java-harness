@@ -25,7 +25,7 @@ public class KnowledgeDocumentEntity {
     @TableField("visibility")
     private String visibility;
 
-    @TableField("`collection`")
+    @TableField("collection")
     private String collection;
 
     @TableField("title")

@@ -31,11 +31,12 @@ import org.springframework.core.env.MutablePropertySources;
  *   <li>{@code SPRING_DATA_REDIS_PASSWORD_FILE} → {@code spring.data.redis.password}</li>
  *   <li>{@code SPRING_AI_OPENAI_API_KEY_FILE} / {@code OPENAI_API_KEY_FILE} →
  *       {@code spring.ai.openai.api-key}</li>
- *   <li>{@code MYSQL_PASSWORD_FILE} / {@code REDIS_PASSWORD_FILE} /
- *       {@code PGVECTOR_PASSWORD_FILE} → the corresponding {@code MYSQL_PASSWORD} /
- *       {@code REDIS_PASSWORD} / {@code PGVECTOR_PASSWORD} placeholders used by
- *       {@code application.yml} (and, when no explicit variable is set, the canonical
- *       Spring property used by the auto-configuration).</li>
+ *   <li>{@code POSTGRES_PASSWORD_FILE} / {@code POSTGRES_USER_FILE} /
+ *       {@code REDIS_PASSWORD_FILE} / {@code VECTOR_PASSWORD_FILE} (legacy
+ *       {@code PGVECTOR_PASSWORD_FILE} kept as a compatibility fallback) → the
+ *       corresponding placeholders used by {@code application.yml} (and, when no
+ *       explicit variable is set, the canonical Spring property used by the
+ *       auto-configuration).</li>
  * </ul>
  *
  * <p><b>Priority policy</b>: the generated property source is inserted immediately
@@ -100,10 +101,13 @@ public class SecretFileEnvironmentPostProcessor implements EnvironmentPostProces
      * environment variable already provides the value.
      */
     private static final Map<String, String> PLACEHOLDER_ALIASES = Map.of(
-            "MYSQL_PASSWORD", "spring.datasource.password",
-            "MYSQL_USER", "spring.datasource.username",
+            "POSTGRES_PASSWORD", "spring.datasource.password",
+            "POSTGRES_USER", "spring.datasource.username",
             "REDIS_PASSWORD", "spring.data.redis.password",
-            "PGVECTOR_PASSWORD", "pgvector.datasource.password"
+            "VECTOR_PASSWORD", "uct8086.ai.vector.password",
+            "VECTOR_USER", "uct8086.ai.vector.username",
+            "PGVECTOR_PASSWORD", "uct8086.ai.vector.password",
+            "PGVECTOR_USER", "uct8086.ai.vector.username"
     );
 
     @Override
@@ -215,7 +219,8 @@ public class SecretFileEnvironmentPostProcessor implements EnvironmentPostProces
      * Target property keys for one base environment name. Always includes the literal
      * base name (for {@code ${BASE:default}} placeholders); adds canonical Spring
      * property names for known aliases and {@code SPRING_*} names. Placeholder-based
-     * aliases (MYSQL_PASSWORD, REDIS_PASSWORD, PGVECTOR_PASSWORD) are only added when no
+     * aliases (POSTGRES_PASSWORD, REDIS_PASSWORD, VECTOR_PASSWORD, legacy
+     * PGVECTOR_PASSWORD) are only added when no
      * explicit environment variable already provides that base value, so explicit env
      * always wins.
      */
